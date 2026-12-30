@@ -132,6 +132,14 @@ const run = async () => {
       console.log(
         await command('verify', node, ['tests/rover/verify.ts'], 240000)
       );
+      console.log(
+        await command(
+          'simd',
+          path('build/windows/checksum.exe'),
+          ['--verify'],
+          30000
+        )
+      );
       return await command(
         'windows',
         node,

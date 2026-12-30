@@ -46,7 +46,7 @@ execFileSync(
 );
 
 const local = ['node.exe'];
-for (const name of ['fasrite', 'fasrite-test', 'native-driver']) {
+for (const name of ['fasrite', 'fasrite-test', 'native-driver', 'checksum']) {
   const file = 'build/windows/' + name + '.exe';
   execFileSync('x86_64-w64-mingw32-strip', [file, '-o', stage + '/' + file]);
   local.push(file);

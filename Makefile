@@ -42,14 +42,14 @@ check-storage:
 check-drivers:
 	$(call analyze,$(CHECK_NATIVE),$(wildcard benchmarks/*.cpp tests/compatibility/adapter/*.cpp))
 check-windows:
-	$(call analyze,$(CHECK_WINDOWS),$(wildcard src/*.cpp) tests/compatibility/adapter/native.cpp)
+	$(call analyze,$(CHECK_WINDOWS),$(wildcard src/*.cpp) benchmarks/checksum.cpp tests/compatibility/adapter/native.cpp)
 check-win-storage:
 	$(call analyze,$(CHECK_WINDOWS) -DFASRITE_TEST,src/storage.cpp)
 
 $(OUT)/fasrite $(OUT)/fasrite-test $(OUT)/native-driver $(OUT)/batch-driver: | check-linux
 $(OUT)/fasrite-test: | check-storage
 $(OUT)/native-driver $(OUT)/batch-driver $(OUT)/checksum $(OUT)/get $(OUT)/extents-bench $(OUT)/sync-bench $(OUT)/splice-bench: | check-drivers
-build/windows/fasrite.exe build/windows/fasrite-test.exe build/windows/native-driver.exe: | check-windows
+build/windows/fasrite.exe build/windows/fasrite-test.exe build/windows/native-driver.exe build/windows/checksum.exe: | check-windows
 build/windows/fasrite-test.exe: | check-win-storage
 
 $(OUT)/fasrite: $(OBJECTS)
@@ -98,7 +98,7 @@ bench-idle: $(OUT)/fasrite
 clean:
 	$(RM) -r build/check build/asan build/ubsan build/valgrind
 	$(RM) $(OUT)/extents-bench $(OUT)/sync-bench $(OUT)/splice-bench
-	$(RM) $(OUT)/get $(OBJECTS) $(OBJECTS:.o=.d) $(OUT)/fasrite $(OUT)/batch-driver $(OUT)/native-driver $(OUT)/checksum $(OUT)/fasrite-test $(OUT)/storage-test.o $(OUT)/storage-test.d $(WIN_OBJECTS) $(WIN_OBJECTS:.o=.d) build/windows/fasrite.exe build/windows/storage-test.o build/windows/storage-test.d build/windows/fasrite-test.exe build/windows/native-driver.exe
+	$(RM) $(OUT)/get $(OBJECTS) $(OBJECTS:.o=.d) $(OUT)/fasrite $(OUT)/batch-driver $(OUT)/native-driver $(OUT)/checksum $(OUT)/fasrite-test $(OUT)/storage-test.o $(OUT)/storage-test.d $(WIN_OBJECTS) $(WIN_OBJECTS:.o=.d) build/windows/fasrite.exe build/windows/storage-test.o build/windows/storage-test.d build/windows/fasrite-test.exe build/windows/native-driver.exe build/windows/checksum.exe
 
 -include $(OBJECTS:.o=.d)
 
@@ -193,7 +193,16 @@ build/windows/native-driver.exe: tests/compatibility/adapter/native.cpp $(filter
 -include $(WIN_OBJECTS:.o=.d) build/windows/storage-test.d
 
 .PHONY: windows-runtime windows-tests test-wine
-windows-tests: windows-runtime build/windows/fasrite-test.exe build/windows/native-driver.exe
+windows-tests: windows-runtime build/windows/fasrite-test.exe build/windows/native-driver.exe build/windows/checksum.exe
+
+build/windows/checksum.exe: benchmarks/checksum.cpp build/windows/crc64.o
+	$(WIN_CXX) $(WIN_CPPFLAGS) $(CXXFLAGS) -static-libstdc++ -static-libgcc $^ $(WIN_LDLIBS) -o $@
+
+.PHONY: test-simd
+test-simd: $(OUT)/checksum
+	$(OUT)/checksum --verify
+	qemu-x86_64 -cpu max,+pclmulqdq $< --expect-pclmul
+	qemu-x86_64 -cpu max,-pclmulqdq $< --expect-table
 
 windows-runtime: windows
 	cp "$$($(WIN_CXX) -print-file-name=libwinpthread-1.dll)" build/windows/

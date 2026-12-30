@@ -116,6 +116,19 @@ struct append_delta {
     size_t extents{}; ///< Additional payload slices.
 };
 
+/// CRC64 value and implementation used for this call.
+struct crc64_result {
+    uint64_t value;
+    bool simd;
+};
+
+/// Compute a checksum while reporting the selected implementation.
+/// @param input New bytes.
+/// @param previous Finalized value for preceding chunks.
+/// @param disable_simd Mask detected acceleration for verification.
+/// @return Finalized checksum and actual execution path.
+crc64_result inspect_crc64(string_view input, uint64_t previous, bool disable_simd);
+
 /// Compute a reflected CRC64/NVME over a chunk.
 /// @param input New bytes.
 /// @param previous Finalized value for preceding chunks.
