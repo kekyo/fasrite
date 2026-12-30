@@ -202,6 +202,16 @@ public:
     storage& operator=(const storage&) = delete;
     ~storage();
 
+    /// Cancellation signal for background work during server shutdown.
+    /// @return Dispatcher-local token, or an inert token on Windows.
+    cardio::cancellation stopping() const {
+#ifdef _WIN32
+        return {};
+#else
+        return io.stopping.get_cancellation();
+#endif
+    }
+
     using registry=std::map<string,storage*,std::less<>>;
     bool skip_api_version_check=false; ///< Bypass the HTTP API version check.
     string owner; ///< Account owning the metadata and extents.

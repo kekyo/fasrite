@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <set>
 #include <string>
 
 namespace fasrite {
@@ -19,6 +20,8 @@ struct file_loop;
 /// Keep this object and borrowed buffers alive until their last completion.
 struct io_engine {
     std::optional<cardio::io_uring> ring; ///< Present only on the kernel path.
+    std::set<int> sockets; ///< Live sockets on the service dispatcher.
+    cardio::cancellation_source stopping; ///< Stops timers and connection acceptance.
     std::string description; ///< Selected backend and optional fallback reason.
 
     /// Probe kernel support and create the selected backend.

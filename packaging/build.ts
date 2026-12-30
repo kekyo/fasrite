@@ -136,4 +136,40 @@ const prepare = async (t: Target) => {
   writeFileSync(stage + '/NOTICE', notice);
 };
 
-for (const t of builds) await prepare(t);
+const image = (t: Target) => {
+  if (!t.oci) throw Error('No image for ' + t.id);
+  const context = directory(t) + '/image';
+  rmSync(context, { recursive: true, force: true });
+  mkdirSync(context + '/bin', { recursive: true });
+  cpSync(directory(t) + '/stage', context + '/stage', { recursive: true });
+  for (const name of [
+    'azurite',
+    'azurite-blob',
+    'azurite-queue',
+    'azurite-table',
+  ])
+    cpSync('packaging/azurite', context + '/bin/' + name);
+  run(
+    'podman',
+    'build',
+    '--platform',
+    t.oci,
+    '--pull=missing',
+    '-f',
+    'packaging/Containerfile',
+    '--build-arg',
+    'VERSION=' + version,
+    '--build-arg',
+    'REVISION=' + revision,
+    '-t',
+    'localhost/fasrite:' + version + '-' + t.cpu,
+    '-t',
+    'localhost/fasrite:dev',
+    context
+  );
+};
+
+for (const t of builds) {
+  await prepare(t);
+  if (format === 'image') image(t);
+}
