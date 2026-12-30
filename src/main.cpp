@@ -21,13 +21,14 @@ int main(int argc, char** argv) {
         uint16_t port = 10000;
         bool benchmark = false;
         bool versioning = false;
-        string location, service;
+        string location, service, config;
         bool specified_port = false;
         security options;
         for (int i = 1; i < argc; ++i) {
             const string_view option = argv[i];
             if (option == "--echo") benchmark = true;
             else if (option == "--versioning") versioning = true;
+            else if (option == "--accountConfigFilePath" && i+1<argc) config=argv[++i];
             else if (option == "--service" && i+1 < argc) service = argv[++i];
             else if (option == "--cert" && i+1 < argc) options.cert = argv[++i];
             else if (option == "--key" && i+1 < argc) options.key = argv[++i];
@@ -39,7 +40,7 @@ int main(int argc, char** argv) {
                 auto end = arg.data() + arg.size();
                 auto result = std::from_chars(arg.data(), end, port);
                 if (result.ec != std::errc{} || result.ptr != end) throw std::invalid_argument("Invalid port");
-            } else throw std::invalid_argument("Usage: fasrite [--echo] [--service all|blob|queue|table] [--port PORT] [--location DIR] [--versioning] [--cert PEM --key PEM [--oauth basic]]");
+            } else throw std::invalid_argument("Usage: fasrite [--echo] [--service all|blob|queue|table] [--port PORT] [--location DIR] [--versioning | --accountConfigFilePath [ACCOUNT:]FILE,...] [--cert PEM --key PEM [--oauth basic]]");
         }
         if (options.cert.empty()!=options.key.empty() || (options.oauth && options.cert.empty()))
             throw std::invalid_argument("TLS requires --cert and --key. Basic OAuth requires TLS.");
@@ -55,6 +56,22 @@ int main(int argc, char** argv) {
         if (service.empty()) service=specified_port || benchmark?"blob":"all";
         if (service=="all" && port>65533) throw std::invalid_argument("Insufficient port range");
         if (benchmark && service!="blob") throw std::invalid_argument("Echo requires a single listener");
+        if (versioning && !config.empty()) throw std::invalid_argument("Conflicting Blob versioning settings");
+        properties files;
+        for (string_view remaining(config);!remaining.empty();) {
+            auto end=remaining.find(',');
+            auto item=remaining.substr(0,end);
+            remaining.remove_prefix(end==string_view::npos?remaining.size():end+1);
+            const auto colon=item.find(':');
+            string owner(default_account);
+            if (colon!=string_view::npos && colon>1) {
+                owner=item.substr(0,colon);
+                item.remove_prefix(colon+1);
+            }
+            if (item.empty() || !accounts().contains(owner) || files.contains(owner))
+                throw std::invalid_argument("Invalid account configuration path");
+            files[owner]=item;
+        }
         const string names[]={"blob","queue","table"};
         std::vector<std::unique_ptr<storage>> stores;
         std::array<storage::registry,3> registries;
@@ -72,6 +89,13 @@ int main(int argc, char** argv) {
                 auto recovery=store.restore(root,name);
                 dispatcher.park();
                 if (!recovery.try_result()) throw std::runtime_error("Incomplete recovery");
+                if (i==0 && files.contains(owner)) {
+                    auto content=store.read_config(files.at(owner));
+                    dispatcher.park();
+                    auto result=content.try_result();
+                    if (!result) throw std::runtime_error("Incomplete account configuration");
+                    versioning_enabled(*result);
+                }
             }
         }
         if (stores.empty()) throw std::invalid_argument("Unknown service");
@@ -79,7 +103,7 @@ int main(int argc, char** argv) {
             if (service!="all" && service!=names[i]) continue;
             auto routes=std::make_shared<std::map<string,handler>>();
             for (const auto& [owner,store]:registries[i])
-                routes->emplace(owner,benchmark?handler(echo):i==0?blob_service(*store,versioning):
+                routes->emplace(owner,benchmark?handler(echo):i==0?blob_service(*store,versioning,get(files,owner)):
                     i==1?queue_service(*store):table_service(*store));
             handler handle=routes->begin()->second;
             if (routes->size()>1) handle=[routes](const http_request& req,body_reader& in,response_writer& out) {

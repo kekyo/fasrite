@@ -948,21 +948,26 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
         erase_prefix(store,batch,block_prefix(ctx));
         batch[key]=std::move(row);
     } else throw http_error{501,"NotImplemented"};
-    if (versioning && key==base && batch.contains(base) && version.empty() &&
+    if (key==base && batch.contains(base) && version.empty() &&
         (comp.empty() || comp=="blocklist" || comp=="metadata" || comp=="snapshot")) {
-        if (current && current->fields.contains("x-ms-version-id")) {
+        if (current && (versioning || current->fields.contains("x-ms-version-id"))) {
             auto old=*current;
             old.fields.erase("x-ms-is-current-version");
             old.fields["x-ms-lease-state"]="available";
             old.fields["x-ms-lease-status"]="unlocked";
-            batch[versions+current->fields.at("x-ms-version-id")]=std::move(old);
+            auto id=get(old.fields,"x-ms-version-id");
+            if (id.empty()) old.fields["x-ms-version-id"]=id=iso_date();
+            batch[versions+id]=std::move(old);
         }
-        if (batch[base]) {
+        if (batch[base] && versioning) {
             auto time=iso_date();
             auto& fields=batch[base]->fields;
             fields["x-ms-version-id"]=time;
             fields["x-ms-is-current-version"]="true";
             extra+="x-ms-version-id: "+time+"\r\n";
+        } else if (batch[base]) {
+            batch[base]->fields.erase("x-ms-version-id");
+            batch[base]->fields.erase("x-ms-is-current-version");
         }
     }
     if (comp!="lease" && batch.contains(key) && batch[key]) {
@@ -978,9 +983,14 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
     co_await out.reply(status,{},ctx.common+extra);
 }
 
-handler blob_service(storage& store,bool versioning) {
-    return azure_service(store,[&store,versioning](const context& ctx, body_reader& in, response_writer& out) {
-        return serve_blob(store,versioning,ctx,in,out);
+handler blob_service(storage& store,bool versioning,string config) {
+    return azure_service(store,[&store,versioning,config=std::move(config)](const context& ctx, body_reader& in, response_writer& out)->promise<void> {
+        bool enabled=versioning;
+        if (!config.empty()) {
+            auto data=co_await store.read_config(config);
+            enabled=versioning_enabled(data);
+        }
+        co_await serve_blob(store,enabled,ctx,in,out);
     });
 }
 } // namespace fasrite

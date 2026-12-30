@@ -41,6 +41,11 @@ const std::map<string,std::vector<string>>& accounts();
 /// @return Account name without the secondary suffix.
 string request_account(const http_request& req);
 
+/// Decode a Blob account configuration document.
+/// @param json Serialized account model.
+/// @return Whether changes preserve previous versions.
+bool versioning_enabled(const string& json);
+
 /// Decode a URL component, rejecting control characters.
 /// @param text Encoded input.
 /// @return Decoded string.

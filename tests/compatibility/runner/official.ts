@@ -109,9 +109,22 @@ for (const suite of inventory) {
     'build',
     name.replaceAll('/', '-') + '-' + mode + '.json'
   );
+  const versionConfig =
+    name === 'blob/apis/versioning.azurite.parity'
+      ? path + '/accounts.json'
+      : undefined;
+  if (versionConfig)
+    await writeFile(
+      versionConfig,
+      JSON.stringify({ isBlobVersioningEnabled: true })
+    );
   const flags = [
     ...(kind === 'blob' ? [] : ['--service', kind]),
-    ...(name.includes('versioning') ? ['--versioning'] : []),
+    ...(versionConfig
+      ? ['--accountConfigFilePath', versionConfig]
+      : name.includes('versioning')
+        ? ['--versioning']
+        : []),
     ...(tls ? ['--cert', cert, '--key', key] : []),
     ...(name.endsWith('/oauth') ? ['--oauth', 'basic'] : []),
     ...(mode === 'file' ? ['--location', path] : []),
@@ -163,7 +176,7 @@ for (const suite of inventory) {
         accounts,
         ...flags
       );
-    if (name.includes('versioning'))
+    if (name.includes('versioning') && !versionConfig)
       plain = await startConfiguredServerAt(
         0,
         accounts,
@@ -183,6 +196,9 @@ for (const suite of inventory) {
       FASRITE_TEST_PORT: String(server?.port ?? 0),
       FASRITE_UNVERSIONED_PORT: plain ? String(plain.port) : undefined,
       FASRITE_TEST_SERVICE: kind,
+      FASRITE_VERSION_CONFIG: versionConfig,
+      FASRITE_CONTRACT:
+        name === 'blob/apis/blob.versioning.contract' ? '1' : undefined,
       FASRITE_WINE: process.env.FASRITE_WINE,
       WINEPREFIX: process.env.WINEPREFIX,
       WINEARCH: process.env.WINEARCH,
@@ -190,7 +206,7 @@ for (const suite of inventory) {
     };
     if (mode === 'memory') env.AZURITE_TEST_INMEMORYPERSISTENCE = 'true';
     if (tls) env.NODE_EXTRA_CA_CERTS = cert;
-    if (server && kind === 'blob' && !tls)
+    if (server && kind === 'blob' && !tls && !env.FASRITE_CONTRACT)
       env.AZURITE_LIVE_TEST_CONNECTION_STRING = connectionString(server.port);
     const child = spawn(
       process.execPath,

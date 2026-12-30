@@ -72,6 +72,10 @@ public:
     /// @param service Service directory name.
     /// @return Completion of recovery.
     promise<void> restore(string root, string service);
+    /// Read a bounded account configuration through the platform I/O backend.
+    /// @param path JSON configuration selected by the operator.
+    /// @return Contents of the configuration.
+    promise<string> read_config(string path);
     /// Append a bounded slice to a private, uncommitted record.
     /// @param row Payload to extend.
     /// @param bytes Data valid until completion.
@@ -91,8 +95,9 @@ public:
 /// Configure the Blob handler.
 /// @param store Shared backing store for all connections.
 /// @param versioning Retain previous blob versions when enabled.
+/// @param config Optional account settings file, reread before each operation.
 /// @return Request handler for the Blob listener.
-handler blob_service(storage& store,bool versioning);
+handler blob_service(storage& store,bool versioning,string config={});
 /// Create the Queue request handler and rebuild its visibility indexes.
 /// @param store Queue service store.
 /// @return Request handler.

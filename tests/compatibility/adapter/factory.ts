@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module';
+import { writeFile } from 'node:fs/promises';
 
 const load = createRequire(
   new URL('../../../deps/azurite/package.json', import.meta.url)
@@ -21,13 +22,24 @@ factory.prototype.createServer = (...args: unknown[]) => {
   const plain = process.env.FASRITE_UNVERSIONED_PORT;
   const endpoint =
     plain &&
-    accountStore &&
-    !accountStore.hasBlobVersioningEnabledInConfiguration()
+    (accountStore
+      ? !accountStore.hasBlobVersioningEnabledInConfiguration()
+      : process.env.FASRITE_CONTRACT)
       ? Number(plain)
       : port;
   return {
     config: { host: '127.0.0.1', port: endpoint },
-    start: async () => {},
+    start: async () => {
+      const file = process.env.FASRITE_VERSION_CONFIG;
+      if (file && accountStore)
+        await writeFile(
+          file,
+          JSON.stringify({
+            isBlobVersioningEnabled:
+              accountStore.hasBlobVersioningEnabledInConfiguration(),
+          })
+        );
+    },
     close: async () => {},
     clean: async () => {},
   };

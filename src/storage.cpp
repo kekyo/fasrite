@@ -189,10 +189,12 @@ struct local_file {
     ~local_file(){CloseHandle(handle);}
 };
 
-static promise<string> load(string path) {
+static promise<string> load(string path,size_t limit=SIZE_MAX) {
     if (!std::filesystem::exists(path)) co_return string{};
     local_file file(open_file(path,OPEN_EXISTING));
-    string content(file_length(file.handle),'\0');
+    const auto length=file_length(file.handle);
+    if (length>limit) throw std::runtime_error("File exceeds configured size limit");
+    string content(length,'\0');
     auto bytes=std::as_writable_bytes(std::span(content));
     while (!bytes.empty()) {
         auto n=co_await cardio::win32::read(file.handle,bytes.first(std::min<size_t>(bytes.size(),1<<20)),content.size()-bytes.size());
@@ -227,7 +229,7 @@ static promise<void> make_directory(io_engine& io, string path) {
     }
 }
 
-static promise<string> load(io_engine& io, string path) {
+static promise<string> load(io_engine& io, string path,size_t limit=SIZE_MAX) {
     int fd;
     try {
         fd = co_await fs::open(io, path, O_RDONLY | O_CLOEXEC);
@@ -241,6 +243,7 @@ static promise<string> load(io_engine& io, string path) {
         for (;;) {
             auto n = co_await fs::read(io, fd, std::as_writable_bytes(std::span(buffer)));
             if (!n) break;
+            if (n>limit-content.size()) throw std::runtime_error("File exceeds configured size limit");
             content.append(buffer.data(),n);
         }
     } catch (...) {
@@ -267,6 +270,14 @@ storage::~storage() {
     if (folder >= 0) ::close(folder);
 }
 #endif
+
+promise<string> storage::read_config(string path) {
+#ifdef _WIN32
+    return load(std::move(path),65536);
+#else
+    return load(io,std::move(path),65536);
+#endif
+}
 
 promise<void> storage::restore(string root, string service) {
     if (root.empty()) co_return;

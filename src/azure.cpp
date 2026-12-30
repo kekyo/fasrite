@@ -203,6 +203,13 @@ const std::map<string,std::vector<string>>& accounts() {
     return configured;
 }
 
+bool versioning_enabled(const string& json) {
+    auto config=nlohmann::json::parse(json,nullptr,false);
+    auto value=config.find("isBlobVersioningEnabled");
+    if (value==config.end() || !value->is_boolean()) throw std::invalid_argument("Invalid Blob account configuration");
+    return value->get<bool>();
+}
+
 string request_account(const http_request& req) {
     auto host=lower(req.get("host"));
     auto dot=host.find('.');
