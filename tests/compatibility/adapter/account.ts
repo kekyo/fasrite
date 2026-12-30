@@ -26,3 +26,17 @@ export const connectionString = (port: number) =>
 /** Client shipped with the reference test suite. */
 export const blobSdk: typeof import('../../../deps/azurite/node_modules/@azure/storage-blob/dist/commonjs/index.js') =
   requireAzurite('@azure/storage-blob');
+
+/** Queue client used by the pinned official suite. */
+export const queueSdk: typeof import('../../../deps/azurite/node_modules/@azure/storage-queue/dist/commonjs/index.js') =
+  requireAzurite('@azure/storage-queue');
+/** Build a queue service client with retries disabled.
+ * @param port Local port.
+ * @returns SDK queue service.
+ */
+export const queues = (port: number) =>
+  new queueSdk.QueueServiceClient(
+    'http://127.0.0.1:' + port + '/' + account,
+    new queueSdk.StorageSharedKeyCredential(account, key),
+    { retryOptions: { maxTries: 1 } }
+  );

@@ -102,14 +102,55 @@ string decode(string_view text) {
     return result;
 }
 
+string fields(const record& row) {
+    string result;
+    for (auto& [name,value] : row.fields) {
+        if (!name.starts_with('@')) result += name + ": " + value + "\r\n";
+    }
+    return result;
+}
+
+void set_properties(const http_request& req, record& row) {
+    for (auto& [key,value] : req.fields) {
+        auto name = lower(key);
+        if (!name.starts_with("x-ms-meta-")) continue;
+        auto property = name.substr(10);
+        if (property.empty() || std::isdigit(static_cast<unsigned char>(property[0])) ||
+            !std::all_of(property.begin(), property.end(), [](unsigned char c) {
+                return std::isalnum(c) || c == '_';
+            })) throw http_error{400, "InvalidMetadata"};
+        row.fields[key] = value;
+    }
+}
+
+string metadata_xml(const record& row) {
+    string result = "<Metadata>";
+    for (auto& [name,value] : row.fields) {
+        if (!lower(name).starts_with("x-ms-meta-")) continue;
+        auto key = name.substr(10);
+        result += "<" + key + ">" + xml(value) + "</" + key + ">";
+    }
+    return result + "</Metadata>";
+}
+
+void set_metadata(const http_request& req, record& row) {
+    std::erase_if(row.fields,[](const auto& p){return lower(p.first).starts_with("x-ms-meta-");});
+    set_properties(req,row);
+}
+
 context::context(const http_request& request) : req(request), id(identifier()) {
     string_view target(req.target);
     auto q = target.find('?');
     raw_path = target.substr(0,q);
     auto host = lower(req.get("host"));
-    if (host.starts_with(string(account) + ".")) path = decode(string_view(raw_path).substr(1));
+    secondary=host.starts_with(string(account)+"-secondary.");
+    if (secondary || host.starts_with(string(account) + ".")) path = decode(string_view(raw_path).substr(1));
     else {
         auto prefix = "/" + string(account);
+        if (raw_path==prefix+"-secondary" || raw_path.starts_with(prefix+"-secondary/")) {
+            secondary=true;
+            raw_path.erase(prefix.size(),10);
+        }
         if (raw_path != prefix && !raw_path.starts_with(prefix + "/")) throw http_error{400, "InvalidUri"};
         if (raw_path != prefix) path = decode(string_view(raw_path).substr(prefix.size()+1));
     }
@@ -166,7 +207,7 @@ static time_t sas_date(const string& date) {
     return timegm(&tm);
 }
 
-static void check_sas(const context& ctx) {
+static void check_sas(const context& ctx,string_view service) {
     const auto& q=ctx.query;
     auto query=[&](string_view name){return get(q,name);};
     auto version=query("sv");
@@ -183,8 +224,14 @@ static void check_sas(const context& ctx) {
         for (auto name: {"sp","ss","srt","st","se","sip","spr","sv"}) message+=query(name)+"\n";
         if (version>="2020-12-06") message+=query("ses")+"\n";
         auto type=comp=="batch"?'o':ctx.path.empty()?'s':kind=="container"?'c':'o';
-        if (query("ss").find('b')==string::npos || query("srt").find(type)==string::npos)
+        if (service=="queue" && !ctx.path.empty()) type=ctx.path.find('/')==string::npos?'c':'o';
+        if (query("ss").find(service.front())==string::npos) throw http_error{403,"AuthorizationServiceMismatch"};
+        if (query("srt").find(type)==string::npos)
             throw http_error{403,"AuthorizationResourceTypeMismatch"};
+    } else if (service=="queue") {
+        if (ctx.path.empty()) throw http_error{403,"AuthorizationResourceTypeMismatch"};
+        message=permissions+"\n"+query("st")+"\n"+query("se")+"\n/queue/"+string(account)+"/"+ctx.path.substr(0,ctx.path.find('/'));
+        for (auto name: {"si","sip","spr","sv"}) message+="\n"+query(name);
     } else {
         if (resource!="c" && resource!="b" && resource!="bs" && resource!="bv")
             throw http_error{403,"AuthenticationFailed"};
@@ -206,6 +253,24 @@ static void check_sas(const context& ctx) {
     if (q.contains("spr") && query("spr")!="https,http" && !(ctx.req.encrypted && query("spr")=="https"))
         throw http_error{403,"AuthorizationProtocolMismatch"};
     const auto& method=ctx.req.method;
+    if (service=="queue") {
+        string required;
+        if (ctx.path.ends_with("/messages")) {
+            if (method=="POST") required="a";
+            else if (method=="GET") required=query("peekonly")=="true"?"r":"p";
+            else if (method=="DELETE" && account_sas) required="d";
+        } else if (ctx.path.find("/messages/")!=string::npos) {
+            if (method=="PUT") required="u";
+            if (method=="DELETE") required="p";
+        } else if (comp=="metadata" && (method=="GET" || method=="HEAD")) required="r";
+        else if (account_sas && comp!="acl") {
+            if (method=="GET") required=comp=="list"?"l":"r";
+            if (method=="DELETE") required="d";
+            if (method=="PUT") required=comp.empty()?"cw":"w";
+        }
+        if (permissions.find_first_of(required)==string::npos) throw http_error{403,"AuthorizationPermissionMismatch"};
+        return;
+    }
     // Each operation in an authenticated batch must also authenticate separately.
     if (comp=="batch" && method=="POST") return;
     char operation='w';
@@ -219,7 +284,7 @@ static void check_sas(const context& ctx) {
 
 // Only enabled explicitly on a TLS listener. Mirrors Azurite's basic, claims-only
 // emulator mode. Never use this for identity verification outside the emulator.
-static void check_bearer(string_view token) {
+static void check_bearer(string_view token,string_view service) {
     const auto first=token.find('.');
     const auto last=token.rfind('.');
     if (first==string_view::npos || first==last || !first || last+1>=token.size())
@@ -249,14 +314,14 @@ static void check_bearer(string_view token) {
         valid_issuer|=issuer.starts_with("https://"+string(host)+"/");
     bool valid_audience=audience=="https://storage.azure.com" || audience=="e406a681-f3d4-42a8-90b6-c2b029497af1";
     for (auto suffix: {"windows.net","chinacloudapi.cn","usgovcloudapi.net","cloudapi.de"})
-        valid_audience|=audience=="https://"+string(account)+".blob.core."+suffix;
+        valid_audience|=audience=="https://"+string(account)+"."+string(service)+".core."+suffix;
     if (!valid_issuer || !valid_audience) throw http_error{403,"AuthenticationFailed"};
 }
 
-void context::authenticate() const {
+void context::authenticate(string_view service) const {
     auto actual=req.get("authorization");
-    if (actual.empty() && query.contains("sig")) return check_sas(*this);
-    if (req.encrypted && req.oauth && actual.starts_with("Bearer ")) return check_bearer(actual.substr(7));
+    if (service!="table" && actual.empty() && query.contains("sig")) return check_sas(*this,service);
+    if (req.encrypted && req.oauth && actual.starts_with("Bearer ")) return check_bearer(actual.substr(7),service);
     auto date = req.get("x-ms-date");
     const string timestamp(date.empty() ? req.get("date") : date);
     std::tm tm{};
@@ -286,13 +351,15 @@ void context::authenticate() const {
     verify(actual,expected);
 }
 
-handler azure_service(storage& store,std::function<promise<void>(const context&, body_reader&, response_writer&)> operation) {
-    return [&store,operation = std::move(operation)](const http_request& req, body_reader& in,
+handler azure_service(storage& store,std::function<promise<void>(const context&, body_reader&, response_writer&)> operation,string service) {
+    return [&store,service=std::move(service),operation = std::move(operation)](const http_request& req, body_reader& in,
                                               response_writer& out) -> promise<void> {
         context ctx(req);
         http_error failure{};
         try {
-            if (req.method!="OPTIONS") ctx.authenticate();
+            if (req.method!="OPTIONS") ctx.authenticate(service);
+            if (ctx.secondary && req.method!="OPTIONS" && req.method!="HEAD" && req.method!="GET")
+                throw http_error{403,"AuthorizationFailure"};
             if (co_await handle_control(store,ctx,in,out)) co_return;
             co_await operation(ctx, in, out);
             co_return;
@@ -300,6 +367,8 @@ handler azure_service(storage& store,std::function<promise<void>(const context&,
             failure = error;
         }
         auto message=failure.code;
+        if (failure.code=="OutOfRangeQueryParameterValue") message="One of the query parameters specified in the request URI is outside the permissible range.";
+        if (failure.code=="RequestBodyTooLarge") message="The request body is too large and exceeds the maximum permissible limit.";
         if (failure.code=="InvalidCorsRequest") message="A required CORS header is not present.";
         if (failure.code=="CorsPreflightFailure") message="CORS not enabled or no matching rule found for this request.";
         if (failure.code=="ConditionNotMet") message="The condition specified using HTTP conditional header(s) is not met.";

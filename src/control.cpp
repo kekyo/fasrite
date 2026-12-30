@@ -75,7 +75,7 @@ static string cors(const record& config,const http_request& req,bool preflight) 
         return result;
     }
     if (preflight) throw http_error{403,"CorsPreflightFailure"};
-    return {};
+    return config.fields.contains("1AllowedOrigins")?"Vary: Origin\r\n":"";
 }
 
 promise<bool> handle_control(storage& store,context& ctx,body_reader& in,response_writer& out) {
@@ -92,6 +92,14 @@ promise<bool> handle_control(storage& store,context& ctx,body_reader& in,respons
         }
     }
     auto comp=get(ctx.query,"comp");
+    if (comp=="stats" && ctx.path.empty() && req.method=="GET") {
+        if (!ctx.secondary) throw http_error{400,"InvalidQueryParameterValue"};
+        co_await read_text(in);
+        auto body="<StorageServiceStats><GeoReplication><Status>live</Status><LastSyncTime>"+
+            http_date()+"</LastSyncTime></GeoReplication></StorageServiceStats>";
+        co_await out.reply(200,body,ctx.common+"Content-Type: application/xml\r\n");
+        co_return true;
+    }
     if (comp=="properties" && get(ctx.query,"restype")=="service" && ctx.path.empty()) {
         auto text=co_await read_text(in);
         if (req.method=="GET") {

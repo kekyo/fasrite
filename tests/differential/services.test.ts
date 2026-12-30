@@ -3,7 +3,11 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { startReference } from './reference.ts';
 import { startServer } from '../server.ts';
-import { blobSdk, connectionString } from '../compatibility/adapter/account.ts';
+import {
+  blobSdk,
+  connectionString,
+  queues,
+} from '../compatibility/adapter/account.ts';
 
 const compare = async (
   service: 'blob' | 'queue' | 'table',
@@ -56,6 +60,32 @@ test('Blob range bytes, headers, and error code match the reference', async () =
       reply.blobType,
       Buffer.concat(parts).toString(),
       error,
+    ];
+  });
+});
+
+test('Queue peek, receive and stale receipt match the reference', async () => {
+  await compare('queue', async (port) => {
+    const queue = queues(port).getQueueClient('differential');
+    await queue.create();
+    const posted = await queue.sendMessage('A<&>');
+    const peek = (await queue.peekMessages()).peekedMessageItems[0];
+    const received = (await queue.receiveMessages()).receivedMessageItems[0];
+    const failure = await queue
+      .deleteMessage(received.messageId, 'invalid')
+      .then(
+        () => null,
+        (e) => [e.statusCode, e.code]
+      );
+    await queue.deleteMessage(received.messageId, received.popReceipt);
+    return [
+      posted.messageId === peek.messageId,
+      peek.messageText,
+      peek.dequeueCount,
+      received.dequeueCount,
+      received.messageText,
+      failure,
+      (await queue.getProperties()).approximateMessagesCount,
     ];
   });
 });

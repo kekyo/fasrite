@@ -83,4 +83,8 @@ public:
 /// @param versioning Retain previous blob versions when enabled.
 /// @return Request handler for the Blob listener.
 handler blob_service(storage& store,bool versioning);
+/// Create the Queue request handler and rebuild its visibility indexes.
+/// @param store Queue service store.
+/// @return Request handler.
+handler queue_service(storage& store);
 } // namespace fasrite

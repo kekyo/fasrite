@@ -9,31 +9,12 @@
 
 namespace fasrite {
 
-static string fields(const record& row) {
-    string result;
-    for (auto& [name,value] : row.fields) {
-        if (!name.starts_with('@')) result += name + ": " + value + "\r\n";
-    }
-    return result;
-}
 
 static void stamp(record& row) {
     row.fields["ETag"] = "\"" + identifier() + "\"";
     row.fields["Last-Modified"] = http_date();
 }
 
-static void set_properties(const http_request& req, record& row) {
-    for (auto& [key,value] : req.fields) {
-        auto name = lower(key);
-        if (!name.starts_with("x-ms-meta-")) continue;
-        auto property = name.substr(10);
-        if (property.empty() || std::isdigit(static_cast<unsigned char>(property[0])) ||
-            !std::all_of(property.begin(), property.end(), [](unsigned char c) {
-                return std::isalnum(c) || c == '_';
-            })) throw http_error{400, "InvalidMetadata"};
-        row.fields[key] = value;
-    }
-}
 
 
 static promise<void> upload(storage& store, const http_request& req, body_reader& in, record& row) {
@@ -115,15 +96,6 @@ static void erase_prefix(const storage& store, changes& batch, const string& pre
         batch[it->first] = std::nullopt;
 }
 
-static string metadata_xml(const record& row) {
-    string result = "<Metadata>";
-    for (auto& [name,value] : row.fields) {
-        if (!lower(name).starts_with("x-ms-meta-")) continue;
-        auto key = name.substr(10);
-        result += "<" + key + ">" + xml(value) + "</" + key + ">";
-    }
-    return result + "</Metadata>";
-}
 
 static string list(const storage& store, const context& ctx, const string& container) {
     const auto& q = ctx.query;
@@ -373,10 +345,6 @@ static string update_headers(const record& row) {
         "\r\nx-ms-request-server-encrypted: true\r\n";
 }
 
-static void set_metadata(const http_request& req, record& row) {
-    std::erase_if(row.fields,[](const auto& p){return lower(p.first).starts_with("x-ms-meta-");});
-    set_properties(req,row);
-}
 
 static promise<void> download(storage& store, const context& ctx, record row, response_writer& out) {
     auto range = range_of(ctx.req);

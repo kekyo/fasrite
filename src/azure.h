@@ -47,6 +47,26 @@ string http_date(time_t time = std::time(nullptr));
 /// @return Property value or an empty string.
 string get(const properties& values, string_view name);
 
+/// Serialize non-internal response fields.
+/// @param row Service record.
+/// @return Serialized record fields.
+string fields(const record& row);
+
+/// Validate and attach user metadata.
+/// @param req Request with metadata headers.
+/// @param row Service record.
+void set_properties(const http_request& req, record& row);
+
+/// Serialize a metadata element.
+/// @param row Service record.
+/// @return Serialized record fields.
+string metadata_xml(const record& row);
+
+/// Replace user metadata.
+/// @param req Request with metadata headers.
+/// @param row Service record.
+void set_metadata(const http_request& req, record& row);
+
 /// Request routing and common Azure response fields.
 struct context {
     const http_request& req; ///< Request being served.
@@ -55,13 +75,15 @@ struct context {
     properties query; ///< Decoded query parameters.
     string id; ///< Service request identifier.
     string common; ///< Response headers shared by service operations.
+    bool secondary = false; ///< Read-only secondary endpoint.
 
     /// Parse a request target.
     /// @param request Parsed message head.
     explicit context(const http_request& request);
     /// Verify a Shared Key signature before reading the body.
+    /// @param service Target service.
     /// @throws http_error If the account, timestamp or signature is invalid.
-    void authenticate() const;
+    void authenticate(string_view service) const;
 };
 
 /// Serve service properties and CORS requests.
@@ -75,6 +97,7 @@ promise<bool> handle_control(storage& store,context& ctx,body_reader& in,respons
 /// Run an operation with Azure error serialization and authentication.
 /// @param store Service-local storage.
 /// @param operation Service function receiving authenticated context and streams.
+/// @param service Storage service name.
 /// @return Handler for the HTTP listener.
-handler azure_service(storage& store,std::function<promise<void>(const context&, body_reader&, response_writer&)> operation);
+handler azure_service(storage& store,std::function<promise<void>(const context&, body_reader&, response_writer&)> operation,string service="blob");
 } // namespace fasrite

@@ -1,6 +1,6 @@
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { startServerAt } from '../../server.ts';
 import { connectionString } from '../adapter/account.ts';
@@ -75,8 +75,8 @@ for (const suite of inventory) {
     /table\/(auth\/|apis\/table\.(batch|entity\.(apostrophe\.data|azure|issues|query)))/.test(
       name
     );
-  const cert = path + '/cert.pem',
-    key = path + '/key.pem';
+  const cert = path + '/tests/server.cert',
+    key = path + '/tests/server.key';
   const report = resolve(
     'build',
     name.replaceAll('/', '-') + '-' + mode + '.json'
@@ -91,6 +91,7 @@ for (const suite of inventory) {
   let server;
   try {
     await rm(report, { force: true });
+    if (tls) await mkdir(path + '/tests');
     if (tls)
       execFileSync(
         'openssl',
