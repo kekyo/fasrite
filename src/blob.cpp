@@ -1,5 +1,6 @@
 #include <libxml/parser.h>
 #include "azure.h"
+#include "lease.h"
 #include <algorithm>
 #include <charconv>
 #include <openssl/evp.h>
@@ -162,6 +163,8 @@ static string list(const storage& store, const context& ctx, const string& conta
             result += "<BlobType>"+get(props,"x-ms-blob-type")+"</BlobType><Content-Length>"+
                 std::to_string(row.size)+"</Content-Length><Content-Type>"+xml(get(props,"Content-Type"))+
                 "</Content-Type><Content-MD5>"+get(props,"Content-MD5")+"</Content-MD5>";
+            if (props.contains("x-ms-blob-sealed"))
+                result+="<Sealed>"+props.at("x-ms-blob-sealed")+"</Sealed>";
         }
         result += "</Properties>";
         if (get(q,"include").find("metadata") != string::npos) result += metadata_xml(row);
@@ -405,7 +408,11 @@ static promise<void> serve_blob(storage& store, const context& ctx, body_reader&
     if (read) {
         if (!store.rows.contains(container_key)) throw http_error{404,"ContainerNotFound"};
         auto it=store.rows.find(key);
-        const record* current=it==store.rows.end()?nullptr:&it->second;
+        record* current=it==store.rows.end()?nullptr:&it->second;
+        if (current) {
+            refresh_lease(*current);
+            check_lease(req,*current,directory,false);
+        }
         if (comp=="blocklist") {
             auto body=block_list(store,ctx,current);
             co_await out.reply(200,body,ctx.common+"Content-Type: application/xml\r\n");
@@ -428,6 +435,10 @@ static promise<void> serve_blob(storage& store, const context& ctx, body_reader&
         get(store.rows.at(container_key).fields,"@identity")!=original)) throw http_error{404,"ContainerNotFound"};
     auto it=store.rows.find(key);
     auto current=it==store.rows.end()?nullptr:&it->second;
+    if (current) {
+        refresh_lease(*current);
+        if (comp!="lease") check_lease(req,*current,directory,!directory || req.method=="DELETE");
+    }
     changes batch;
     int status=201;
     string extra;
@@ -447,7 +458,25 @@ static promise<void> serve_blob(storage& store, const context& ctx, body_reader&
             erase_prefix(store,batch,snapshots);
         }
         status=202;
+        if (!directory) extra="x-ms-delete-type-permanent: true\r\n";
     } else if (req.method!="PUT") throw http_error{405,"UnsupportedHttpVerb"};
+    else if (comp=="lease") {
+        if (!current) throw http_error{404,directory?"ContainerNotFound":"BlobNotFound"};
+        conditions(req,current,false);
+        auto row=*current;
+        extra=update_headers(row)+change_lease(req,row,status);
+        batch[key]=std::move(row);
+    } else if (comp=="seal") {
+        if (!current) throw http_error{404,"BlobNotFound"};
+        if (current->fields.at("x-ms-blob-type")!="AppendBlob") throw http_error{409,"InvalidBlobType"};
+        if (get(current->fields,"x-ms-blob-sealed")=="true") throw http_error{409,"BlobAlreadySealed"};
+        auto row=*current;
+        row.fields["x-ms-blob-sealed"]="true";
+        stamp(row);
+        extra=update_headers(row);
+        batch[key]=std::move(row);
+        status=200;
+    }
     else if (directory && comp.empty()) {
         if (current) throw http_error{409,"ContainerAlreadyExists"};
         if (container.size()<3 || container.size()>63) throw http_error{400,"OutOfRangeInput"};
@@ -468,7 +497,18 @@ static promise<void> serve_blob(storage& store, const context& ctx, body_reader&
         auto row=*current;
         if (comp=="metadata") set_metadata(req,row);
         else {
-            content_properties(req,row);
+            auto action=req.get("x-ms-sequence-number-action");
+            if (!action.empty()) {
+                auto& value=row.fields.at("x-ms-blob-sequence-number");
+                auto n=numeric(value);
+                auto specified=req.get("x-ms-blob-sequence-number");
+                if (action=="increment") ++n;
+                else if (action=="max") n=std::max(n,numeric(specified));
+                else if (action=="update") n=numeric(specified);
+                else throw http_error{400,"InvalidHeaderValue"};
+                value=std::to_string(n);
+                extra+="x-ms-blob-sequence-number: "+value+"\r\n";
+            } else if (req.get("x-ms-blob-content-length").empty()) content_properties(req,row);
             if (auto size=req.get("x-ms-blob-content-length"); !size.empty()) {
                 auto length=numeric(size);
                 if (length%512 || row.fields["x-ms-blob-type"]!="PageBlob") throw http_error{400,"InvalidHeaderValue"};
@@ -478,7 +518,7 @@ static promise<void> serve_blob(storage& store, const context& ctx, body_reader&
             }
         }
         stamp(row);
-        extra=update_headers(row);
+        extra+=update_headers(row);
         batch[key]=std::move(row);
         status=200;
     } else if (directory || slash==string::npos || !snapshot.empty()) throw http_error{400,"InvalidOperation"};
@@ -508,6 +548,8 @@ static promise<void> serve_blob(storage& store, const context& ctx, body_reader&
         auto row=*current;
         if (comp=="appendblock") {
             if (row.fields["x-ms-blob-type"]!="AppendBlob") throw http_error{409,"InvalidBlobType"};
+            if (get(row.fields,"x-ms-blob-sealed")=="true") throw http_error{409,"BlobIsSealed"};
+            if (!payload.size) throw http_error{400,"InvalidHeaderValue"};
             auto pos=req.get("x-ms-blob-condition-appendpos");
             auto max=req.get("x-ms-blob-condition-maxsize");
             if (!pos.empty() && numeric(pos)!=row.size) throw http_error{412,"AppendPositionConditionNotMet"};
@@ -539,6 +581,9 @@ static promise<void> serve_blob(storage& store, const context& ctx, body_reader&
         auto row=std::move(payload);
         initialize(row);
         if (current) row.fields["x-ms-creation-time"]=current->fields.at("x-ms-creation-time");
+        if (current && get(current->fields,"x-ms-lease-status")=="locked")
+            for (auto name: {"@lease","@duration","@until","x-ms-lease-status","x-ms-lease-state","x-ms-lease-duration"})
+                if (current->fields.contains(name)) row.fields[name]=current->fields.at(name);
         set_properties(req,row);
         content_properties(req,row);
         row.fields["x-ms-blob-type"]=type;
@@ -553,13 +598,24 @@ static promise<void> serve_blob(storage& store, const context& ctx, body_reader&
             auto seq=req.get("x-ms-blob-sequence-number");
             row.fields["x-ms-blob-sequence-number"]=seq.empty()?"0":std::to_string(numeric(seq));
             extra="x-ms-blob-sequence-number: "+row.fields["x-ms-blob-sequence-number"]+"\r\n";
-        } else if (type=="AppendBlob") row.fields["x-ms-blob-committed-block-count"]="0";
+        } else if (type=="AppendBlob") {
+            row.fields["x-ms-blob-committed-block-count"]="0";
+            row.fields["x-ms-blob-sealed"]="false";
+        }
         else if (type=="BlockBlob") extra="Content-MD5: "+row.fields["Content-MD5"]+"\r\n";
         else throw http_error{400,"InvalidBlobType"};
         extra+=update_headers(row);
         erase_prefix(store,batch,block_prefix(ctx));
         batch[key]=std::move(row);
     } else throw http_error{501,"NotImplemented"};
+    if (comp!="lease" && batch.contains(key) && batch[key]) {
+        auto& properties=batch[key]->fields;
+        if (get(properties,"x-ms-lease-status")=="unlocked") {
+            properties.erase("@lease");
+            properties.erase("@duration");
+            properties["x-ms-lease-state"]="available";
+        }
+    }
     co_await store.commit(std::move(batch));
     guard.release();
     co_await out.reply(status,{},ctx.common+extra);
