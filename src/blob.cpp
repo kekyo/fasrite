@@ -1,3 +1,4 @@
+#include <libxml/parser.h>
 #include "azure.h"
 #include <algorithm>
 #include <charconv>
@@ -31,9 +32,6 @@ static void set_properties(const http_request& req, record& row) {
     }
 }
 
-static promise<void> empty_body(body_reader& in) {
-    if (!(co_await in.next()).empty()) throw http_error{400, "InvalidOperation"};
-}
 
 static promise<void> upload(storage& store, const http_request& req, body_reader& in, record& row) {
     auto expected = req.get("x-ms-blob-content-md5");
@@ -46,7 +44,7 @@ static promise<void> upload(storage& store, const http_request& req, body_reader
         auto part = co_await in.next();
         if (part.empty()) break;
         if (!EVP_DigestUpdate(md.get(),part.data(),part.size())) throw std::runtime_error("MD5 update failed");
-        if (!crc_header.empty()) crc = crc64(part,crc);
+        crc = crc64(part,crc);
         co_await store.append(row,part);
     }
     unsigned char digest[EVP_MAX_MD_SIZE];
@@ -58,10 +56,11 @@ static promise<void> upload(storage& store, const http_request& req, body_reader
         if (expected.size() != 24 || !expected.ends_with("==")) throw http_error{400,"InvalidMd5"};
         throw http_error{400,"Md5Mismatch"};
     }
-    if (!crc_header.empty()) {
+    {
         string little;
         for (int i = 0; i < 8; ++i) little += static_cast<char>(crc >> (8*i));
-        if (crc_header != base64(little)) throw http_error{400,"Crc64Mismatch"};
+        row.fields["@crc"] = base64(little);
+        if (!crc_header.empty() && crc_header != row.fields["@crc"]) throw http_error{400,"Crc64Mismatch"};
     }
     row.fields["Content-MD5"] = hash;
 }
@@ -94,126 +93,481 @@ static std::vector<extent> slice(const record& row, uint64_t start, uint64_t siz
             continue;
         }
         auto n = std::min(size,part.size - start);
-        result.push_back({part.memory,part.offset + start,n});
+        result.push_back({part.memory,part.offset == extent::hole ? extent::hole : part.offset + start,n});
         size -= n;
         start = 0;
     }
     return result;
 }
 
+
+static uint64_t numeric(string_view input) {
+    uint64_t n;
+    if (!decimal(input,n)) throw http_error{400,"InvalidHeaderValue"};
+    return n;
+}
+
+static void erase_prefix(const storage& store, changes& batch, const string& prefix) {
+    for (auto it = store.rows.lower_bound(prefix); it != store.rows.end() && it->first.starts_with(prefix); ++it)
+        batch[it->first] = std::nullopt;
+}
+
+static string metadata_xml(const record& row) {
+    string result = "<Metadata>";
+    for (auto& [name,value] : row.fields) {
+        if (!lower(name).starts_with("x-ms-meta-")) continue;
+        auto key = name.substr(10);
+        result += "<" + key + ">" + xml(value) + "</" + key + ">";
+    }
+    return result + "</Metadata>";
+}
+
+static string list(const storage& store, const context& ctx, const string& container) {
+    const auto& q = ctx.query;
+    auto prefix = get(q,"prefix"), marker = get(q,"marker"), delimiter = get(q,"delimiter");
+    bool containers = container.empty();
+    auto base = containers ? string("c/") : "b/"+container+"/";
+    auto limit = q.contains("maxresults") ? std::min<uint64_t>(5000,numeric(q.at("maxresults"))) : 5000;
+    if (!limit) throw http_error{400,"OutOfRangeQueryParameterValue"};
+    string result = "<EnumerationResults ServiceEndpoint=\"http://" + xml(ctx.req.get("host")) +
+        "/" + string(account) + "\" ContainerName=\"" + xml(container) + "\"><Prefix>" + xml(prefix) +
+        "</Prefix><Marker>" + xml(marker) + "</Marker><MaxResults>" + std::to_string(limit) +
+        "</MaxResults><Delimiter>" + xml(delimiter) + "</Delimiter>";
+    result += containers ? "<Containers>" : "<Blobs>";
+    string next, last, directory;
+    for (auto it = store.rows.lower_bound(base+prefix); it != store.rows.end() && it->first.starts_with(base+prefix); ++it) {
+        auto name = it->first.substr(base.size());
+        auto pos = delimiter.empty() ? string::npos : name.find(delimiter,prefix.size());
+        if (pos != string::npos) {
+            name.resize(pos+delimiter.size());
+            if (name == directory) continue;
+            directory = name;
+        }
+        if (name <= marker) continue;
+        if (!limit) { next = last; break; }
+        --limit;
+        last = name;
+        if (pos != string::npos) {
+            result += "<BlobPrefix><Name>"+xml(name)+"</Name></BlobPrefix>";
+            continue;
+        }
+        const auto& row = it->second;
+        const auto& props = row.fields;
+        result += containers ? "<Container>" : "<Blob>";
+        result += "<Name>" + xml(name) + "</Name><Properties><Last-Modified>" +
+            get(props,"Last-Modified") + "</Last-Modified><Etag>" + xml(get(props,"ETag")) +
+            "</Etag><LeaseStatus>" + get(props,"x-ms-lease-status") + "</LeaseStatus><LeaseState>" +
+            get(props,"x-ms-lease-state") + "</LeaseState>";
+        if (!containers) {
+            result += "<BlobType>"+get(props,"x-ms-blob-type")+"</BlobType><Content-Length>"+
+                std::to_string(row.size)+"</Content-Length><Content-Type>"+xml(get(props,"Content-Type"))+
+                "</Content-Type><Content-MD5>"+get(props,"Content-MD5")+"</Content-MD5>";
+        }
+        result += "</Properties>";
+        if (get(q,"include").find("metadata") != string::npos) result += metadata_xml(row);
+        result += containers ? "</Container>" : "</Blob>";
+    }
+    result += containers ? "</Containers>" : "</Blobs>";
+    return result+"<NextMarker>"+xml(next)+"</NextMarker></EnumerationResults>";
+}
+
+static string block_prefix(const context& ctx) {
+    return "u/"+ctx.path+'\0';
+}
+
+static string block_list(const storage& store,const context& ctx,const record* row) {
+    string result = "<BlockList>";
+    const auto kind = get(ctx.query,"blocklisttype");
+    auto prefix = block_prefix(ctx);
+    if (!row) {
+        auto first = store.rows.lower_bound(prefix);
+        if (first == store.rows.end() || !first->first.starts_with(prefix)) throw http_error{404,"BlobNotFound"};
+    }
+    if (kind != "uncommitted") {
+        result += "<CommittedBlocks>";
+        if (row) {
+            for (int i = 0; ; ++i) {
+                auto suffix = std::to_string(i);
+                auto id = get(row->fields,"@id"+suffix);
+                if (id.empty()) break;
+                result += "<Block><Name>"+xml(id)+"</Name><Size>"+row->fields.at("@length"+suffix)+"</Size></Block>";
+            }
+        }
+        result += "</CommittedBlocks>";
+    }
+    if (kind == "all" || kind == "uncommitted") {
+        result += "<UncommittedBlocks>";
+        for (auto it=store.rows.lower_bound(prefix); it!=store.rows.end() && it->first.starts_with(prefix); ++it)
+            result += "<Block><Name>"+xml(it->first.substr(prefix.size()))+"</Name><Size>"+
+                std::to_string(it->second.size)+"</Size></Block>";
+        result += "</UncommittedBlocks>";
+    }
+    return result+"</BlockList>";
+}
+
+static void assemble(const storage& store, const context& ctx, const record* previous, const string& text, record& row) {
+    // The request consists of a flat list of block IDs. No DTDs or external entities.
+    if (text.find("<!DOCTYPE") != string::npos) throw http_error{400,"InvalidXmlDocument"};
+    std::unique_ptr<xmlDoc,decltype(&xmlFreeDoc)> doc(
+        xmlReadMemory(text.data(),text.size(),nullptr,"UTF-8",XML_PARSE_NONET|XML_PARSE_NOERROR|XML_PARSE_NOWARNING),
+        xmlFreeDoc);
+    auto root = doc ? xmlDocGetRootElement(doc.get()) : nullptr;
+    if (!root || doc->intSubset || doc->extSubset || !xmlStrEqual(root->name,BAD_CAST "BlockList"))
+        throw http_error{400,"InvalidXmlDocument"};
+    std::map<string,std::pair<uint64_t,uint64_t>> committed;
+    uint64_t offset = 0;
+    if (previous) {
+        for (size_t i = 0; ; ++i) {
+            auto suffix = std::to_string(i);
+            auto id = get(previous->fields,"@id"+suffix);
+            if (id.empty()) break;
+            auto length = numeric(previous->fields.at("@length"+suffix));
+            committed[id] = {offset,length};
+            offset += length;
+        }
+    }
+    unsigned count = 0;
+    for (auto node = root->children; node; node = node->next) {
+        if (node->type != XML_ELEMENT_NODE) continue;
+        string kind(reinterpret_cast<const char*>(node->name));
+        if (kind != "Latest" && kind != "Committed" && kind != "Uncommitted") throw http_error{400,"InvalidXmlDocument"};
+        std::unique_ptr<xmlChar,xmlFreeFunc> content(xmlNodeGetContent(node),xmlFree);
+        if (!content) throw http_error{400,"InvalidXmlDocument"};
+        string id(reinterpret_cast<const char*>(content.get()));
+        auto it = store.rows.find(block_prefix(ctx)+id);
+        uint64_t size;
+        if (kind != "Committed" && it != store.rows.end()) {
+            auto& block = it->second;
+            row.chunks.insert(row.chunks.end(),block.chunks.begin(),block.chunks.end());
+            size = block.size;
+        } else if (kind != "Uncommitted" && previous && committed.contains(id)) {
+            auto [start,n] = committed.at(id);
+            auto parts = slice(*previous,start,n);
+            row.chunks.insert(row.chunks.end(),parts.begin(),parts.end());
+            size = n;
+        } else throw http_error{400,"InvalidBlockList"};
+        row.size += size;
+        if (count >= 50000) throw http_error{400,"BlockListTooLong"};
+        auto suffix = std::to_string(count++);
+        row.fields["@id"+suffix] = id;
+        row.fields["@length"+suffix] = std::to_string(size);
+    }
+}
+
+static void content_properties(const http_request& req, record& row) {
+    row.fields["Content-Type"] = "application/octet-stream";
+    for (string name : {"content-type","cache-control","content-disposition","content-language","content-encoding"}) {
+        auto value = req.get("x-ms-blob-"+name);
+        if (value.empty() && name=="content-type" && req.get("x-ms-blob-type")=="BlockBlob")
+            value = req.get("content-type");
+        if (name=="content-type") name="Content-Type";
+        if (!value.empty()) row.fields[name]=value;
+        else if (name!="Content-Type") row.fields.erase(name);
+    }
+}
+
+static void update_pages(record& row, const http_request& req, const record& payload) {
+    auto range = range_of(req);
+    if (!range) throw http_error{400,"InvalidHeaderValue"};
+    auto [start,end] = *range;
+    if (end >= row.size || start % 512 || end % 512 != 511) throw http_error{416,"InvalidPageRange"};
+    auto size = end+1-start;
+    bool clear = req.get("x-ms-page-write") == "clear";
+    if (payload.size != (clear ? 0 : size)) throw http_error{400,"InvalidPageRange"};
+    auto result = slice(row,0,start);
+    if (clear) result.push_back({nullptr,extent::hole,size});
+    else result.insert(result.end(),payload.chunks.begin(),payload.chunks.end());
+    auto after = slice(row,end+1,row.size-end-1);
+    result.insert(result.end(),after.begin(),after.end());
+    row.chunks = std::move(result);
+}
+
+static string page_ranges(const record& row) {
+    string result="<PageList>";
+    uint64_t pos=0,start=0;
+    for (auto& part: row.chunks) {
+        if (part.offset == extent::hole) {
+            if (start<pos) result+="<PageRange><Start>"+std::to_string(start)+"</Start><End>"+std::to_string(pos-1)+"</End></PageRange>";
+            start=pos+part.size;
+        }
+        pos+=part.size;
+    }
+    if (start<pos) result+="<PageRange><Start>"+std::to_string(start)+"</Start><End>"+std::to_string(pos-1)+"</End></PageRange>";
+    return result+"</PageList>";
+}
+
+static time_t parse_date(string_view value) {
+    std::tm tm{};
+    if (!strptime(string(value).c_str(),"%a, %d %b %Y %H:%M:%S GMT",&tm)) throw http_error{400,"InvalidHeaderValue"};
+    return timegm(&tm);
+}
+
+static void conditions(const http_request& req, const record* current, bool read) {
+    auto match=req.get("if-match"), exclude=req.get("if-none-match");
+    if (read && exclude=="*") throw http_error{400,"UnsatisfiableCondition"};
+    auto modified=req.get("if-modified-since"), unmodified=req.get("if-unmodified-since");
+    if (!current) {
+        if (read) throw http_error{404,"BlobNotFound"};
+        if (!match.empty()) throw http_error{412,"ConditionNotMet"};
+        return;
+    }
+    auto tag=get(current->fields,"ETag");
+    if (!match.empty() && match!="*" && !match.starts_with("*,") && match!=tag) throw http_error{412,"ConditionNotMet"};
+    if (!unmodified.empty() && parse_date(unmodified)<parse_date(current->fields.at("Last-Modified")))
+        throw http_error{412,"ConditionNotMet"};
+    if (exclude=="*" || (!exclude.empty() && exclude==tag) ||
+        (!modified.empty() && parse_date(modified)>=parse_date(current->fields.at("Last-Modified"))))
+        throw http_error{read?304:412,"ConditionNotMet"};
+}
+
+static void initialize(record& row) {
+    stamp(row);
+    row.fields["x-ms-creation-time"]=row.fields["Last-Modified"];
+    row.fields["x-ms-lease-status"]="unlocked";
+    row.fields["x-ms-lease-state"]="available";
+    row.fields["x-ms-server-encrypted"]="true";
+}
+
+static string update_headers(const record& row) {
+    return "ETag: "+row.fields.at("ETag")+"\r\nLast-Modified: "+row.fields.at("Last-Modified")+
+        "\r\nx-ms-request-server-encrypted: true\r\n";
+}
+
+static void set_metadata(const http_request& req, record& row) {
+    std::erase_if(row.fields,[](const auto& p){return lower(p.first).starts_with("x-ms-meta-");});
+    set_properties(req,row);
+}
+
+static promise<void> download(storage& store, const context& ctx, record row, response_writer& out) {
+    auto range = range_of(ctx.req);
+    int status = 200;
+    if (ctx.req.method == "GET" && range) {
+        auto [start,end] = *range;
+        if (start > row.size || (row.size && start == row.size) || (!row.size && end && end!=UINT64_MAX))
+            throw http_error{416,"InvalidRange"};
+        if (row.size) {
+            end = std::min(end,row.size-1);
+            row.fields["Content-Range"] = "bytes " + std::to_string(start) + "-" +
+                std::to_string(end) + "/" + std::to_string(row.size);
+            row.fields.erase("Content-MD5");
+            row.chunks = slice(row,start,end-start+1);
+            row.size = end-start+1;
+            status = 206;
+            if (ctx.req.get("x-ms-range-get-content-md5")=="true") {
+                if (row.size > 4*1024*1024) throw http_error{400,"OutOfRangeInput"};
+                string payload;
+                response_writer collector{{},[&payload](string_view data)->promise<void>{payload+=data;co_return;}};
+                co_await store.send(row,collector);
+                unsigned char digest[EVP_MAX_MD_SIZE];
+                unsigned int length=0;
+                if (!EVP_Digest(payload.data(),payload.size(),digest,&length,EVP_md5(),nullptr))
+                    throw std::runtime_error("MD5 failed");
+                row.fields["Content-MD5"]=base64({reinterpret_cast<char*>(digest),length});
+                row.chunks={{std::make_shared<string>(std::move(payload)),0,row.size}};
+            }
+        }
+    }
+    co_await out.begin(status,row.size,ctx.common+fields(row)+"Accept-Ranges: bytes\r\n");
+    if (ctx.req.method=="GET") co_await store.send(row,out);
+}
+
 static promise<void> serve_blob(storage& store, const context& ctx, body_reader& in, response_writer& out) {
-    auto& req = ctx.req;
-    auto slash = ctx.path.find('/');
-    auto container = ctx.path.substr(0, slash);
-    auto key = "c/" + container;
-    auto comp = get(ctx.query, "comp");
-    if (get(ctx.query, "restype") == "container" && comp.empty()) {
-        co_await empty_body(in);
-        if (req.method == "PUT") {
-            auto guard = std::move(co_await store.writer.lock());
-            if (container.size() < 3 || container.size() > 63) throw http_error{400, "OutOfRangeInput"};
-            if (store.rows.contains(key)) throw http_error{409, "ContainerAlreadyExists"};
-            record row;
-            stamp(row);
-            set_properties(req, row);
-            changes batch;
-            batch[key] = row;
-            co_await store.commit(std::move(batch));
-            guard.release();
-            co_await out.reply(201, {}, ctx.common + fields(row));
-            co_return;
-        }
-        if (!store.rows.contains(key)) throw http_error{404, "ContainerNotFound"};
-        if (req.method == "DELETE") {
-            auto guard = std::move(co_await store.writer.lock());
-            if (!store.rows.contains(key)) throw http_error{404, "ContainerNotFound"};
-            changes batch;
-            batch[key] = std::nullopt;
-            auto prefix = "b/" + container + "/";
-            auto current = store.rows.lower_bound(prefix);
-            while (current != store.rows.end() && current->first.starts_with(prefix))
-                batch[(current++)->first] = std::nullopt;
-            co_await store.commit(std::move(batch));
-            guard.release();
-            co_await out.reply(202, {}, ctx.common);
-            co_return;
-        }
-        if (req.method == "HEAD" || req.method == "GET") {
-            co_await out.reply(200, {}, ctx.common + fields(store.rows.at(key)));
-            co_return;
-        }
+    auto& req=ctx.req;
+    auto slash=ctx.path.find('/');
+    auto container=ctx.path.substr(0,slash);
+    auto container_key="c/"+container;
+    const auto comp=get(ctx.query,"comp");
+    bool directory=get(ctx.query,"restype")=="container";
+    bool read=req.method=="GET" || req.method=="HEAD";
+    string snapshot=get(ctx.query,"snapshot");
+    string base="b/"+ctx.path;
+    string snapshots="s/"+ctx.path+'\0';
+    string key=directory?container_key:snapshot.empty()?base:snapshots+snapshot;
+    record payload;
+    string control;
+    const auto type=req.get("x-ms-blob-type");
+    const bool writing=req.method=="PUT" && !directory &&
+        ((comp.empty() && type=="BlockBlob") || comp=="block" || comp=="appendblock" || comp=="page");
+    auto container_it=store.rows.find(container_key);
+    auto original=container_it==store.rows.end()?string{}:get(container_it->second.fields,"@identity");
+    if (writing) co_await upload(store,req,in,payload);
+    else control=co_await read_text(in);
+
+    if (comp=="list" && read) {
+        if (directory && !store.rows.contains(container_key)) throw http_error{404,"ContainerNotFound"};
+        co_await out.reply(200,list(store,ctx,directory?container:string{}),ctx.common+"Content-Type: application/xml\r\n");
+        co_return;
     }
-    if (!store.rows.contains(key)) throw http_error{404, "ContainerNotFound"};
-    if (slash == string::npos || !comp.empty()) throw http_error{501, "NotImplemented"};
-    const auto blob = "b/" + ctx.path;
-    if (req.method == "PUT") {
-        if (req.get("x-ms-blob-type") != "BlockBlob") throw http_error{400, "InvalidBlobType"};
+    if (read && comp=="properties" && !directory && ctx.path.empty()) {
+        co_await out.reply(200,"<StorageServiceProperties><Cors/></StorageServiceProperties>",ctx.common+"Content-Type: application/xml\r\n");
+        co_return;
+    }
+    if (read) {
+        if (!store.rows.contains(container_key)) throw http_error{404,"ContainerNotFound"};
+        auto it=store.rows.find(key);
+        const record* current=it==store.rows.end()?nullptr:&it->second;
+        if (comp=="blocklist") {
+            auto body=block_list(store,ctx,current);
+            co_await out.reply(200,body,ctx.common+"Content-Type: application/xml\r\n");
+            co_return;
+        }
+        conditions(req,current,true);
+        if (comp=="pagelist") {
+            co_await out.reply(200,page_ranges(*current),ctx.common+"Content-Type: application/xml\r\n"+
+                "x-ms-blob-content-length: "+std::to_string(current->size)+"\r\n");
+        } else if (directory || comp=="metadata") {
+            co_await out.reply(200,{},ctx.common+fields(*current));
+        } else if (comp.empty()) {
+            co_await download(store,ctx,*current,out);
+        } else throw http_error{501,"NotImplemented"};
+        co_return;
+    }
+
+    auto guard=std::move(co_await store.writer.lock());
+    if (!directory && (!store.rows.contains(container_key) ||
+        get(store.rows.at(container_key).fields,"@identity")!=original)) throw http_error{404,"ContainerNotFound"};
+    auto it=store.rows.find(key);
+    auto current=it==store.rows.end()?nullptr:&it->second;
+    changes batch;
+    int status=201;
+    string extra;
+    if (req.method=="DELETE") {
+        if (!current) throw http_error{404,directory?"ContainerNotFound":"BlobNotFound"};
+        conditions(req,current,false);
+        batch[key]=std::nullopt;
+        if (directory) {
+            for (string prefix: {"b/","s/","u/"}) erase_prefix(store,batch,prefix+container+"/");
+        } else if (snapshot.empty()) {
+            auto mode=req.get("x-ms-delete-snapshots");
+            auto found=store.rows.lower_bound(snapshots);
+            if (mode.empty() && found!=store.rows.end() && found->first.starts_with(snapshots))
+                throw http_error{409,"SnapshotsPresent"};
+            if (mode=="only") batch.erase(key);
+            else erase_prefix(store,batch,block_prefix(ctx));
+            erase_prefix(store,batch,snapshots);
+        }
+        status=202;
+    } else if (req.method!="PUT") throw http_error{405,"UnsupportedHttpVerb"};
+    else if (directory && comp.empty()) {
+        if (current) throw http_error{409,"ContainerAlreadyExists"};
+        if (container.size()<3 || container.size()>63) throw http_error{400,"OutOfRangeInput"};
+        if (container!="$root" && container!="$web" && (container.starts_with('-') || container.ends_with('-') ||
+            container.find("--")!=string::npos || container.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-")!=string::npos))
+            throw http_error{400,"InvalidResourceName"};
         record row;
-        set_properties(req, row);
-        row.fields["x-ms-blob-type"] = "BlockBlob";
-        row.fields["Content-Type"] = req.get("content-type").empty() ? "application/octet-stream" : req.get("content-type");
-        for (string name : {"content-type", "cache-control", "content-disposition", "content-language", "content-encoding"}) {
-            auto value = req.get("x-ms-blob-" + name);
-            if (!value.empty()) {
-                if (name == "content-type") name = "Content-Type";
-                row.fields[name] = value;
+        initialize(row);
+        row.fields["@identity"]=identifier();
+        set_properties(req,row);
+        auto access=req.get("x-ms-blob-public-access");
+        if (!access.empty()) row.fields["x-ms-blob-public-access"]=access;
+        extra=update_headers(row);
+        batch[key]=std::move(row);
+    } else if (comp=="metadata" || comp=="properties") {
+        if (!current) throw http_error{404,directory?"ContainerNotFound":"BlobNotFound"};
+        conditions(req,current,false);
+        auto row=*current;
+        if (comp=="metadata") set_metadata(req,row);
+        else {
+            content_properties(req,row);
+            if (auto size=req.get("x-ms-blob-content-length"); !size.empty()) {
+                auto length=numeric(size);
+                if (length%512 || row.fields["x-ms-blob-type"]!="PageBlob") throw http_error{400,"InvalidHeaderValue"};
+                if (length>row.size) row.chunks.push_back({nullptr,extent::hole,length-row.size});
+                else row.chunks=slice(row,0,length);
+                row.size=length;
             }
         }
-        const auto container_id = store.rows.at(key).fields.at("ETag");
-        co_await upload(store,req,in,row);
-        auto guard = std::move(co_await store.writer.lock());
-        if (!store.rows.contains(key) || store.rows.at(key).fields.at("ETag") != container_id)
-            throw http_error{404, "ContainerNotFound"};
         stamp(row);
-        auto extra = "ETag: " + row.fields["ETag"] + "\r\nLast-Modified: " + row.fields["Last-Modified"] + "\r\n";
-        extra += "Content-MD5: " + row.fields["Content-MD5"] + "\r\n";
-        changes batch;
-        batch[blob] = std::move(row);
-        co_await store.commit(std::move(batch));
-        guard.release();
-        co_await out.reply(201, {}, ctx.common + extra + "x-ms-request-server-encrypted: true\r\n");
-        co_return;
-    }
-    co_await empty_body(in);
-    if (!store.rows.contains(blob)) throw http_error{404, "BlobNotFound"};
-    if (req.method == "GET" || req.method == "HEAD") {
-        // Keep a stable view even if another request replaces or deletes the blob.
-        auto row = store.rows.at(blob);
-        auto range = range_of(req);
-        int status = 200;
-        if (req.method == "GET" && range) {
-            auto [start,end] = *range;
-            if (start > row.size || (row.size && start == row.size)) throw http_error{416,"InvalidRange"};
-            if (row.size) {
-                end = std::min(end,row.size-1);
-                row.fields["Content-Range"] = "bytes " + std::to_string(start) + "-" +
-                    std::to_string(end) + "/" + std::to_string(row.size);
-                row.fields.erase("Content-MD5");
-                row.chunks = slice(row,start,end-start+1);
-                row.size = end-start+1;
-                status = 206;
+        extra=update_headers(row);
+        batch[key]=std::move(row);
+        status=200;
+    } else if (directory || slash==string::npos || !snapshot.empty()) throw http_error{400,"InvalidOperation"};
+    else if (comp=="snapshot") {
+        if (!current) throw http_error{404,"BlobNotFound"};
+        conditions(req,current,false);
+        auto time=iso_date();
+        auto copy=*current;
+        if (std::any_of(req.fields.begin(),req.fields.end(),[](const auto& p){return lower(p.first).starts_with("x-ms-meta-");}))
+            set_metadata(req,copy);
+        batch[snapshots+time]=std::move(copy);
+        extra=update_headers(*current)+"x-ms-snapshot: "+time+"\r\n";
+    } else if (comp=="block") {
+        auto id=get(ctx.query,"blockid");
+        if (id.empty() || id.size()>88 || id.size()%4 || id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=")!=string::npos)
+            throw http_error{400,"InvalidBlockId"};
+        auto prefix=block_prefix(ctx);
+        auto first=store.rows.lower_bound(prefix);
+        if (first!=store.rows.end() && first->first.starts_with(prefix) &&
+            first->first.substr(prefix.size()).find_last_not_of('=')!=id.find_last_not_of('='))
+            throw http_error{400,"InvalidBlobOrBlock"};
+        extra="Content-MD5: "+payload.fields["Content-MD5"]+"\r\nx-ms-content-crc64: "+payload.fields["@crc"]+"\r\n";
+        batch[prefix+id]=std::move(payload);
+    } else if (comp=="appendblock" || comp=="page") {
+        if (!current) throw http_error{404,"BlobNotFound"};
+        conditions(req,current,false);
+        auto row=*current;
+        if (comp=="appendblock") {
+            if (row.fields["x-ms-blob-type"]!="AppendBlob") throw http_error{409,"InvalidBlobType"};
+            auto pos=req.get("x-ms-blob-condition-appendpos");
+            auto max=req.get("x-ms-blob-condition-maxsize");
+            if (!pos.empty() && numeric(pos)!=row.size) throw http_error{412,"AppendPositionConditionNotMet"};
+            if (!max.empty() && numeric(max)<row.size+payload.size) throw http_error{412,"MaxBlobSizeConditionNotMet"};
+            extra="x-ms-blob-append-offset: "+std::to_string(row.size)+"\r\n";
+            row.size+=payload.size;
+            row.chunks.insert(row.chunks.end(),payload.chunks.begin(),payload.chunks.end());
+            auto& count=row.fields["x-ms-blob-committed-block-count"];
+            count=std::to_string(numeric(count)+1);
+            extra+="x-ms-blob-committed-block-count: "+count+"\r\n";
+        } else {
+            if (row.fields["x-ms-blob-type"]!="PageBlob") throw http_error{409,"InvalidBlobType"};
+            auto seq=numeric(row.fields.at("x-ms-blob-sequence-number"));
+            for (auto op : {"eq","lt","le"}) {
+                auto value=req.get(string("x-ms-if-sequence-number-")+op);
+                if (value.empty()) continue;
+                auto n=numeric(value);
+                if (string_view(op)=="eq"?seq!=n:string_view(op)=="lt"?seq>=n:seq>n)
+                    throw http_error{412,"SequenceNumberConditionNotMet"};
             }
+            update_pages(row,req,payload);
+            extra="x-ms-blob-sequence-number: "+std::to_string(seq)+"\r\n";
         }
-        co_await out.begin(status, row.size, ctx.common + fields(row) + "Accept-Ranges: bytes\r\n");
-        if (req.method == "GET") co_await store.send(row,out);
-        co_return;
-    }
-    if (req.method == "DELETE") {
-        auto guard = std::move(co_await store.writer.lock());
-        if (!store.rows.contains(blob)) throw http_error{404, "BlobNotFound"};
-        changes batch;
-        batch[blob] = std::nullopt;
-        co_await store.commit(std::move(batch));
-        guard.release();
-        co_await out.reply(202, {}, ctx.common);
-        co_return;
-    }
-    throw http_error{501, "NotImplemented"};
+        stamp(row);
+        extra+=update_headers(row)+"x-ms-content-crc64: "+payload.fields["@crc"]+"\r\nContent-MD5: "+payload.fields["Content-MD5"]+"\r\n";
+        batch[key]=std::move(row);
+    } else if (comp.empty() || comp=="blocklist") {
+        conditions(req,current,false);
+        auto row=std::move(payload);
+        initialize(row);
+        if (current) row.fields["x-ms-creation-time"]=current->fields.at("x-ms-creation-time");
+        set_properties(req,row);
+        content_properties(req,row);
+        row.fields["x-ms-blob-type"]=type;
+        if (comp=="blocklist") {
+            row.fields["x-ms-blob-type"]="BlockBlob";
+            assemble(store,ctx,current,control,row);
+        } else if (type=="PageBlob") {
+            auto n=numeric(req.get("x-ms-blob-content-length"));
+            if (n%512) throw http_error{400,"InvalidHeaderValue"};
+            if (n) row.chunks.push_back({nullptr,extent::hole,n});
+            row.size=n;
+            auto seq=req.get("x-ms-blob-sequence-number");
+            row.fields["x-ms-blob-sequence-number"]=seq.empty()?"0":std::to_string(numeric(seq));
+            extra="x-ms-blob-sequence-number: "+row.fields["x-ms-blob-sequence-number"]+"\r\n";
+        } else if (type=="AppendBlob") row.fields["x-ms-blob-committed-block-count"]="0";
+        else if (type=="BlockBlob") extra="Content-MD5: "+row.fields["Content-MD5"]+"\r\n";
+        else throw http_error{400,"InvalidBlobType"};
+        extra+=update_headers(row);
+        erase_prefix(store,batch,block_prefix(ctx));
+        batch[key]=std::move(row);
+    } else throw http_error{501,"NotImplemented"};
+    co_await store.commit(std::move(batch));
+    guard.release();
+    co_await out.reply(status,{},ctx.common+extra);
 }
 
 handler blob_service(storage& store) {
     return azure_service([&store](const context& ctx, body_reader& in, response_writer& out) {
-        return serve_blob(store, ctx, in, out);
+        return serve_blob(store,ctx,in,out);
     });
 }
 } // namespace fasrite

@@ -11,6 +11,22 @@ inline constexpr string_view account = "devstoreaccount1";
 /// @return Decoded string.
 string decode(string_view text);
 
+/// Encode text for an XML element or attribute.
+/// @param value Raw text.
+/// @return Escaped XML text.
+string xml(string_view value);
+
+/// Collect a bounded control message.
+/// @param in Request body.
+/// @param limit Maximum decoded bytes.
+/// @return Complete message.
+promise<string> read_text(body_reader& in, size_t limit = 4 * 1024 * 1024);
+
+/// Format an ISO 8601 UTC timestamp with fractional seconds.
+/// @param instant Clock reading to serialize.
+/// @return Timestamp in Azure response format.
+string iso_date(std::chrono::system_clock::time_point instant = std::chrono::system_clock::now());
+
 /// Encode binary data for HTTP headers.
 /// @param bytes Binary data.
 /// @return Standard padded Base64.

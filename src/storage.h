@@ -10,6 +10,7 @@ using properties = std::map<string, string, std::less<>>;
 
 /// One immutable slice of a payload.
 struct extent {
+    static constexpr uint64_t hole = UINT64_MAX; ///< Sparse, zero-filled page offset.
     std::shared_ptr<const string> memory; ///< Shared backing bytes in memory mode.
     uint64_t offset; ///< First byte within the backing store.
     uint64_t size;   ///< Number of referenced bytes.

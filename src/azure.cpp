@@ -10,6 +10,42 @@
 
 namespace fasrite {
 
+string xml(string_view value) {
+    string result;
+    for (char c : value) {
+        switch (c) {
+            case '<': result += "&lt;"; break;
+            case '>': result += "&gt;"; break;
+            case '&': result += "&amp;"; break;
+            case '"': result += "&quot;"; break;
+            case '\'': result += "&apos;"; break;
+            default: result += c;
+        }
+    }
+    return result;
+}
+
+promise<string> read_text(body_reader& in, size_t limit) {
+    string result;
+    for (;;) {
+        auto part = co_await in.next();
+        if (part.empty()) co_return result;
+        if (result.size()+part.size()>limit) throw http_error{413,"RequestBodyTooLarge"};
+        result.append(part);
+    }
+}
+
+string iso_date(std::chrono::system_clock::time_point instant) {
+    const auto seconds = std::chrono::floor<std::chrono::seconds>(instant);
+    const auto stamp = std::chrono::system_clock::to_time_t(seconds);
+    std::tm tm{};
+    gmtime_r(&stamp,&tm);
+    char text[32];
+    std::strftime(text,sizeof(text),"%Y-%m-%dT%H:%M:%S.",&tm);
+    auto fraction = std::chrono::duration_cast<std::chrono::nanoseconds>(instant-seconds).count()/100;
+    return text + std::to_string(10000000 + fraction).substr(1) + "Z";
+}
+
 string get(const properties& values, string_view name) {
     auto entry = values.find(name);
     return entry == values.end() ? string{} : entry->second;
@@ -156,8 +192,11 @@ handler azure_service(std::function<promise<void>(const context&, body_reader&, 
         } catch (const http_error& error) {
             failure = error;
         }
+        auto message=failure.code;
+        if (failure.code=="InvalidResourceName") message="The specified resource name contains invalid characters.";
+        if (failure.code=="OutOfRangeInput") message="The specified resource name length is not within the permissible limits.";
         const string body = "<?xml version=\"1.0\" encoding=\"utf-8\"?><Error><Code>" + failure.code +
-            "</Code><Message>" + failure.code + "\nRequestId:" + ctx.id + "\nTime:" + http_date() + "</Message></Error>";
+            "</Code><Message>" + message + "\nRequestId:" + ctx.id + "\nTime:" + iso_date() + "</Message></Error>";
         co_await out.reply(failure.status, body, ctx.common + "Content-Type: application/xml\r\nx-ms-error-code: " + failure.code + "\r\n");
     };
 }

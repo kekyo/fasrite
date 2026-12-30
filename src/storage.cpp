@@ -109,7 +109,7 @@ void storage::replay(string_view bytes, bool snapshot) {
             for (auto count = read_number(payload); count; --count) {
                 auto offset = read_number(payload);
                 auto size = read_number(payload);
-                if (offset > tail || size > tail-offset || size > remaining)
+                if ((offset != extent::hole && (offset > tail || size > tail-offset)) || size > remaining)
                     throw std::runtime_error("Missing payload extent");
                 row.chunks.push_back({nullptr,offset,size});
                 remaining -= size;
@@ -246,6 +246,15 @@ promise<void> storage::append(record& row, string_view bytes) {
 promise<void> storage::send(const record& row, response_writer& out) {
     string buffer;
     for (const auto& chunk : row.chunks) {
+        if (chunk.offset == extent::hole) {
+            static constexpr char zeros[65536]{};
+            for (uint64_t left = chunk.size; left;) {
+                auto n = std::min<uint64_t>(left,sizeof(zeros));
+                co_await out.write(string_view(zeros,n));
+                left -= n;
+            }
+            continue;
+        }
         if (chunk.memory) {
             co_await out.write(string_view(*chunk.memory).substr(chunk.offset,chunk.size));
             continue;

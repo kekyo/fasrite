@@ -1,0 +1,23 @@
+import { createRequire } from 'node:module';
+
+const load = createRequire(
+  new URL('../../../deps/azurite/package.json', import.meta.url)
+);
+const port = Number(process.env.FASRITE_TEST_PORT);
+const service = process.env.FASRITE_TEST_SERVICE ?? 'blob';
+if (!Number.isInteger(port) || port < 1 || port > 65535)
+  throw new Error('Invalid endpoint');
+const factories: Record<string, string> = {
+  blob: './dist/tests/BlobTestServerFactory.js',
+  queue: './dist/tests/queue/utils/QueueTestServerFactory.js',
+  table: './dist/tests/table/utils/TableTestServerFactory.js',
+};
+// The runner owns the process and its workspace. Some tests build their URLs
+// directly from server.config, even in Azurite's external connection mode.
+const factory = load(factories[service]).default;
+factory.prototype.createServer = () => ({
+  config: { host: '127.0.0.1', port },
+  start: async () => {},
+  close: async () => {},
+  clean: async () => {},
+});

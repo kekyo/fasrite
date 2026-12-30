@@ -20,6 +20,8 @@ try {
   const child = spawn(
     process.execPath,
     [
+      '--import',
+      resolve('tests/compatibility/adapter/factory.ts'),
       'node_modules/mocha/bin/mocha.js',
       '--exit',
       '--timeout',
@@ -37,6 +39,8 @@ try {
       stdio: 'inherit',
       env: {
         ...process.env,
+        FASRITE_TEST_PORT: String(server.port),
+        FASRITE_TEST_SERVICE: 'blob',
         AZURITE_LIVE_TEST_CONNECTION_STRING: connectionString(server.port),
       },
     }

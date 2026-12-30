@@ -1,0 +1,63 @@
+import { test, expect } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { startServer } from '../server.ts';
+import { blobSdk, connectionString } from '../compatibility/adapter/account.ts';
+
+for (const mode of ['memory', 'file']) {
+  test(
+    mode +
+      ' supports block references, appends, sparse pages, snapshots and pagination',
+    async () => {
+      const path = await mkdtemp('build/blob-types-');
+      const server = await startServer(
+        ...(mode === 'file' ? ['--location', path] : [])
+      );
+      try {
+        const client = blobSdk.BlobServiceClient.fromConnectionString(
+          connectionString(server.port),
+          { retryOptions: { maxTries: 1 } }
+        );
+        const container = client.getContainerClient('payloads');
+        await container.create();
+        const block = container.getBlockBlobClient('block');
+        const ids = ['MQ==', 'Mg==', 'Mw=='];
+        for (const [i, id] of ids.entries())
+          await block.stageBlock(id, String(i + 1), 1);
+        await block.commitBlockList([ids[2], ids[0], ids[1]]);
+        expect((await block.downloadToBuffer()).toString()).toBe('312');
+        const snapshot = await block.createSnapshot();
+        await block.upload('new', 3);
+        expect(
+          (
+            await block.withSnapshot(snapshot.snapshot!).downloadToBuffer()
+          ).toString()
+        ).toBe('312');
+        const append = container.getAppendBlobClient('append');
+        await append.create();
+        await append.appendBlock('abc', 3);
+        await expect(
+          append.appendBlock('d', 1, { conditions: { appendPosition: 0 } })
+        ).rejects.toMatchObject({ statusCode: 412 });
+        await append.appendBlock('d', 1, { conditions: { appendPosition: 3 } });
+        expect((await append.downloadToBuffer()).toString()).toBe('abcd');
+        const page = container.getPageBlobClient('page');
+        await page.create(2048);
+        await page.uploadPages(Buffer.alloc(1024, 42), 512, 1024);
+        await page.clearPages(1024, 512);
+        const expected = Buffer.alloc(2048);
+        expected.fill(42, 512, 1024);
+        expect((await page.downloadToBuffer()).equals(expected)).toBe(true);
+        const names = [];
+        for await (const page of container
+          .listBlobsFlat()
+          .byPage({ maxPageSize: 1 }))
+          names.push(...page.segment.blobItems.map((item) => item.name));
+        expect(names).toEqual(['append', 'block', 'page']);
+        await container.delete();
+      } finally {
+        await server.stop();
+        await rm(path, { recursive: true });
+      }
+    }
+  );
+}

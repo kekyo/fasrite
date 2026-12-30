@@ -3,7 +3,8 @@ CC = gcc
 CPPFLAGS = -Isrc -isystem deps/cardio/include -isystem deps/llhttp/include -DCARDIO_WITH_LINUX_IO_URING=1
 CXXFLAGS = -std=c++20 -O2 -g -Wall -Wextra -Wpedantic
 CFLAGS = -std=c99 -O2
-LDLIBS = -luring -pthread -lcrypto
+CPPFLAGS += $(shell pkg-config --cflags libxml-2.0)
+LDLIBS = -luring -pthread -lcrypto $(shell pkg-config --libs libxml-2.0)
 OBJECTS = $(patsubst src/%.cpp,build/%.o,$(wildcard src/*.cpp)) $(addprefix build/llhttp/,api.o http.o llhttp.o)
 
 .PHONY: all test clean bench-http

@@ -102,7 +102,7 @@ class connection {
     llhttp_t parser{};
     http_request req;
     string key, value, body;
-    bool headers_done = false, done = false, keep = false, started = false, expect = false;
+    bool headers_done = false, done = false, keep = false, started = false, expect = false, omit_body = false;
 
     static connection& from(llhttp_t* parser) {
         return *static_cast<connection*>(parser->data);
@@ -205,6 +205,7 @@ class connection {
     promise<void> begin(int status, uint64_t size, string_view fields) {
         if (started) throw std::logic_error("Response already started");
         started = true;
+        omit_body = req.method == "HEAD" || status == 204 || status == 304;
         keep = keep && done;
         string head = "HTTP/1.1 " + std::to_string(status) + " " + reason(status) + "\r\n";
         if (status != 204 && status != 304) head += "Content-Length: " + std::to_string(size) + "\r\n";
@@ -234,7 +235,7 @@ class connection {
             body_reader in{[this] { return read_body(); }};
             response_writer out{
                 [this](int status, uint64_t n, string_view fields) { return begin(status, n, fields); },
-                [this](string_view data) { return send(req.method == "HEAD" ? string_view{} : data); }
+                [this](string_view data) { return send(omit_body ? string_view{} : data); }
             };
             co_await handle(req, in, out);
         } while (keep);
