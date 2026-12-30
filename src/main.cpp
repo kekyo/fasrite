@@ -35,7 +35,8 @@ int main(int argc, char** argv) {
 #ifndef _WIN32
         unsigned hash_workers=0;
 #endif
-        string location, service, config, documents;
+        string location, service, config, documents, account_path;
+        bool debug=false;
         bool skip_check=false;
         bool specified_port = false;
         security options;
@@ -63,6 +64,8 @@ int main(int argc, char** argv) {
             }
             else if (option == "--versioning") versioning = true;
             else if (option == "--accountConfigFilePath" && i+1<argc) config=argv[++i];
+            else if (option == "--accountStorePath" && i+1<argc) account_path=argv[++i];
+            else if (option == "--debug") debug=true;
             else if (option == "--accountConfigAsJson" && i+1<argc) documents=argv[++i];
             else if (option == "--skipApiVersionCheck") skip_check=true;
             else if (option == "--service" && i+1 < argc) service = argv[++i];
@@ -80,7 +83,7 @@ int main(int argc, char** argv) {
 #ifndef _WIN32
                 " [--hash-workers 0|1|2|4|8]"
 #endif
-                " [--versioning | --accountConfigFilePath [ACCOUNT:]FILE,... | --accountConfigAsJson [ACCOUNT:]JSON,...] [--skipApiVersionCheck] [--cert PEM --key PEM [--oauth basic]]");
+                " [--versioning | --accountConfigFilePath [ACCOUNT:]FILE,... | --accountConfigAsJson [ACCOUNT:]JSON,...] [--skipApiVersionCheck] [--accountStorePath FILE] [--debug] [--cert PEM --key PEM [--oauth basic]]");
         }
         if (options.cert.empty()!=options.key.empty() || (options.oauth && options.cert.empty()))
             throw std::invalid_argument("TLS requires --cert and --key. Basic OAuth requires TLS.");
@@ -132,11 +135,20 @@ int main(int argc, char** argv) {
             }
         }
         if (stores.empty()) throw std::invalid_argument("Unknown service");
+        std::optional<account_store> effective;
+        if (!registries[0].empty()) {
+            if (account_path.empty() && !location.empty()) {
+                account_path=location+"/__azurite_db_account_models__.json";
+                if (debug) std::clog<<"No account model store provided, using "<<account_path<<std::endl;
+            }
+            effective.emplace(account_path,account_path.empty(),std::move(settings.versions),std::nullopt);
+            initialize(dispatcher,effective->open(reader));
+        }
         for (unsigned i=0;i<3;++i) {
             if (service!="all" && service!=names[i]) continue;
             auto routes=std::make_shared<std::map<string,handler>>();
             for (const auto& [owner,store]:registries[i])
-                routes->emplace(owner,benchmark?handler(echo):i==0?blob_service(*store,versioning || (settings.versions.contains(owner) && settings.versions.at(owner)),get(settings.files,owner)):
+                routes->emplace(owner,benchmark?handler(echo):i==0?blob_service(*store,versioning || effective->versioning(owner).value_or(false),get(settings.files,owner)):
                     i==1?queue_service(*store):table_service(*store));
             handler handle=routes->begin()->second;
             if (routes->size()>1) handle=[routes](const http_request& req,body_reader& in,response_writer& out) {

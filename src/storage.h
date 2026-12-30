@@ -218,6 +218,11 @@ public:
     /// @param path JSON configuration selected by the operator.
     /// @return Contents of the configuration.
     promise<string> read_config(string path);
+
+    /// Publish account settings atomically before serving any requests.
+    /// @param path Target path in the locked workspace.
+    /// @param content Serialized account flags, without credentials.
+    promise<void> write_config(string path,string content);
     /// Append a bounded slice to a private, uncommitted record.
     /// @param row Payload to extend.
     /// @param bytes Data valid until completion.

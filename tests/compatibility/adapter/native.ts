@@ -5,6 +5,9 @@
 //
 
 import { Readable } from 'node:stream';
+import { once } from 'node:events';
+import { dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -401,6 +404,101 @@ if (
 }
 
 const nativeSuite = process.env.FASRITE_NATIVE_SUITE;
+if (
+  nativeSuite === 'common/LokiAccountModelStore' ||
+  nativeSuite === 'blob/BlobServer'
+) {
+  const accounts = load('./dist/src/common/account/LokiAccountModelStore.js');
+  accounts.default = new Proxy(accounts.default, {
+    construct: (_target, [path, memory, models]) => {
+      const supplied = Object.fromEntries(
+        Array.from(
+          (models ?? new Map()).values() as Iterable<{
+            key: string;
+            isBlobVersioningEnabled: boolean;
+          }>,
+          (model) => [model.key, model.isBlobVersioningEnabled]
+        )
+      );
+      // Carry the C++ snapshot across synchronous driver invocations. Only
+      // init reads or publishes a file. Lookups never reopen the database.
+      let active: Record<string, boolean> | undefined;
+      const call = (action: string, key?: string) =>
+        invoke('accountStore', { action, path, memory, supplied, active, key });
+      const get = (key: string) => call('get', key) ?? undefined;
+      return {
+        lokiDBPath: call('path'),
+        init: async () => {
+          active = call('init');
+        },
+        close: async () => {
+          if (!call('close')) active = undefined;
+        },
+        clean: async () => {
+          call('clean');
+        },
+        isInitialized: () => call('open'),
+        isClosed: () => !call('open'),
+        getAccountModel: get,
+        isBlobVersioningEnabled: (name: string) =>
+          get(name)?.isBlobVersioningEnabled ?? false,
+        hasBlobVersioningEnabled: () => call('has'),
+        hasBlobVersioningEnabledInConfiguration: () => call('configured'),
+        getPersistedBlobVersioningAccounts: async () => call('persisted'),
+      };
+    },
+  });
+}
+if (nativeSuite === 'blob/BlobServer') {
+  const logger = load('./dist/src/common/Logger.js').default;
+  const module = load('./dist/src/blob/BlobServer.js');
+  module.default = new Proxy(module.default, {
+    construct: (_target, [config]) => {
+      const accountStore = config.accountModelStore;
+      let stop: (() => Promise<void>) | undefined;
+      let address: string | undefined;
+      return {
+        start: async () => {
+          await accountStore?.init();
+          const child = spawn(
+            fileURLToPath(new URL('../../../build/fasrite', import.meta.url)),
+            [
+              '--port',
+              '0',
+              '--debug',
+              '--location',
+              dirname(config.metadataDBPath),
+              ...(accountStore
+                ? ['--accountStorePath', accountStore.lokiDBPath]
+                : []),
+            ]
+          );
+          const closed = once(child, 'close');
+          const logs = createInterface({ input: child.stderr });
+          logs.on('line', (line) => logger.info(line));
+          stop = async () => {
+            child.kill();
+            await closed;
+          };
+          const lines = createInterface({ input: child.stdout });
+          const [line] = await Promise.race([once(lines, 'line'), closed]);
+          const port = /^Listening on 127\.0\.0\.1:(\d+)$/.exec(
+            String(line)
+          )?.[1];
+          if (!port) throw Error('Blob server failed to start');
+          address = 'http://127.0.0.1:' + port;
+          process.env.FASRITE_ACTIVE_PORT = port;
+          calls.push('blobServer');
+        },
+        getHttpServerAddress: () => address,
+        close: async () => {
+          await stop?.();
+          await accountStore?.close();
+        },
+      };
+    },
+  });
+}
 if (nativeSuite === 'common/EnvironmentFunctions') {
   const flags = load('./dist/src/common/EnvironmentFunctions.js');
   flags.parseAccountModelFlags = (input: object) => {

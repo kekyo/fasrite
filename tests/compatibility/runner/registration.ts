@@ -26,6 +26,9 @@ export const verifiedTarget = (
   line: number
 ) => {
   if (!line || !calls.length) return false;
+  if (suite === 'common/LokiAccountModelStore')
+    return calls.includes('accountStore');
+  if (suite === 'blob/BlobServer') return calls.includes('blobServer');
   if (suite === 'common/EnvironmentFunctions')
     return calls.includes('parseAccounts');
   if (suite === 'common/environment' || suite.endsWith('Environment'))
@@ -116,6 +119,8 @@ export const unsupportedReason = (
   line: number,
   mode = process.env.FASRITE_MODE
 ): string | undefined => {
+  if (name === 'common/LokiAccountModelStore' && line === 173)
+    return 'Injects a Loki database with duplicate account keys, covered separately in the native format';
   if (
     name === 'common/EnvironmentFunctions' &&
     line === 583 &&

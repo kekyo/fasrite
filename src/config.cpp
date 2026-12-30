@@ -6,6 +6,7 @@
 
 #include "azure.h"
 #include <filesystem>
+#include <nlohmann/json.hpp>
 
 namespace fasrite {
 
@@ -88,5 +89,50 @@ promise<account_options> parse_accounts(storage& store,string paths,string docum
             throw std::invalid_argument("Account configuration contains duplicate account '"+owner+"'");
     }
     co_return settings;
+}
+promise<account_flags> account_store::persisted(storage& reader) const {
+    account_flags values;
+    if (memory) co_return values;
+    auto content=co_await reader.read_config(path);
+    if (content.empty() && !std::filesystem::exists(path)) co_return values;
+    auto doc=nlohmann::json::parse(content,nullptr,false);
+    if (!doc.is_object() || !doc.contains("fasriteAccounts") || !doc.at("fasriteAccounts").is_object())
+        throw std::invalid_argument("Invalid account database");
+    for (const auto& [name,flag]:doc.at("fasriteAccounts").items()) {
+        const auto key=lower(trimmed(name));
+        if (key.empty() || !flag.is_boolean()) throw std::invalid_argument("Invalid stored account");
+        if (!values.emplace(key,flag.get<bool>()).second)
+            throw std::invalid_argument("Account configuration contains duplicate account '"+key+"'");
+    }
+    co_return values;
+}
+
+promise<bool> account_store::open(storage& reader) {
+    auto values=co_await persisted(reader);
+    const auto original=values;
+    for (const auto& [name,flag]:supplied) values[lower(trimmed(name))]=flag;
+    if (!memory && original!=values) {
+        nlohmann::json doc={{"fasriteAccounts",values}};
+        co_await reader.write_config(path,doc.dump());
+    }
+    active=std::move(values);
+    co_return true;
+}
+
+void account_store::clean() {
+    if (active) throw std::logic_error("Account store is open");
+    if (!memory) std::filesystem::remove(path);
+}
+
+bool account_store::any_enabled(bool configured) const {
+    const auto& values=active && !configured ? *active : supplied;
+    return std::any_of(values.begin(),values.end(),[](const auto& entry){return entry.second;});
+}
+
+std::optional<bool> account_store::versioning(string_view name) const {
+    if (!active) throw std::invalid_argument("Account model collection is not initialized");
+    auto it=active->find(lower(trimmed(name)));
+    if (it==active->end()) return {};
+    return it->second;
 }
 } // namespace fasrite

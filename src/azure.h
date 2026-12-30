@@ -85,10 +85,43 @@ string request_account(const http_request& req);
 /// @return Whether changes preserve previous versions.
 bool versioning_enabled(const string& json,string_view owner=default_account);
 
+/// Normalized account names and their Blob versioning settings.
+using account_flags=std::map<string,bool,std::less<>>;
+
 /// Account settings selected at startup and any files to refresh on requests.
 struct account_options {
-    std::map<string,bool,std::less<>> versions; ///< Explicit choices by normalized name.
+    account_flags versions; ///< Explicit choices by normalized name.
     properties files; ///< Optional configuration paths.
+};
+
+/// Per-workspace account model. Only initialization can publish settings.
+struct account_store {
+    string path; ///< Workspace file, retained for diagnostics in either mode.
+    bool memory; ///< Do not read or publish a file.
+    account_flags supplied; ///< Normalized startup overrides.
+    std::optional<account_flags> active; ///< Snapshot visible until close.
+
+    /// Read the persisted settings without modifying this store.
+    /// @param reader File I/O provider.
+    /// @return Saved account flags.
+    promise<account_flags> persisted(storage& reader) const;
+    /// Load, merge and atomically publish changed settings.
+    /// @param reader File I/O provider.
+    /// @return True on successful initialization.
+    promise<bool> open(storage& reader);
+    /// Release the active snapshot.
+    void close() { active.reset(); }
+    /// Remove a closed store's persisted settings.
+    void clean();
+    /// Check for an active snapshot.
+    bool initialized() const { return active.has_value(); }
+    /// Check whether any account has versioning enabled.
+    /// @param configured Inspect startup flags alone.
+    bool any_enabled(bool configured) const;
+    /// Look up an account, matching its name case-insensitively.
+    /// @param name Account name.
+    /// @return No value for unknown accounts.
+    std::optional<bool> versioning(string_view name) const;
 };
 
 /// Parse inline or file-backed account flags using the server's async file reader.

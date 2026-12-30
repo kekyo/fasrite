@@ -188,6 +188,37 @@ static promise<json> extent_operation(storage& store,const string& op,const json
 }
 
 static json invoke(const string& op,const json& args) {
+    if (op=="accountStore") {
+        const auto action=args.at("action").get<string>();
+        account_store models{args.at("path").get<string>(),args.value("memory",false),
+            args.at("supplied").get<account_flags>(),std::nullopt};
+        if (args.contains("active")) models.active=args.at("active").get<account_flags>();
+        if (action=="init" || action=="persisted") {
+            cardio::dispatcher_host dispatcher;
+            io_engine io(16);
+            storage reader(io);
+            if (action=="init") {
+                initialize(dispatcher,models.open(reader));
+                return *models.active;
+            }
+            auto flags=initialize(dispatcher,models.persisted(reader));
+            json result=json::array();
+            for (const auto& [key,enabled]:flags) if (enabled) result.push_back(key);
+            return result;
+        }
+        if (action=="get") {
+            const auto key=lower(args.at("key").get<string>());
+            auto enabled=models.versioning(key);
+            if (!enabled) return nullptr;
+            return json{{"key",key},{"isBlobVersioningEnabled",*enabled}};
+        }
+        if (action=="has" || action=="configured") return models.any_enabled(action=="configured");
+        if (action=="clean") { models.clean(); return nullptr; }
+        if (action=="open") return models.initialized();
+        if (action=="close") { models.close(); return models.initialized(); }
+        if (action=="path") return models.path;
+        throw std::runtime_error("Unknown account operation");
+    }
     if (op=="parseAccounts") {
         cardio::dispatcher_host dispatcher;
         io_engine io(16);

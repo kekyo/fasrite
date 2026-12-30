@@ -550,6 +550,31 @@ promise<void> storage::publish(const string& name) {
 #endif
 }
 
+promise<void> storage::write_config(string path,string content) {
+    if (content.size()>65536) throw std::invalid_argument("Account settings exceed 64 KiB");
+    const auto next=path+".next";
+#ifdef _WIN32
+    {
+        local_file file(open_file(next,CREATE_ALWAYS));
+        uint64_t offset=0;
+        co_await save(file.handle,std::move(content),offset);
+    }
+    checked_file(MoveFileExW(std::filesystem::path(next).c_str(),std::filesystem::path(path).c_str(),
+        MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH));
+#else
+    const auto parent=std::filesystem::path(path).parent_path();
+    int fd=co_await fs::open(io,next,O_CREAT|O_TRUNC|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600);
+    try { co_await save(io,fd,std::move(content)); }
+    catch (...) { ::close(fd); throw; }
+    co_await fs::close(io,fd);
+    co_await fs::rename(io,next,path);
+    fd=co_await fs::open(io,parent.empty()?".":parent.string(),O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    try { co_await fs::fsync(io,fd); }
+    catch (...) { ::close(fd); throw; }
+    co_await fs::close(io,fd);
+#endif
+}
+
 promise<void> storage::publish_head(uint64_t seq,unsigned count) {
     string head;
     number(head,count);
