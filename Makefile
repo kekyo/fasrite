@@ -87,6 +87,27 @@ $(OUT)/llhttp/%.o: deps/llhttp/src/%.c deps/llhttp/include/llhttp.h
 node_modules/.package-lock.json: package-lock.json
 	npm ci
 
+# Git tags and working tree changes can affect the version without touching a source file.
+# Refresh the metadata on every build, but only recompile the CLI when it changes.
+.PHONY: force-version
+build/generated/version.h: src/version.h.in deps/azurite/package.json node_modules/.package-lock.json force-version
+	@mkdir -p $(@D)
+	@set -eu; \
+	tmp=$$(mktemp -d "$(@D)/version.XXXXXX"); \
+	trap '$(RM) -r "$$tmp"' EXIT; \
+	npx --no --loglevel=warn screw-up format -i $< > "$$tmp/fasrite.h"; \
+	npx --no --loglevel=warn -c 'cd deps/azurite && screw-up format --no-git-version-override -b "[[,]]"' \
+	    < "$$tmp/fasrite.h" > "$$tmp/version.h"; \
+	if grep -Fq -e '{version}' -e '[[' "$$tmp/version.h"; then \
+	    echo "Cannot resolve fasrite or Azurite version metadata." >&2; exit 1; \
+	fi; \
+	cmp -s "$$tmp/version.h" "$@" || mv "$$tmp/version.h" "$@"
+
+$(OUT)/cli.o build/windows/cli.o check-linux check-windows: build/generated/version.h
+$(OUT)/cli.o: CPPFLAGS += -Ibuild/generated
+build/windows/cli.o: WIN_CPPFLAGS += -Ibuild/generated
+check-linux check-windows: CHECK_FLAGS += -Ibuild/generated
+
 test: $(OUT)/fasrite-test $(OUT)/checksum deps/azurite/dist/tests/blob/apis/blockblob.test.js $(OUT)/fasrite node_modules/.package-lock.json
 	$(OUT)/checksum --verify
 	npm run check
@@ -117,6 +138,7 @@ bench-idle: $(OUT)/fasrite
 	node benchmarks/idle.ts
 
 clean:
+	$(RM) build/generated/version.h
 	$(RM) -r build/check build/asan build/ubsan build/valgrind build/system
 	$(RM) $(OUT)/.allocator-jemalloc $(OUT)/.allocator-system
 	$(RM) $(OUT)/extents-bench $(OUT)/sync-bench $(OUT)/splice-bench
