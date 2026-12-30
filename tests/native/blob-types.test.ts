@@ -3,6 +3,33 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { startServer } from '../server.ts';
 import { blobSdk, connectionString } from '../compatibility/adapter/account.ts';
 
+test('file listings include every acknowledged append blob seal', async () => {
+  const path = await mkdtemp('build/seal-');
+  const server = await startServer('--location', path);
+  try {
+    const container = blobSdk.BlobServiceClient.fromConnectionString(
+      connectionString(server.port),
+      { retryOptions: { maxTries: 1 } }
+    ).getContainerClient('sealed');
+    await container.create();
+    const names = ['abc', 'def', 'ghi'];
+    await Promise.all(
+      names.map(async (name) => {
+        const blob = container.getAppendBlobClient(name);
+        await blob.create();
+        await blob.seal();
+      })
+    );
+    const rows = [];
+    for await (const row of container.listBlobsFlat())
+      rows.push([row.name, row.properties.isSealed]);
+    expect(rows).toEqual(names.map((name) => [name, true]));
+  } finally {
+    await server.stop();
+    await rm(path, { recursive: true, force: true });
+  }
+});
+
 for (const mode of ['memory', 'file']) {
   test(
     mode +

@@ -35,6 +35,17 @@ const compare = async (
   expect(results[1]).toEqual(results[0]);
 };
 
+const rejectedRequest = async (request: Promise<unknown>) => {
+  try {
+    await request;
+  } catch (error) {
+    const response = error as { statusCode: number; code: string };
+    expect(response.statusCode).toBeGreaterThanOrEqual(400);
+    return [response.statusCode, response.code];
+  }
+  throw new Error('Expected the service to reject the request');
+};
+
 test('Blob range bytes, headers, and error code match the reference', async () => {
   await compare('blob', async (port) => {
     const client = blobSdk.BlobServiceClient.fromConnectionString(
@@ -50,10 +61,7 @@ test('Blob range bytes, headers, and error code match the reference', async () =
     expect(reply.requestId).toMatch(/^[0-9a-f-]{36}$/i);
     expect(reply.date).toBeInstanceOf(Date);
     await blob.delete();
-    const error = await blob.download().then(
-      () => null,
-      (e) => [e.statusCode, e.code]
-    );
+    const error = await rejectedRequest(blob.download());
     return [
       reply._response.status,
       reply.contentRange,
@@ -72,12 +80,9 @@ test('Queue peek, receive and stale receipt match the reference', async () => {
     const posted = await queue.sendMessage('A<&>');
     const peek = (await queue.peekMessages()).peekedMessageItems[0];
     const received = (await queue.receiveMessages()).receivedMessageItems[0];
-    const failure = await queue
-      .deleteMessage(received.messageId, 'invalid')
-      .then(
-        () => null,
-        (e) => [e.statusCode, e.code]
-      );
+    const failure = await rejectedRequest(
+      queue.deleteMessage(received.messageId, 'invalid')
+    );
     await queue.deleteMessage(received.messageId, received.popReceipt);
     return [
       posted.messageId === peek.messageId,
@@ -103,15 +108,12 @@ test('Table query, typed values and failed change sets match the reference', asy
       Name: '日本語',
     };
     await table.createEntity(row);
-    const failure = await table
-      .submitTransaction([
+    const failure = await rejectedRequest(
+      table.submitTransaction([
         ['create', { ...row, rowKey: 'a' }],
         ['create', row],
       ])
-      .then(
-        () => false,
-        () => true
-      );
+    );
     const data = [];
     for await (const item of table.listEntities({
       queryOptions: { filter: "PartitionKey eq 'abc' and Amount gt 10" },
