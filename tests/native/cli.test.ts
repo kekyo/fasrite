@@ -8,9 +8,15 @@ import { test, expect } from 'vitest';
 import { checkArguments, checkListeners, withUnifiedCLI } from '../cli.ts';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
-import { launchServer, startServer } from '../server.ts';
+import {
+  launchServer,
+  startServer,
+  startConfiguredServerAt,
+} from '../server.ts';
 import {
   blobSdk,
+  account,
+  key,
   queues,
   connectionString,
   tableClient,
@@ -18,6 +24,7 @@ import {
 import { mkdtemp, rm } from 'node:fs/promises';
 import { testPath } from '../paths.ts';
 import { request } from 'node:http';
+import { connect } from 'node:net';
 
 test(
   'help and invalid options exit without creating a workspace',
@@ -220,3 +227,75 @@ for (const loose of [false, true]) {
     }
   });
 }
+test('an interrupted body releases capacity reserved across accounts', async () => {
+  const other = Buffer.from('second quota account').toString('base64');
+  const server = await startConfiguredServerAt(
+    0,
+    account + ':' + key + ';another:' + other,
+    '--extentMemoryLimit',
+    '1'
+  );
+  const client = (owner: string, secret: string) =>
+    new blobSdk.BlobServiceClient(
+      'http://127.0.0.1:' + server.port + '/' + owner,
+      new blobSdk.StorageSharedKeyCredential(owner, secret),
+      { retryOptions: { maxTries: 1 } }
+    ).getContainerClient('reserve');
+  const socket = connect(server.port, '127.0.0.1');
+  try {
+    const a = client(account, key),
+      b = client('another', other);
+    await a.create();
+    await b.create();
+    const target = b.getBlockBlobClient('item');
+    const url = new URL(
+      await a.getBlockBlobClient('pending').generateSasUrl({
+        permissions: blobSdk.BlobSASPermissions.parse('cw'),
+        expiresOn: new Date(Date.now() + 60000),
+      })
+    );
+    const closed = once(socket, 'close');
+    socket.write(
+      'PUT ' +
+        url.pathname +
+        url.search +
+        ' HTTP/1.1\r\nHost: ' +
+        url.host +
+        '\r\nExpect: 100-continue\r\nx-ms-blob-type: BlockBlob\r\nContent-Length: 1048576\r\n\r\n'
+    );
+    const [ready] = await once(socket, 'data');
+    expect(ready.toString()).toMatch(/^HTTP\/1.1 100 Continue/);
+    await expect(target.upload('x', 1)).rejects.toMatchObject({
+      statusCode: 409,
+    });
+    socket.end('partial');
+    await closed;
+    const data = Buffer.alloc(1048576, 12);
+    await target.upload(data, data.length);
+    expect((await target.downloadToBuffer()).equals(data)).toBe(true);
+  } finally {
+    socket.destroy();
+    await server.stop();
+  }
+});
+
+test('a one second keep-alive permits reuse and closes after the idle grace period', async () => {
+  const server = await startServer('--blobKeepAliveTimeout=1', '--echo');
+  const socket = connect(server.port, '127.0.0.1');
+  const data = 'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n';
+  try {
+    for (let i = 0; i < 2; ++i) {
+      socket.write(data);
+      const [reply] = await once(socket, 'data');
+      expect(reply.toString()).toContain('Keep-Alive: timeout=1\r\n');
+    }
+    const start = performance.now();
+    await once(socket, 'end');
+    const elapsed = performance.now() - start;
+    expect(elapsed).toBeGreaterThan(1800);
+    expect(elapsed).toBeLessThan(4800);
+  } finally {
+    socket.destroy();
+    await server.stop();
+  }
+});

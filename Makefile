@@ -223,9 +223,14 @@ windows-runtime: windows
 	cp "$$($(WIN_CXX) -print-file-name=libwinpthread-1.dll)" build/windows/
 	cp $(addprefix $(WIN_PREFIX)/bin/,libcrypto-3-x64.dll libssl-3-x64.dll libxml2-2.dll liblzma-5.dll libiconv-2.dll zlib1.dll) build/windows/
 
+test-wine: export WINEARCH = win64
+test-wine: export WINEPREFIX = $(CURDIR)/build/wine
+test-wine: export WINEDEBUG = -all
 test-wine: windows-runtime node_modules/.package-lock.json deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	npm run check
-	WINEARCH=win64 WINEPREFIX="$(CURDIR)/$(OUT)/wine" WINEDEBUG=-all FASRITE_WINE=1 npm test
+	wineserver -p60
+	wineboot --init
+	FASRITE_WINE=1 npm test
 .PHONY: bench-queue bench-table
 bench-queue bench-table: $(OUT)/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	node benchmarks/$(@:bench-%=%).ts
