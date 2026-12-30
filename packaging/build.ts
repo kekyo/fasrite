@@ -235,9 +235,24 @@ const deb = async (t: Target) => {
   );
 };
 
+const appimage = (t: Target) => {
+  if (!t.arch) throw Error('No AppImage for ' + t.id);
+  const root = directory(t) + '/AppDir';
+  rmSync(root, { recursive: true, force: true });
+  cpSync(directory(t) + '/stage', root + '/usr/bin', { recursive: true });
+  run(
+    'bash',
+    'packaging/appimage.sh',
+    t.arch,
+    root,
+    distDir + '/' + stem(t) + '.AppImage'
+  );
+};
+
 for (const t of builds) {
   await prepare(t);
   if (format === 'image') image(t);
   if (format === 'zip') zip(t);
+  if (format === 'appimage') appimage(t);
   if (format === 'deb') await deb(t);
 }
