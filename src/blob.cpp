@@ -1,5 +1,6 @@
 #include <libxml/parser.h>
 #include "azure.h"
+#include "conditions.h"
 #include "metrics.h"
 #include "lease.h"
 #include "tags.h"
@@ -394,21 +395,20 @@ static time_t parse_date(string_view value) {
 }
 
 static void conditions(const http_request& req, const record* current, bool read) {
-    auto match=req.get("if-match"), exclude=req.get("if-none-match");
-    if (read && exclude=="*") throw http_error{400,"UnsatisfiableCondition"};
-    auto modified=req.get("if-modified-since"), unmodified=req.get("if-unmodified-since");
-    if (!current) {
-        if (read) throw http_error{404,"BlobNotFound"};
-        if (!match.empty()) throw http_error{412,"ConditionNotMet"};
-        return;
+    conditions_spec spec;
+    spec.exclude=condition_tags(req.get("if-none-match"));
+    if (read && !current) {
+        // A missing target precedes If-Match in HTTP reads.
+        validate_conditions(spec,{},true);
+        throw http_error{404,"BlobNotFound"};
     }
-    auto tag=get(current->fields,"ETag");
-    if (!match.empty() && match!="*" && !match.starts_with("*,") && match!=tag) throw http_error{412,"ConditionNotMet"};
-    if (!unmodified.empty() && parse_date(unmodified)<parse_date(current->fields.at("Last-Modified")))
-        throw http_error{412,"ConditionNotMet"};
-    if ((exclude=="*" && req.method!="DELETE") || (!exclude.empty() && exclude==tag) ||
-        (!modified.empty() && parse_date(modified)>=parse_date(current->fields.at("Last-Modified"))))
-        throw http_error{read?304:412,"ConditionNotMet"};
+    spec.match=condition_tags(req.get("if-match"));
+    if (auto field=req.get("if-modified-since");!field.empty()) spec.modified=parse_date(field);
+    if (auto field=req.get("if-unmodified-since");!field.empty()) spec.unmodified=parse_date(field);
+    if (!spec.modified && !spec.unmodified && spec.match.empty() && spec.exclude.empty()) return;
+    auto resource=resource_state(current!=nullptr,current?get(current->fields,"ETag"):string{},
+        current && (spec.modified || spec.unmodified)?parse_date(current->fields.at("Last-Modified")):0);
+    validate_conditions(spec,resource,read);
 }
 
 static void initialize(record& row) {

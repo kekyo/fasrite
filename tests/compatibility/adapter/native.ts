@@ -1,0 +1,88 @@
+import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+
+const load = createRequire(
+  new URL('../../../deps/azurite/package.json', import.meta.url)
+);
+let sequence = 0;
+const calls: string[] = [];
+
+/** Return the operations observed since the previous case and reset the trace. */
+export const takeCalls = () => calls.splice(0);
+
+/** Encode a single request or reply for the native drivers.
+ * @param message Object to send.
+ * @returns One JSON line.
+ */
+export const packet = (message: object) => JSON.stringify(message) + '\n';
+
+// Some upstream constructors and validators are synchronous. A separate driver
+// keeps the Node ABI out of the server and the official call sites unchanged.
+const invoke = (op: string, args: object) => {
+  const id = ++sequence;
+  const child = spawnSync(process.env.FASRITE_NATIVE_DRIVER!, [], {
+    input: packet({ id, op, args }),
+    encoding: 'utf8',
+    timeout: 10000,
+  });
+  if (child.error) throw child.error;
+  if (child.status !== 0)
+    throw Error('Native operation failed: ' + child.stderr);
+  const reply = JSON.parse(child.stdout);
+  if (reply.id !== id || reply.op !== op)
+    throw Error('Mismatched native reply');
+  calls.push(op);
+  if (reply.error)
+    throw Object.assign(Error(reply.error.storageErrorMessage), reply.error);
+  return reply.result;
+};
+
+type Headers = { ifModifiedSince?: Date; ifUnmodifiedSince?: Date };
+type Resource = { exist: boolean; lastModified?: Date };
+const encode = (h: Headers) => ({
+  ...h,
+  ifModifiedSince: h.ifModifiedSince?.getTime(),
+  ifUnmodifiedSince: h.ifUnmodifiedSince?.getTime(),
+});
+const conditions = () => {
+  const moduleFor = (name: string) =>
+    load('./dist/src/blob/conditions/' + name + '.js');
+  const headers = moduleFor('ConditionalHeadersAdapter');
+  headers.default = new Proxy(headers.default, {
+    construct: (_target, [_context, h = {}]) => {
+      const result = invoke('headers', encode(h));
+      for (const key of ['ifModifiedSince', 'ifUnmodifiedSince'])
+        if (result[key] !== undefined) result[key] = new Date(result[key]);
+      return result;
+    },
+  });
+  const resource = moduleFor('ConditionResourceAdapter');
+  resource.default = new Proxy(resource.default, {
+    construct: (_target, [r]) => {
+      const result = invoke('resource', {
+        committed: !!r && r.isCommitted !== false,
+        etag: r?.properties.etag,
+        lastModified: r?.properties.lastModified.getTime(),
+      });
+      if (result.exist) result.lastModified = new Date(result.lastModified);
+      return result;
+    },
+  });
+  for (const op of ['Read', 'Write']) {
+    const validator = moduleFor(op + 'ConditionalHeadersValidator').default;
+    validator.prototype.validate = (
+      _context: unknown,
+      headers: Headers,
+      resource: Resource
+    ) => {
+      invoke(op.toLowerCase(), {
+        headers: encode(headers),
+        resource: {
+          ...resource,
+          lastModified: resource.lastModified?.getTime(),
+        },
+      });
+    };
+  }
+};
+if (process.env.FASRITE_NATIVE_SUITE === 'blob/conditions') conditions();

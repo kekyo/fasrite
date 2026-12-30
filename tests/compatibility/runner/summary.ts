@@ -9,6 +9,7 @@ type Entry = {
   reason?: string;
   port?: number;
   driver?: string;
+  calls?: string[];
 };
 type Report = {
   target: string;
@@ -68,6 +69,7 @@ const details = [
     'title',
     'driver',
     'port',
+    'native_operations',
     'reason',
   ],
 ];
@@ -107,8 +109,11 @@ for (const mode of modes) {
     const service =
       /^tests\/(blob|queue|table)\//.exec(entry.file)?.[1] ?? 'common';
     const declaration = ['unsupported', 'excluded'].includes(entry.status);
-    if (!declaration && entry.status === 'passed' && !entry.port)
-      throw new Error('Missing server port for ' + entry.title);
+    if (
+      entry.status === 'passed' &&
+      (entry.driver === 'native-driver' ? !entry.calls?.length : !entry.port)
+    )
+      throw new Error('Missing execution target for ' + entry.title);
     if (declaration && !entry.line)
       throw new Error(
         'Suite did not start: ' + entry.file + ' ' + entry.reason
@@ -134,6 +139,7 @@ for (const mode of modes) {
         entry.title,
         entry.driver,
         entry.port,
+        entry.calls?.join(','),
         dependency(entry),
       ].map((x) => String(x ?? '').replace(/[\r\n\t]+/g, ' '))
     );

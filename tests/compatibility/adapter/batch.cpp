@@ -21,7 +21,7 @@ static promise<bool> resolve_policy(io_engine& io,callbacks& pending,const conte
 }
 
 // Replies may arrive in a different order from the requests. Each line
-// consists of the original request UUID followed by the policy bit.
+// contains the original request UUID and the policy result.
 static promise<void> receive_replies(io_engine& io,callbacks& pending) {
     std::array<char,4096> buffer;
     string line;
@@ -30,17 +30,18 @@ static promise<void> receive_replies(io_engine& io,callbacks& pending) {
         if (!n) break;
         for (char c:string_view(buffer.data(),n)) {
             if (c!='\n') {
-                if (line.size()>=37) throw std::runtime_error("Oversized policy response");
+                if (line.size()>=4096) throw std::runtime_error("Oversized policy response");
                 line+=c;
                 continue;
             }
-            auto node=pending.extract(line.substr(0,36));
-            if (!node || line.size()!=37 || (line.back()!='1' && line.back()!='0'))
-                throw std::runtime_error("Invalid policy response");
-            node.mapped().resolve(line.back()=='1');
+            auto reply=nlohmann::json::parse(line);
+            auto node=pending.extract(reply.at("id").get<string>());
+            if (!node) throw std::runtime_error("Invalid policy response");
+            node.mapped().resolve(reply.at("result").get<bool>());
             line.clear();
         }
     }
+    for (auto& [id,source]:pending) source.reject(std::runtime_error("Driver pipe closed"));
     pending.clear();
 }
 

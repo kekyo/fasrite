@@ -1,3 +1,4 @@
+import { takeCalls } from '../adapter/native.ts';
 import { writeFileSync } from 'node:fs';
 import type { EventEmitter } from 'node:events';
 
@@ -8,6 +9,7 @@ type Result = {
   duration?: number;
   port?: number;
   driver?: string;
+  calls?: string[];
   err: { message?: string; stack?: string };
 };
 
@@ -34,6 +36,15 @@ class Reporter {
           response?: { status?: number; headers?: Record<string, string> };
         }
       ) => {
+        const calls = takeCalls();
+        if (
+          dest === passes &&
+          process.env.FASRITE_NATIVE_SUITE &&
+          !calls.length
+        ) {
+          dest = failures;
+          error = Error('Missing native operation');
+        }
         const status = error?.statusCode ?? error?.response?.status;
         const code =
           error?.response?.headers?.['x-ms-error-code'] ?? error?.code;
@@ -44,11 +55,13 @@ class Reporter {
           title: test.title,
           fullTitle: test.fullTitle(),
           duration: test.duration,
+          calls: calls.length ? calls : undefined,
           port: Number(process.env.FASRITE_ACTIVE_PORT) || undefined,
           driver: process.env.FASRITE_ACTIVE_DRIVER,
           err: { message: summary || undefined, stack: error?.stack },
         });
       };
+    runner.on('test', takeCalls);
     runner.on('pass', add(passes));
     runner.on('fail', add(failures));
     runner.on('pending', add(pending));

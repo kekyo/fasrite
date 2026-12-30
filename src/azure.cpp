@@ -1,4 +1,5 @@
 #include "azure.h"
+#include "conditions.h"
 #include <libxml/parser.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
@@ -640,7 +641,7 @@ handler azure_service(storage& store,std::function<promise<void>(const context&,
         if (failure.code=="RequestBodyTooLarge") message="The request body is too large and exceeds the maximum permissible limit.";
         if (failure.code=="InvalidCorsRequest") message="A required CORS header is not present.";
         if (failure.code=="CorsPreflightFailure") message="CORS not enabled or no matching rule found for this request.";
-        if (failure.code=="ConditionNotMet") message="The condition specified using HTTP conditional header(s) is not met.";
+        if (auto text=condition_message(failure.code);!text.empty()) message=text;
         if (failure.code=="BlobIsSealed") message="The specified blob is sealed, and its contents can't be modified unless the blob is re-created after a delete.";
         if (failure.code=="InvalidResourceName") message="The specified resource name contains invalid characters.";
         if (failure.code=="OutOfRangeInput") message="The specified resource name length is not within the permissible limits.";

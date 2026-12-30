@@ -65,6 +65,7 @@ for (const suite of inventory) {
   const [kind, , file] = name.split('/');
   if (service !== 'all' && kind !== service) continue;
   if (!all && selection !== file && selection !== name) continue;
+  const native = name === 'blob/conditions' && process.env.FASRITE_WINE !== '1';
   const restart = name === 'blob/upgradeRegression' && mode === 'file';
   const legacyTable =
     kind === 'table' && suite.declarations.some((x) => x.exclusion);
@@ -80,6 +81,7 @@ for (const suite of inventory) {
     }
   if (
     !restart &&
+    !native &&
     !(name.includes('/apis/') && !name.includes('production.parity')) &&
     !extra.has(name)
   ) {
@@ -170,7 +172,7 @@ for (const suite of inventory) {
         : name === 'blob/apis/blockblob.versioning'
           ? account + ':' + accountKey + ';devstoreaccount2:' + accountKey
           : undefined;
-    if (!restart)
+    if (!restart && !native)
       server = await startConfiguredServerAt(
         kind === 'queue' ? 11001 : kind === 'table' ? 11002 : 0,
         accounts,
@@ -193,6 +195,10 @@ for (const suite of inventory) {
       HOME: path,
       NO_PROXY: '*',
       AZURITE_RUN_VERSIONING_CONTRACT_TESTS: '1',
+      FASRITE_NATIVE_DRIVER: native
+        ? resolve('build/native-driver')
+        : undefined,
+      FASRITE_NATIVE_SUITE: native ? name : undefined,
       FASRITE_TEST_PORT: String(server?.port ?? 0),
       FASRITE_UNVERSIONED_PORT: plain ? String(plain.port) : undefined,
       FASRITE_TEST_SERVICE: kind,
@@ -220,7 +226,7 @@ for (const suite of inventory) {
         '--import',
         resolve(
           'tests/compatibility/adapter/' +
-            (restart ? 'restart' : 'factory') +
+            (native ? 'native' : restart ? 'restart' : 'factory') +
             '.ts'
         ),
         resolve('deps/azurite/node_modules/mocha/bin/mocha.js'),
@@ -284,8 +290,9 @@ for (const suite of inventory) {
           title: item.fullTitle,
           status,
           reason: item.err.message,
+          calls: item.calls,
           port: item.port ?? server?.port,
-          driver: item.driver ?? 'fasrite',
+          driver: native ? 'native-driver' : (item.driver ?? 'fasrite'),
         });
   } catch (error) {
     console.error(name, error);
