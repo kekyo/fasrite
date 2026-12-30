@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { createRequire } from 'node:module';
@@ -8,12 +8,23 @@ import { launchServer } from '../tests/server.ts';
 import {
   blobSdk,
   connectionString,
+  account,
+  key,
   queues,
   tableClient,
 } from '../tests/compatibility/adapter/account.ts';
 import { sample, ticks } from './suite.ts';
 import { distribution, option, report } from './results.ts';
 
+const split = process.env.SPLIT ?? 'none';
+const accounts = option('ACCOUNTS', 1, 1, 2);
+const cpus = process.env.CPUS?.split(',').map(Number) ?? [];
+if (
+  !['none', 'service', 'account'].includes(split) ||
+  (split === 'account' && accounts !== 2) ||
+  cpus.some((n) => !Number.isInteger(n) || n < 0)
+)
+  throw Error('Invalid topology');
 const mode = process.env.MODE ?? 'memory';
 const buffers = option('BUFFERS', 2, 1, 8);
 const bytes = option('BYTES', 64 << 20, 1, 1 << 30);
@@ -35,21 +46,27 @@ const save = await report('mixed', {
   metrics,
   repeats,
   loads,
+  split,
+  accounts,
+  cpus,
 });
 const root = await mkdtemp('build/mixed-');
 const children: { pid: number; ports: number[]; stop: () => Promise<void> }[] =
   [];
-const launch = async (service: string, count: number) => {
-  const child = launchServer([
-    '--service',
-    service,
-    '--port',
-    '0',
-    '--buffers',
-    String(buffers),
-    ...(mode === 'file' ? ['--location', root] : []),
-    ...(metrics ? ['--metrics'] : []),
-  ]);
+const launch = async (service: string, count: number, owners?: string) => {
+  const child = launchServer(
+    [
+      '--service',
+      service,
+      '--port',
+      '0',
+      '--buffers',
+      String(buffers),
+      ...(mode === 'file' ? ['--location', root] : []),
+      ...(metrics ? ['--metrics'] : []),
+    ],
+    owners
+  );
   const exit = once(child, 'exit');
   const ports: number[] = [];
   children.push({
@@ -63,7 +80,15 @@ const launch = async (service: string, count: number) => {
   for await (const line of createInterface({ input: child.stdout })) {
     if (!line.startsWith('Listening on 127.0.0.1:')) continue;
     ports.push(Number(line.split(':').at(-1)));
-    if (ports.length === count) return ports;
+    if (ports.length === count) {
+      if (cpus.length)
+        execFileSync('taskset', [
+          '-pc',
+          String(cpus[(children.length - 1) % cpus.length]),
+          String(child.pid),
+        ]);
+      return ports;
+    }
   }
   throw Error('Listener failed');
 };
@@ -71,7 +96,21 @@ const launch = async (service: string, count: number) => {
 let stopClient: (() => Promise<void>) | undefined;
 type Work = { name: string; bytes: number; run: () => Promise<void> };
 try {
-  const [blobPort, queuePort, tablePort] = await launch('all', 3);
+  const second = 'other:' + key;
+  const owners =
+    accounts === 2 && split !== 'account'
+      ? account + ':' + key + ';' + second
+      : undefined;
+  const [blobPort, queuePort, tablePort] =
+    split === 'service'
+      ? [
+          ...(await launch('blob', 1, owners)),
+          ...(await launch('queue', 1)),
+          ...(await launch('table', 1)),
+        ]
+      : await launch('all', 3, owners);
+  const largePort =
+    split === 'account' ? (await launch('blob', 1, second))[0] : blobPort;
   const container = blobSdk.BlobServiceClient.fromConnectionString(
     connectionString(blobPort),
     { retryOptions: { maxTries: 1 } }
@@ -80,7 +119,16 @@ try {
   const table = tableClient(tablePort, 'Mixed');
   await Promise.all([container.create(), q.create(), table.createTable()]);
   const small = container.getBlockBlobClient('small');
-  const large = container.getBlockBlobClient('large');
+  const big =
+    accounts === 1
+      ? container
+      : new blobSdk.BlobServiceClient(
+          'http://127.0.0.1:' + largePort + '/other',
+          new blobSdk.StorageSharedKeyCredential('other', key),
+          { retryOptions: { maxTries: 1 } }
+        ).getContainerClient('mixed');
+  if (big !== container) await big.create();
+  const large = big.getBlockBlobClient('large');
   const body = Buffer.alloc(bytes, 97);
   const message = 'a'.repeat(1024);
   await Promise.all([
@@ -190,6 +238,14 @@ try {
       );
       const after = await stats();
       const timing = await counters();
+      const wall = (performance.now() - begin) / 1000;
+      const cpuByCore: Record<string, number> = {};
+      for (const [i, s] of after.entries()) {
+        const core = cpus.length ? String(cpus[i % cpus.length]) : 'unbound';
+        cpuByCore[core] =
+          (cpuByCore[core] ?? 0) +
+          ((s.cpu - before[i].cpu) * 100) / (wall * ticks);
+      }
       const serverCpuSeconds = after.reduce(
         (sum, s, i) => sum + (s.cpu - before[i].cpu) / ticks,
         0
@@ -201,6 +257,9 @@ try {
             mode,
             buffers,
             repeat,
+            split,
+            accounts,
+            cpus: cpus.join(','),
             load,
             op: task.name,
             ...distribution(latencies, seconds, task.bytes),
@@ -208,7 +267,7 @@ try {
             serverCpuSeconds,
             peakKiB,
           },
-          { latencies, timing }
+          { latencies, timing, cpuByCore, processes: after }
         );
       }
     }
