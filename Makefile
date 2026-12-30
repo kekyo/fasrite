@@ -90,3 +90,6 @@ windows-runtime: windows
 test-wine: windows-runtime node_modules/.package-lock.json deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	npm run check
 	WINEARCH=win64 WINEPREFIX="$(CURDIR)/build/wine" WINEDEBUG=-all FASRITE_WINE=1 npm test
+.PHONY: bench-queue bench-table
+bench-queue bench-table: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
+	node benchmarks/$(@:bench-%=%).ts

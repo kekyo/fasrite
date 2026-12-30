@@ -36,7 +36,7 @@ export const startReference = async (
         pid: child.pid!,
         port: Number(match[1]),
         stop: async () => {
-          child.kill();
+          child.kill('SIGINT');
           await exited;
         },
       };

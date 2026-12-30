@@ -1,102 +1,73 @@
-import { execFileSync } from 'node:child_process';
-import { startReference } from '../tests/differential/reference.ts';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { resolve } from 'node:path';
-import { startServer } from '../tests/server.ts';
 import {
   blobSdk,
   connectionString,
 } from '../tests/compatibility/adapter/account.ts';
-import { measure } from './measure.ts';
+import { compare, populate, clients } from './suite.ts';
+import { samplesWithWarmup } from './measure.ts';
 
-const fileMode = process.env.MODE === 'file';
-const sample = async (pid: number) => {
-  const fields = (await readFile('/proc/' + pid + '/stat', 'utf8')).split(' ');
-  const status = await readFile('/proc/' + pid + '/status', 'utf8');
-  return {
-    cpu: Number(fields[13]) + Number(fields[14]),
-    peakKiB: Number(/VmHWM:\s+(\d+)/.exec(status)?.[1]),
+const containerAt = (port: number) =>
+  blobSdk.BlobServiceClient.fromConnectionString(connectionString(port), {
+    retryOptions: { maxTries: 1 },
+  }).getContainerClient('benchmark');
+const sizes = (process.env.SIZES ?? '0,1024,65536').split(',').map(Number);
+
+await compare('blob', async (port, bench) => {
+  const container = containerAt(port);
+  await container.create();
+  const client = (id: number) => container.getBlockBlobClient('blob-' + id);
+  const download = async (id: number, bytes: number, range: boolean) => {
+    const reply = await client(id).download(0, range ? bytes : undefined);
+    let size = 0;
+    for await (const data of reply.readableStreamBody!) size += data.length;
+    if (size !== bytes || (range && reply._response.status !== 206))
+      throw new Error('Unexpected download response');
   };
-};
-const ticks = Number(execFileSync('getconf', ['CLK_TCK']));
-const cases = (process.env.SIZES ?? '0,1024,65536').split(',').map(Number);
-const run = async (name: string) => {
-  const path = await mkdtemp(resolve('build', 'bench-'));
-  const server =
-    name === 'Azurite'
-      ? await startReference(path, fileMode)
-      : await startServer(...(fileMode ? ['--location', path] : []));
-  const rev = execFileSync('git', ['rev-parse', 'HEAD'], {
-    cwd: name === 'Azurite' ? 'deps/azurite' : '.',
-    encoding: 'utf8',
-  }).trim();
-  console.log(
-    JSON.stringify({
-      name,
-      rev,
-      mode: fileMode ? 'file' : 'memory',
-      node: process.version,
-      sync: fileMode
-        ? name === 'Azurite'
-          ? 'periodic metadata autosave'
-          : 'sync before response'
-        : undefined,
-    })
-  );
-  try {
-    const service = blobSdk.BlobServiceClient.fromConnectionString(
-      connectionString(server.port),
-      { retryOptions: { maxTries: 1 } }
-    );
-    const container = service.getContainerClient('benchmark');
-    await container.create();
-    const client = (id: number) => container.getBlockBlobClient('blob-' + id);
-    const results = [];
-    for (const bytes of cases) {
-      const body = Buffer.alloc(bytes, 97);
-      for (const op of ['PUT', 'GET']) {
-        const before = await sample(server.pid);
-        const result = await measure(name + ' ' + op, bytes, async (id) => {
-          const blob = client(id);
-          if (op === 'PUT') await blob.upload(body, bytes);
-          else {
-            const reply = await blob.download(0);
-            let size = 0;
-            for await (const data of reply.readableStreamBody!)
-              size += data.length;
-            if (size !== bytes) throw new Error('Length mismatch');
-          }
-        });
-        const after = await sample(server.pid);
-        console.log(
-          JSON.stringify({
-            op,
-            bytes,
-            serverCpuSeconds: (after.cpu - before.cpu) / ticks,
-            serverPeakKiB: after.peakKiB,
-          })
-        );
-        results.push(result);
-      }
-    }
-    await container.delete();
-    return results;
-  } finally {
-    await server.stop();
-    await rm(path, { recursive: true });
+  for (const bytes of sizes) {
+    const body = Buffer.alloc(bytes, 97);
+    await bench('PUT', bytes, async (id) => {
+      await client(id).upload(body, bytes);
+    });
+    await bench('GET', bytes, async (id) => download(id, bytes, false));
   }
-};
-const reference = await run('Azurite');
-const native = await run('fasrite');
-for (const [i, r] of native.entries()) {
-  const baseline = reference[i];
-  if (!fileMode && !r.errors && !baseline.errors)
-    console.log(
-      JSON.stringify({
-        operation: r.label,
-        bytes: r.bytes,
-        speedup: r.rps / baseline.rps,
-        p99Reduction: 1 - r.p99ms / baseline.p99ms,
-      })
+  await bench('HEAD', 0, async (id) => {
+    await client(id).getProperties();
+  });
+  if (process.env.EXTENDED === '1') {
+    const block = Buffer.alloc(4 * 1024 * 1024, 89);
+    const ids = [0, 1].map((i) => Buffer.from('block-' + i).toString('base64'));
+    await bench('Put Block', block.length, async (id) => {
+      await client(id).stageBlock(ids[0], block, block.length);
+    });
+    await populate(clients, async (id) =>
+      client(id).stageBlock(ids[1], block, block.length)
     );
-}
+    await bench('Put Block List', 0, async (id) => {
+      await client(id).commitBlockList(ids);
+    });
+    for (const n of [4096, 65536, 1048576])
+      await bench('Range GET', n, async (id) => download(id, n, true));
+    for (const n of (process.env.LIST_COUNTS ?? '100,1000,10000')
+      .split(',')
+      .map(Number)) {
+      const prefix = 'list-' + n + '-';
+      await populate(n, async (id) =>
+        container.getBlockBlobClient(prefix + id).upload('', 0)
+      );
+      await bench('List ' + n, 0, async () => {
+        let total = 0;
+        for await (const page of container.listBlobsFlat({ prefix }).byPage())
+          total += page.segment.blobItems.length;
+        if (total !== n) throw new Error('Incomplete listing');
+      });
+    }
+    const doomed = (n: number) => container.getBlockBlobClient('delete-' + n);
+    await populate(samplesWithWarmup(), async (id) => doomed(id).upload('', 0));
+    let sequence = 0;
+    await bench('DELETE', 0, async () => {
+      await doomed(sequence++).delete();
+    });
+  }
+  return async (restored) => {
+    await containerAt(restored).getBlockBlobClient('blob-0').getProperties();
+  };
+});

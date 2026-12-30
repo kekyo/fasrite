@@ -1,5 +1,13 @@
 import { performance } from 'node:perf_hooks';
 
+const warmup = 3;
+/** Compute how many distinct inputs are consumed by a benchmark run.
+ * @returns Total number of warm-up and measured operations.
+ */
+export const samplesWithWarmup = () =>
+  Number(process.env.REQUESTS ?? 2000) +
+  warmup * Number(process.env.CLIENTS ?? 8);
+
 /**
  * Warm up and measure a fixed number of operations over independent clients.
  * @param label Workload and target.
@@ -17,7 +25,7 @@ export const measure = async (
   if (![concurrency, count].every((n) => Number.isSafeInteger(n) && n > 0))
     throw new Error('Invalid sample size');
   const clients = Array.from({ length: concurrency }, (_, i) => i);
-  for (let i = 0; i < 3; ++i) await Promise.all(clients.map(run));
+  for (let i = 0; i < warmup; ++i) await Promise.all(clients.map(run));
   const latencies: number[] = [];
   let errors = 0;
   const start = performance.now();
@@ -45,6 +53,7 @@ export const measure = async (
     count,
     bytes,
     errors,
+    errorRate: errors / count,
     rps,
     MiBps: (bytes * rps) / 1048576,
     p50ms: percentile(0.5),
