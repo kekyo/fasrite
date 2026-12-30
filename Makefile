@@ -50,7 +50,7 @@ bench-http: build/fasrite
 	node benchmarks/http.ts
 
 clean:
-	$(RM) build/extents-bench build/sync-bench
+	$(RM) build/extents-bench build/sync-bench build/splice-bench
 	$(RM) build/get $(OBJECTS) $(OBJECTS:.o=.d) build/fasrite build/batch-driver build/native-driver build/checksum build/fasrite-test build/storage-test.o build/storage-test.d $(WIN_OBJECTS) $(WIN_OBJECTS:.o=.d) build/windows/fasrite.exe
 
 -include $(OBJECTS:.o=.d)
@@ -187,3 +187,11 @@ bench-sync: build/sync-bench
 build/sync-bench: benchmarks/sync.cpp
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $< -luring -pthread -o $@
+
+.PHONY: bench-splice
+bench-splice: build/splice-bench
+	build/splice-bench
+
+build/splice-bench: benchmarks/splice.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $< -luring -pthread -lcrypto -o $@
