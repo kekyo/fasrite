@@ -11,6 +11,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -71,6 +72,9 @@ struct response_writer {
     std::function<promise<void>(int, uint64_t, string_view)> begin;
     /// Write bytes. The caller must keep the data alive until completion.
     std::function<promise<void>(string_view)> write;
+    static constexpr size_t batch_size=4; ///< Maximum number of pinned slices per send.
+    /// Optional gather write. The caller retains all slices until completion.
+    std::function<promise<void>(std::span<const string_view>)> gather{};
     /// Write a complete response.
     /// @param status HTTP status.
     /// @param body Optional response content.

@@ -18,6 +18,8 @@ std::string sample() {
     emit("allocations",allocations);
     emit("receive",receive);
     emit("send",transmit);
+    emit("gather",gather);
+    emit("shortSend",short_send);
     emit("fileRead",read);
     emit("fileWrite",write);
     emit("commitBuild",commit_build);

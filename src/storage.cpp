@@ -650,7 +650,8 @@ promise<void> storage::send(const record& row,response_writer& out) {
     co_await stream_event(io,"before");
 #endif
     try {
-        for (const auto& chunk:row.chunks) {
+        for (size_t index=0;index<row.chunks.size();) {
+            const auto& chunk=row.chunks[index++];
             if (chunk.offset==extent::hole) {
                 static constexpr char zeros[65536]{};
                 for (uint64_t left=chunk.size;left;) {
@@ -659,7 +660,15 @@ promise<void> storage::send(const record& row,response_writer& out) {
                     left-=n;
                 }
             } else if (chunk.memory) {
-                co_await out.write(string_view(*chunk.memory).substr(chunk.offset,chunk.size));
+                std::array<string_view,response_writer::batch_size> parts;
+                parts[0]=string_view(*chunk.memory).substr(chunk.offset,chunk.size);
+                size_t count=1;
+                while (out.gather && count<parts.size() && index<row.chunks.size() && row.chunks[index].memory) {
+                    const auto& next=row.chunks[index++];
+                    parts[count++]=string_view(*next.memory).substr(next.offset,next.size);
+                }
+                if (count>1) co_await out.gather(std::span(parts).first(count));
+                else co_await out.write(parts[0]);
             } else {
                 if (slots.empty()) slots.resize(buffers);
                 uint64_t submitted=0;
@@ -667,7 +676,7 @@ promise<void> storage::send(const record& row,response_writer& out) {
                 while (submitted<chunk.size || count) {
                     while (count<slots.size() && submitted<chunk.size) {
                         auto& slot=slots[(head+count)%slots.size()];
-                        slot.buffer.resize(std::min<uint64_t>(65536,chunk.size-submitted));
+                        slot.buffer.resize(std::min<uint64_t>(256*1024,chunk.size-submitted));
                         slot.operation.emplace(read_at(std::span(slot.buffer),chunk.offset+submitted,cancel));
                         submitted+=slot.buffer.size();
                         ++count;

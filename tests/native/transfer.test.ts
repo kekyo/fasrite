@@ -127,3 +127,49 @@ test('large memory uploads retain only the decoded slices and reuse their origin
     await server.stop();
   }
 });
+
+for (const mode of ['file', 'memory']) {
+  test(
+    mode + ' keeps a slow range pinned across overwrite and deletion',
+    async () => {
+      const root = await mkdtemp('build/pinned-');
+      const server = await startServer(
+        '--metrics',
+        ...(mode === 'file' ? ['--location', root] : [])
+      );
+      const sample = async () =>
+        (
+          await fetch('http://127.0.0.1:' + server.port + '/__fasrite/metrics')
+        ).json();
+      try {
+        const c = container(server.port);
+        await c.create();
+        const b = c.getBlockBlobClient('large');
+        const data = randomBytes(8 * 1024 * 1024 + 137);
+        await b.upload(data, data.length);
+        await sample();
+        const reply = await b.download(111, data.length - 121);
+        const chunks: Buffer[] = [];
+        await b.upload('other', 5);
+        await b.delete();
+        await c
+          .getBlockBlobClient('reuse')
+          .upload(Buffer.alloc(data.length), data.length);
+        for await (const chunk of reply.readableStreamBody!)
+          chunks.push(Buffer.from(chunk));
+        expect(Buffer.concat(chunks).equals(data.subarray(111, -10))).toBe(
+          true
+        );
+        const stats = await sample();
+        if (mode === 'file') {
+          expect(stats.fileRead.bytes).toBe(data.length - 121);
+          expect(stats.fileRead.calls).toBeLessThan(64);
+        } else if (process.env.FASRITE_WINE !== '1')
+          expect(stats.gather.calls).toBeGreaterThan(0);
+      } finally {
+        await server.stop();
+        await rm(root, { recursive: true, force: true });
+      }
+    }
+  );
+}

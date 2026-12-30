@@ -257,6 +257,55 @@ class connection {
         co_return n;
     }
 
+    void sent(int n,size_t requested,const metrics::timer& elapsed) {
+        if (!n) throw std::system_error(EPIPE,std::generic_category());
+        active->last=std::chrono::steady_clock::now();
+        if (sampling) return;
+        elapsed.finish(n);
+        if (metrics::enabled && size_t(n)<requested) {
+            ++metrics::short_send.calls;
+            metrics::short_send.bytes+=requested-n;
+        }
+    }
+
+#ifndef _WIN32
+    promise<void> send_many(std::span<const string_view> parts) {
+        if (omit_body) co_return;
+        std::array<iovec,response_writer::batch_size> vectors;
+        msghdr msg{};
+        msg.msg_iov=vectors.data();
+        size_t remaining=0;
+        for (auto part:parts) {
+            if (part.empty()) continue;
+            vectors.at(msg.msg_iovlen++)={const_cast<char*>(part.data()),part.size()};
+            remaining+=part.size();
+        }
+        metrics::timer batch(metrics::gather);
+        const auto total=remaining;
+        while (remaining) {
+            metrics::timer elapsed(metrics::transmit);
+            auto n=co_await io.submit<int>([this,&msg](io_uring_sqe* sqe) {
+                io_uring_prep_sendmsg(sqe,socket.fd,&msg,MSG_NOSIGNAL);
+            },completed);
+            sent(n,remaining,elapsed);
+            remaining-=n;
+            // A short send may stop in the middle of any of the borrowed slices.
+            while (n) {
+                auto& first=*msg.msg_iov;
+                auto used=std::min<size_t>(n,first.iov_len);
+                first.iov_base=static_cast<char*>(first.iov_base)+used;
+                first.iov_len-=used;
+                n-=used;
+                if (!first.iov_len) {
+                    ++msg.msg_iov;
+                    --msg.msg_iovlen;
+                }
+            }
+        }
+        batch.finish(total);
+    }
+#endif
+
     promise<void> send_raw(string_view data) {
         while (!data.empty()) {
             metrics::timer elapsed(metrics::transmit);
@@ -274,9 +323,7 @@ class connection {
                 io_uring_prep_send(sqe, socket.fd, part.data(), part.size(), MSG_NOSIGNAL);
             }, completed);
 #endif
-            if (n == 0) throw std::system_error(EPIPE, std::generic_category());
-            active->last = std::chrono::steady_clock::now();
-            if (!sampling) elapsed.finish(n);
+            sent(n,part.size(),elapsed);
             data.remove_prefix(n);
         }
     }
@@ -408,6 +455,9 @@ class connection {
                 [this](int status, uint64_t n, string_view fields) { return begin(status, n, fields); },
                 [this](string_view data) { return send(omit_body ? string_view{} : data); }
             };
+#ifndef _WIN32
+            if (!tls) out.gather=[this](std::span<const string_view> parts) { return send_many(parts); };
+#endif
             sampling=metrics::enabled && req.method=="GET" && req.target=="/__fasrite/metrics";
             if (sampling) {
                 co_await in.next();
