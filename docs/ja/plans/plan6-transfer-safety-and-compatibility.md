@@ -4,7 +4,7 @@
 
 [Plan5の実験](plan5-results.md#L376)ではLinuxの`splice`を使うと、C++クライアントが4接続で64 MiBのBlobを取得するときの処理量が約60%増えました。
 ところが、受信側が読み終える前に保存領域を再利用すると、先のGETに別のBlobの内容が混ざりました。試作は既に取り除き、通常送信と[再利用時の回帰テスト](../../../tests/native/transfer.test.ts#L329)を残しています。
-Plan6では混入の原因を調べます。次の転送方式の第一候補は`IORING_OP_SEND_ZC`です。今のストレージ構成を保ったまま、送信バッファを再利用できる時点を通知で知ることができます。
+Plan6では混入の原因を調べます。次の転送方式の第一候補は[cardio 1.6.0][release]のゼロコピー送信（`IORING_OP_SEND_ZC`）です。今のストレージ構成を保ったまま、送信バッファを再利用できる時点を通知で知ることができます。
 どの方式も元の内容を最後まで返せることを採用の前提とします。
 
 メモリモードとファイルモードに共通する未対応の公式テストは234宣言です。まず既存の仕組みを使えるBlobのテストをfasriteに接続し、次に起動設定を扱います。
@@ -12,26 +12,25 @@ Plan6では混入の原因を調べます。次の転送方式の第一候補は
 
 | 段階 | 課題 | 成果物 |
 |---:|---|---|
-| 1 | `splice`のデータ混入 | 最小再現プログラムとfasriteでの比較記録 |
+| 1 | cardio 1.6.0への更新と`splice`のデータ混入 | 依存先だけを更新した比較用ビルド、最小再現プログラムとfasriteでの比較記録 |
 | 2 | HTTP接続のメモリ消費 | 受信バッファを段階的に拡張する実装と接続数別の測定結果 |
 | 3 | Blobのバージョン管理 | 公式テストを実サーバーで実行するアダプター |
 | 4 | 環境変数と起動設定 | 本体とテストドライバーが使うC++の設定解析処理 |
 | 5 | アカウント、CLI、ストレージ内部の検査 | 実行できる公式テストと移植版の追加、残る宣言ごとの対応方針 |
-| 6 | cardioでの一括投入と連結I/O | 独立した読み出しと書き込み後の同期を比較できるプログラム |
-| 7 | cardioでのゼロコピー送信 | 送信結果とバッファの再利用通知を扱うAPIと試験 |
+| 6 | Blobの先読みと更新記録の同期 | 一括投入と連結I/Oを使うfasriteの試作、従来方式との比較、復旧試験 |
+| 7 | Linuxでのゼロコピー送信 | 送信バッファの所有権を保つHTTP送信処理と、部分送信や切断時の試験 |
 | 8 | 大容量転送の方式選択 | 内容の一致、CPU時間、転送速度、保存コストに基づく採否 |
 | 9 | 集中する書き込みとBlobの断片化 | 同期の共有、保存量、範囲取得、部分更新の改善と復旧試験 |
 | 10 | 全体の検証 | Plan5、Plan6、Azuriteの比較と各段階の完了判定 |
 
-第6、7段階のcardio側の開発は第2～5段階と並行して進められます。fasriteに組み込むときは一つずつ効果を測ります。
-第1段階で特定した条件を第8段階の転送試験に使います。cardioの拡張が利用できない環境でも通常送信、既存の同期方式、互換性試験を実行できるようにします。
+第1段階で比較の基準にするのは、cardioを1.6.0に更新して既存のI/O経路を使う構成です。第6、7段階では1.6.0の公開APIをfasriteに一つずつ組み込み、各変更の効果を測ります。
+第8段階では第1段階の再現条件で新しい送信方式も検査します。対象の操作を使えない環境でも通常送信、既存の同期方式、互換性試験を維持します。
 
 ## 比較の基準と変更の範囲
 
-基準はPlan5をマージした`develop`（`bbe57b26`）です。[Plan5の測定条件](plan5-results.md#L11)と同じく、C++20、GCC、[Makefile](../../../Makefile)と非同期I/Oライブラリの[cardio][cardio]を使います。
+比較の出発点はPlan5をマージした`develop`（`bbe57b26`、cardio `a90ba9fd`）です。[Plan5の測定条件](plan5-results.md#L11)と同じく、C++20、GCC、[Makefile](../../../Makefile)を使います。
 最初の対象はLinuxの[io_uring][uring]です。Windowsでは[I/O完了ポート（IOCP）][iocp]を使い、共通処理への影響を確認します。
 [Azurite 3.38.0][azurite]のソースとテストの期待値は維持します。外部コードを`deps/`内で直接編集しません。
-新しいAPIはcardio側で独立して検証し、公開後にfasriteが参照するcardioのリビジョンを更新します。以下の新しいAPI名は設計案です。
 
 ファイルモードでは復旧用の更新記録をWAL（Write-Ahead Log）に追記します。既定の`strict`は要求ごとに同期し、`group`は複数の要求で同期を共有します。
 どちらの設定でも本文ファイルを変更したときの同期順は本文、WALの順です。WALの同期が成功した後で変更を公開し、成功応答を返します。
@@ -40,7 +39,15 @@ Plan6では混入の原因を調べます。次の転送方式の第一候補は
 各段階で試験か測定用プログラムを先に用意し、不具合を修正する場合は同じテストで修正前の失敗と修正後の合格を確認します。
 コミットの単位は、サーバーか単体のプログラムをビルドして動作を観測できる範囲です。整合性を保てない試作や、改善が再現しない試作は取り除き、再現条件と判断の根拠を残します。
 
-## 第1段階　spliceで別のBlobのデータが混ざる原因
+## 第1段階　cardio 1.6.0への更新とspliceの原因調査
+
+### 依存先だけを更新した状態での確認
+
+1. 実装開始時の最初のコミットで`deps/cardio`の参照先だけを[タグ`1.6.0`のコミット][cardio]（`4796dd839a9a7b8b46ad2f622834d44a33261c98`）に固定します。ここではfasriteの読み出し、書き込み、送信の呼び出し方を変えません。
+2. 更新前後でビルド済みのオブジェクトを共有せず、LinuxとMinGWで再ビルドします。Linuxは既存の`CARDIO_WITH_LINUX_IO_URING=1`とliburingを使い、[補助関数][helpers]に必要な[`CARDIO_WITH_SUPPLEMENTAL`の既定値1][supplemental]を維持します。
+3. 第10段階のネイティブ試験、両モードの公式テスト、Wineでの結果をPlan5と照合します。通常のファイルGETとWALの同期を同じ条件で測り、依存先の更新だけで生じた差を記録します。更新に伴う修正が必要な場合は別のコミットで検証します。
+
+更新の完了条件は参照先が上記コミットと一致し、既存経路の合格を維持した状態で、以後の試作と比較する実行ファイルと測定結果を保存できることです。
 
 ### 観測した現象
 
@@ -95,6 +102,7 @@ HTTP、SDK、fasriteの領域管理を介さずに転送できるLinux用のC++2
 受信側と送信側を制御用の通知で同期し、転送操作の完了、上書き、読み出し開始の順を固定します。
 Bで使うのはパイプに収まる量です。C～Eでは受信を止めても送信操作が完了する範囲を先に測り、必要なら先頭だけを受信して対象区間を残します。
 対象区間の一部だけを書き換える実験も加えます。同期版の`splice`と[io_uring版][uring-splice]を比較し、TCPではループバックを先に試します。
+io_uring版ではファイルからパイプ、パイプからソケットの各操作を[単発の`submit()`][single]で実行します。第7段階の解放通知は`SEND_ZC`に渡したバッファ専用で、`splice`の送信元をいつ上書きできるかは引き続き調査が必要です。
 
 ### fasriteでの再現と切り分け
 
@@ -222,41 +230,60 @@ Bで使うのはパイプに収まる量です。C～Eでは受信を止めて�
 完了条件は第3～5段階の変更後に、元の234宣言とメモリ固有の15宣言の行き先を追跡でき、SKIPの6ケースについて代替試験の有無と残る差を示せることです。
 公式合格、移植版合格、SKIP、未対応、対象外を別に保ちます。[アップグレード関連の18宣言](../../../tests/compatibility/runner/inventory.ts#L32)だけを引き続き対象外とします。
 
-## 第6段階　cardioでの一括投入と書き込み後の同期
+## 第6段階　cardio 1.6.0によるBlobの先読みとWALの同期
 
-### 現在の制約とAPIの分け方
+### 公開APIの使い分け
 
 io_uringではカーネルに投入する要求をSQE、カーネルから返る完了通知をCQEと呼びます。
-参照中のcardio（`a90ba9fd`）の[公開仕様][uring-submit]と[APIコメント][submit-comment]によると、`submit`の戻り値は1件の操作を表す`promise`です。
-[投入処理][submit-impl]はSQEを1件準備するたびに投入し、[完了処理][complete-impl]は最初のCQEで操作を管理一覧から取り除きます。
+以下の`io`は`cardio::io_uring`のインスタンスです。[fasriteのストレージ処理](../../../src/storage.cpp#L25)に合わせ、`fs`を`cardio::io_urings`の別名として使います。
+第6段階では[複数の要求をまとめるAPI][groups]、第7段階では[送信バッファの解放を待つAPI][send-guide]を使います。
 
-| 操作 | SQE | CQE | 呼び出し側が必要とする結果 |
-|---|---:|---:|---|
-| 既存の`submit` | 1 | 1 | 単発の結果 |
-| 独立した要求の`submit_batch` | 複数 | 各要求に1件 | 各要求の結果。相互の完了待ちは不要 |
-| 順番に実行する`submit_linked` | 複数 | 各要求に1件 | 実行順に対応する結果と中断理由 |
-| ゼロコピー送信の`send_zc` | 1 | 1～2 | 送信量とバッファを再利用できる時点 |
-| 将来のmultishot受信 | 1 | 不定数 | 受信のたびに得られる値と終了通知 |
+| cardio 1.6.0の公開API | 完了の扱い | fasriteでの用途 |
+|---|---|---|
+| [`io.submit<T>()`][submit-comment] | 1件のSQEに1件のCQE | 単発の読み出しと通常送信、`splice`の各操作 |
+| [`io.submit_batch()`][batch-api] | 独立した要求をまとめ、全件完了後に投入順で結果を返す | 一括投入の比較基準 |
+| [`io.submit_batch_each()`][batch-each-api] | 各要求の`promise`を投入順に返し、個別に待てる | GETで先頭の読み出しから順に送信 |
+| [`io.submit_linked()`][linked-api] | 複数の要求を順に実行し、個々の結果を返す | 書き込みと同期の結果を個別に調べる試験 |
+| [`fs::write_all_and_sync()`][write-sync-api] | 全量の書き込みと同期が成功すると完了 | 小さなWALの確定処理 |
+| [`fs::send_zc_and_wait()`][send-wait-api] | 1回の送信とバッファの解放を待ち、送信量かエラーを返す | 通常送信と比較する最初の試作 |
+| [`fs::send_zc()`][send-api] | 送信結果と解放通知を別々に待てる | 解放待ちと次の転送を並行して進める試作 |
 
-既存の単発APIを維持します。第6段階は複数の要求をまとめる操作、第7段階は一つの要求に複数回の通知が届く操作を扱います。
+### Blobの独立した読み出し
 
-### 一括投入と連結I/Oの試作
+[現在の先読み](../../../src/storage.cpp#L1021-L1057)では連続するファイル区間を最大256 KiBまでまとめ、空いているバッファごとに[`read_at()`](../../../src/storage.cpp#L960-L977)から個別に要求を投入します。
+最初に複数のバッファが空いているときと、送信後に1個ずつ空くときでは、一括投入で減らせる呼び出し回数が異なります。
+
+1. [cardioのファイル測定例][file-bench]に沿って単発投入、`submit_batch()`の全件待ち、`submit_batch_each()`の個別待ちを同じ区間とバッファ数で比較します。投入回数と最初の本文が届くまでの時間を測ります。
+2. GETでは個別待ちを第一候補とします。空いている複数のバッファに対する読み出しを、位置を指定したSQEの配列にまとめます。`auto reads = io.submit_batch_each(entries)`で投入し、本文の順に`co_await reads[i]`で結果を受け取ります。先頭がそろい次第、後続の完了を待たずに送信します。1個しか空いていないときは単発で進めます。
+3. 各`io_uring_completion.result`が負ならエラーとして扱い、正で要求量に満たなければ残りだけを読みます。必要なデータが残るのに0バイトなら転送を中止します。後続区間が先に完了しても送信順を保ちます。
+4. cardioがコピーするのはSQEです。各SQEが参照するバッファ、ファイル記述子、Blobの領域は該当する読み出しの完了まで保持します。切断やエラーの際も[未完了の操作を回収する処理](../../../src/storage.cpp#L838-L856)で全件を待ち、元の失敗を呼び出し元へ返します。
+
+### 連結した書き込みと同期
 
 [現在の保存処理](../../../src/storage.cpp#L411-L425)は最大1 MiBずつ書き込み、すべて書き終えた後に`fsync`を投入します。
-小さなWALなら書き込みと同期を[連結した要求][linked]として一度に渡すことで、途中のコルーチン再開と再投入を省けます。
+小さなWALでは[書き込みと同期を連結][linked]することで、途中のコルーチン再開と再投入を省けます。
+fasrite本体で最初に試すのは[現在のファイル位置から全量を書いて同期する補助関数][write-sync-guide]です。
 
 ```cpp
-auto results = co_await io.submit_linked(
-    prepare_write(fd, bytes),
-    prepare_fsync(fd)
-);
+co_await fs::write_all_and_sync(io, fd, bytes);
 ```
 
-1. 複数のSQEを確保し、各操作に完了まで有効な識別子を割り当てます。まず独立した読み出しを`submit_batch()`で一括投入し、単発の連続投入と比較します。Blobの先読みには実行順を強制しません。
-2. `submit_linked()`では最後を除くSQEに`IOSQE_IO_LINK`を付け、[同じ投入単位][enter]に収めます。空きが足りない場合は連結の途中までを投入しません。準備中の例外、投入失敗、一部だけ受理された場合に、受理済みの操作を追跡し、重複投入を防ぎます。
-3. 完了の到着順に依存せず、各結果を投入順に対応付けます。全CQEを回収し、最初の失敗と、後続要求が取り消されたことを示す`-ECANCELED`を分けて報告します。
-4. 上位のAPI案は`co_await fs::write_all_and_sync(io, fd, bytes)`です。書き込みが短ければ、確定した位置から未書き込み分だけを処理して再同期します。書けた範囲が不明なら失敗として扱い、WAL全体を再送しません。全バイトの書き込みと同期の成功を両方確認します。
-5. [同期の測定プログラム](../../../benchmarks/sync.cpp)で既存方式と比較してから、[更新の確定処理](../../../src/storage.cpp#L1278-L1303)で小さなWALの記録を一度に書ける場合に限って試します。本文の同期を先に終え、WALの同期後に変更を公開する順序を保ちます。大きな記録や非対応環境では従来の手順を使います。
+1. [同期の測定プログラム](../../../benchmarks/sync.cpp#L48-L96)はオフセットを明示して上書き、追記、ファイル拡張を比較しています。この試験では`submit_linked()`に書き込みと`fsync`を渡し、各結果を検査します。先行処理の失敗や短い書き込みで後続が`-ECANCELED`となる場合も、既に書けた量を残します。
+2. WALと同じく現在位置から連続して書く試験を加え、従来方式と`write_all_and_sync()`を比較します。完了まで元のバイト列とファイル記述子を保持し、ほかの操作がファイル位置を変更しないようにします。[WALの切り替え](../../../src/storage.cpp#L593-L619)をまたいで旧ファイルへの書き込みが残らないことも検査します。
+3. [更新の確定処理](../../../src/storage.cpp#L1278-L1303)ではLinuxで同期が必要な小さなWALに絞って適用します。同期フラグは既定の0で、本文の同期、WALの書き込みと同期、変更の公開の順を維持します。空の入力でも同期するため、同期を要求しない呼び出しや、明示した位置への本文の書き込みは従来のままです。
+4. 一部だけ書けた場合は補助関数が残りを書き、全量を書き終えてから同期します。書き込みが進まない場合や再開位置を特定できない場合、同期失敗やキャンセルで処理が中断した場合も、それまでに書いたデータが残り得ます。成功応答もWAL全体の再送も行わず、再起動後の内容と二重適用の有無を調べます。
+
+### 一括投入と連結I/Oの失敗時の扱い
+
+[1.6.0の共通条件][group-rules]に従い、各SQEが1件のCQEを返す操作だけをまとめます。`user_data`と`IOSQE_IO_LINK`の設定はcardioに任せ、成功時の通知を省くフラグは付けません。
+連結する要求は[同じ投入単位][enter]に収めます。複数の通知があり得る`SEND_ZC`には第7段階の専用APIを使います。
+
+- 要求全体がキューに収まらない場合は投入前に`EBUSY`となります。投入前の失敗を確認できる場合に限り、別の方法で同じ要求を投入できます。
+- 一部だけ受理された場合は、受理済みの結果と未受理分の`-ECANCELED`が返ります。要求ごとに転送量とエラーを照合し、受理済みの処理を重複させません。
+- SQE配列にキャンセル信号を添えて、投入前の`canceled_exception`と投入後の取り消しを試します。投入後は取り消せるとは限らないため、成功した操作を含めて完了を回収します。
+
+[cardioの単体試験][file-tests]で扱う投入失敗や短い書き込みを参考に、fasriteではGETの順序、WALの内容、成功応答の時点、復旧結果を検証します。
+[従来の障害注入](../../../tests/native/durability.test.ts#L154-L192)で使う`journal-write`と`journal-sync`は引き続き検査対象です。連結経路でも書き込み成功後の同期失敗を再現し、投入前の失敗と区別して記録します。
 
 ### 短縮できる時間
 
@@ -269,49 +296,72 @@ auto results = co_await io.submit_linked(
 | Queue Send | 440 µs | 6,233 µs | 92.0% |
 | Table 10行の一括更新 | 662 µs | 6,264 µs | 86.4% |
 
-連結によってディスクの同期時間自体は短縮できません。投入回数、完了から次の投入までの時間、CPU時間、書き込みと同期の所要時間を分けます。
+連結によってディスクの同期時間自体は短縮できません。両方式の比較項目は投入回数、CPU時間、書き込み開始から同期完了までの時間、WAL同期の回数です。
+従来方式では書き込みと同期の内訳、完了から次の投入までの時間も測ります。連結時に内訳を観測できない場合は所要時間の合計だけを記録します。
 同じNVMeでの再測定に加え、利用できれば高速な別の物理ディスクや独立した複数のファイルでも比較します。RAMディスクで比較するのは投入処理だけです。
 
 完了条件は単発、一括、連結の違いを単体で測定でき、キューの空き不足、短い書き込み、同期失敗、キャンセル、異常終了を再現できることです。
 失敗時に成功を返さず、再起動後の欠落や二重適用がなく、短縮できた時間を説明できる場合にfasriteへの採用を判断します。
 
-## 第7段階　cardioでのゼロコピー送信
+## 第7段階　cardio 1.6.0によるBlobのゼロコピー送信
 
-### 送信結果とバッファの再利用通知
+### ストレージとHTTP送信の間で保持するデータ
 
-[`IORING_OP_SEND_ZC`][send-zc]は、利用者が用意したバッファからソケットへ送る際のコピーを省ける操作です。
-通常の完了で送信量が分かっても、カーネルがバッファを参照している場合があります。次のように結果を受け取るAPIを検討します。
+[`IORING_OP_SEND_ZC`][send-zc]は利用者が用意したバッファからソケットへ送る際のコピーを省ける操作です。送信量が分かった後もカーネルが送信元を参照する場合があります。
+cardio 1.6.0は[必要な通知が届くまで操作を保持][complete-impl]し、[バッファを再利用できる時点][send-guide]を呼び出し側に知らせます。
+
+現在の[`transfer_slot`](../../../src/storage.cpp#L838-L849)は読み出し用の文字列を持ち、[`response_writer::write`](../../../src/http.h#L75-L85)は所有権を持たない`string_view`を受け取ります。
+送信量を受け取った直後に同じ文字列を次の読み出しで上書きすると、カーネルが参照中のデータを変更するおそれがあります。
+
+1. [Linuxの平文HTTPの応答処理](../../../src/http.cpp#L511-L520)に、ファイルGET用のバッファを保持する`std::shared_ptr`と送信範囲を渡せる経路を加えます。HTTP側では両者を[`cardio::io_urings::send_buffer`][send-buffer]にまとめます。本文をコピーせずに所有権を共有し、解放まで内容とアドレスを変えません。
+2. 最初に[`send_zc_and_wait()`][send-wait-api]を使います。1回の呼び出しで送れた量またはエラーを受け取る時点で、その操作による参照は終了しています。部分送信のときは残りの範囲だけを続けて送ります。
+3. 次に[`send_zc()`][send-api]で`sent()`と`released()`を別々に待ちます。送信量が確定すれば送信順を保って別のバッファの処理を進め、元のバッファを次の読み出しに使う前に解放を待ちます。どちらの結果を待つ間も`send_zc_operation`を保持します。
+
+### 送信結果と解放通知
+
+次は1回の送信でエラーが起きても解放通知を回収する例です。`owner`は送信元を保持する共有ポインター、`remaining`はその中の未送信部分を指す`std::span<const std::byte>`です。第6引数を`true`にすると対応環境では`IORING_SEND_ZC_REPORT_USAGE`でコピーの有無を確認できます。
 
 ```cpp
-auto operation = net::send_zc(io, socket, buffer);
-auto sent = co_await operation.sent();
-co_await operation.released();
+auto operation = cardio::io_urings::send_zc(
+    io, socket.fd, {owner, remaining}, {}, MSG_NOSIGNAL, true);
+std::exception_ptr failure;
+std::size_t count = 0;
+try {
+    count = co_await operation.sent();
+} catch (...) {
+    failure = std::current_exception();
+}
+auto usage = co_await operation.released();
+if (failure) std::rethrow_exception(failure);
 ```
 
-最初は再利用可能になるまで待ってから送信結果を返すAPIを試します。その後、上の例のように`sent()`で送信結果を受け取り、ほかのI/Oを進めながら`released()`で解放を待てるようにします。
-
-| 受け取ったCQE | 操作とバッファの扱い |
+| カーネルの通知 | cardioの動作とfasriteの確認点 |
 |---|---|
-| 通常完了で`IORING_CQE_F_MORE`なし | 送信バイト数またはエラーを返し、後続通知を待たずに再利用を許す |
-| 通常完了で`IORING_CQE_F_MORE`あり | 送信結果を一度だけ通知し、操作とバッファを保持する |
-| `IORING_CQE_F_NOTIF`付きの後続通知 | 再利用可能と通知して参照を解放する。通知の結果値を送信量に加えない |
+| 通常完了で`IORING_CQE_F_MORE`なし | 後続のCQEを待たずに両方の結果が得られる |
+| 通常完了で`IORING_CQE_F_MORE`あり | `sent()`が完了しても解放までは書き換えや再確保をしない。送信エラー時も解放を待つ |
+| `IORING_CQE_F_NOTIF`付きの後続通知 | `released()`で再利用可能と分かる。通知の結果値を送信量に加えない |
 
-1. [操作管理][take-impl]の検索と削除を分け、最終通知を回収するまで識別子を使い回しません。バッファの所有権を操作側でも保持し、その間は送信元を書き換えません。
-2. 部分送信では送れた量だけ位置を進めます。送信エラー、キャンセル、呼び出し元の破棄、接続終了、終了処理の途中でも、必要な解放通知を回収します。未送信部分と解放待ちの部分を区別します。
-3. 1件の完了で終わる場合と2件届く場合を単体で再現します。完了とキャンセルの順を変え、二重通知、早すぎる再利用、解放漏れ、来ない通知を待ち続けるケースを検査します。
-4. fasriteでは現在の256 KiBの読み出しバッファを使い、読み出し中、送信中、解放待ちを合計して個数と容量を制限します。低速受信時は空きができるまで新しい読み出しを止めます。
+[カーネルの通知の処理][send-state]はcardioに任せ、fasriteは`sent()`と`released()`の結果を検査します。
+`released()`の完了が保証するのは、その送信で使ったバッファを再利用できることです。相手の受信完了や`splice`で送ったファイル領域の再利用は保証されません。
 
-この方式で解放通知の対象となるのは読み出し済みの送信バッファです。`splice`で送ったファイル領域の再利用判定には使えません。
-Linuxには[ループバックでコピーが発生するゼロコピー送信の例][loopback]があります。利用可能な環境では`IORING_SEND_ZC_REPORT_USAGE`でコピーの有無を記録し、ローカル接続と別ホスト間を分けて評価します。
+### 部分送信と通常送信への切り替え
+
+- 送信量が正で未送信量以下であることを確かめ、`remaining.subspan(count)`に進みます。同じ所有者を参照する複数の送信があれば、すべて解放されるまで領域を再利用しません。非空の要求で進捗がない場合や範囲を超える結果は異常として扱います。
+- 非対応時の切り替えはfasriteが判断します。[cardioの測定例][send-bench]を参考に、`EOPNOTSUPP`などで未対応と判定でき、送信済みの範囲も確定している場合に限り、未送信部分を[通常送信](../../../src/http.cpp#L342-L362)で続けます。引数不備、切断、キャンセル、送信量が不明な失敗では本文を再送しません。
+- 読み出し中、送信中、解放待ちの256 KiBのバッファを合わせて既定の2個または比較用の4個に収めます。低速受信時は空きができるまで読み出しを止めます。正常終了時と中断時の両方で読み出しと解放を待ち、終了にかかる時間も測ります。
+- [cardioの送信試験][send-tests]を参考に、1件と2件の完了、部分送信後の切り替え、送信とキャンセルの競合、切断、終了時の回収を検査します。操作を破棄した後もcardioが必要な通知を回収するため、破棄をバッファの解放とみなしません。
+
+コピー報告を有効にした測定では[`send_zc_usage`][usage]の`zero_copy`、`copied`、`unknown`を操作ごとに数えます。`copied`には一部だけのコピーも含まれます。報告がない`unknown`や通常送信に切り替えた回数は、コピーを省けた件数に含めません。
+[ループバックでコピーが発生する場合][loopback]を考慮し、ローカル接続と別ホスト間を分けて、解放待ち時間、最大保持量、CPU時間、処理量を比較します。
 
 完了条件は送信結果と再利用可能な時点を区別し、低速受信や中断を繰り返しても保持量が上限内に収まり、終了後に全バッファを回収できることです。
 通常送信への切り替え時にも、本文の重複や欠落がないことを確認します。
 
-### cardioの追加候補
+### 1.6.0での測定と今後の候補
 
-[現在の操作検索][take-impl]は管理一覧を先頭から調べます。未完了操作数ごとに検索時間を測り、費用が大きい場合に識別子から直接検索する方式を比較します。
-繰り返し使う登録済みバッファ、1回の投入で複数の接続や受信を扱うmultishot accept/recvも次の候補です。
-まず一括投入、連結I/O、ゼロコピー送信の3機能を優先し、これらの追加候補は測定結果から優先順位を決めます。
+[1.6.0の操作検索][lookup]は一覧を先頭から調べる方式です。未完了操作数による検索時間の違いを[cardio付属の測定プログラム][lookup-bench]で確認します。
+fasriteでは公開APIだけを使い、検索時間が支配的な場合は識別子から直接検索する案をcardio側の改善候補として記録します。
+登録済みバッファ、1回の投入で複数の接続や受信を扱うmultishot accept/recvは[1.6.0の対応範囲外][single]です。将来の検討項目に残します。
 
 ## 第8段階　大容量Blobの転送方式
 
@@ -320,7 +370,8 @@ Linuxには[ループバックでコピーが発生するゼロコピー送信�
 | 候補 | 送信元を保護する方法 | 検証する費用と制約 |
 |---|---|---|
 | 通常送信 | 現在の読み出しと送信を維持 | 全環境の比較基準 |
-| `read`と`SEND_ZC` | 解放通知まで読み出しバッファを保持 | コピーの発生率、解放待ちの容量、CPU時間 |
+| `read`と`send_zc_and_wait()` | 送信ごとに解放を待つ | 通常送信に対するCPU時間と待ち時間の差 |
+| `read`と`send_zc()` | 解放待ちの間に別のバッファで転送を進める | コピー報告の内訳、解放待ちの容量、CPU時間 |
 | 大容量Blob専用ファイルと`splice` | 上書き時は必ず新しいファイルを作り、旧ファイルの内容を固定 | ファイル数、作成と削除、復旧、保存量 |
 | 世代ごとの追記専用ファイルと`splice` | 公開済みの範囲を書き換えず、世代単位で回収 | 有効な範囲の移動、GC、復旧の費用 |
 
@@ -348,7 +399,7 @@ SDKの1接続では1、8、64 MiBのすべてで処理量が下がりました�
 4バッファのSDKは1接続でPlan3比0.4%減、Plan4比4.3%減です。4接続でもPlan3比1.2%減でした。測定のばらつきがあり、原因は特定できていません。
 2バッファ、1接続で読み出し待ちは約0.05 ms、SDKへの送信中は27.40 msでした。既定の2個を保ち、部分送信、受信側の処理時間、先読み済みのデータが送信を待つ時間を調べます。
 
-1. 1、8、64 MiBのファイルGETをSDKとC++で1接続、4接続、2バッファ、4バッファに分けて比較します。低速受信、単一区間、隣接区間、分散区間、短いRange GETも試します。
+1. 第6段階の先読み方式を固定して通常送信と第7段階の2方式を比較し、次に先読みと送信の組み合わせを調べます。1、8、64 MiBのファイルGETをSDKとC++で1接続、4接続、2バッファ、4バッファに分けます。低速受信、単一区間、隣接区間、分散区間、短いRange GETも試します。
 2. 各方式で第1段階の再利用、上書き、削除、切断、スナップショット、再起動を検査します。1 MiB、64 MiB、1 GiBで長さとSHA-256の一致を確認します。TLS、Windows、未対応環境、小さな範囲では通常送信を使います。
 3. 大容量GETとBlob、Queue、Tableの小さな要求を重ねて、待ち時間と最大RSSを比較します。転送の途中で通常送信に戻す場合は、既に送信した量だけを除いて再開します。
 
@@ -375,7 +426,7 @@ Azuriteには[メタデータを定期保存する処理][azurite-save]があり
 1. [現行のグループ処理](../../../src/storage.cpp#L1189)は待ち行列にある要求を最大64件までまとめ、記録量と準備時間でも区切ります。新しい要求の到着は待ちません。グループごとの件数、終了理由、待ち行列での時間、準備時間、同期時間を測ります。
 2. 現行方式、短い固定時間だけ次の要求を待つ方式、待機件数と直近の同期時間に応じて待ち時間を変える方式を比較します。1、8、32、128、512並列で、単独の要求を遅らせる費用と同期の共有による効果を調べます。
 3. 直前の同期中に次の要求で独立して進められる処理を計測します。[Plan5の先行処理の試作](plan5-results.md#L296)ではTableの確定準備を177 µsから142 µsに短縮しても、同期に約6,300 µsかかりました。改善の余地がある処理だけを先に進め、更新条件の再確認と確定順を維持します。
-4. 大容量GETの有無でサービスごとの待ち時間を比べます。短い要求が長く待つ場合は、一度に進める処理量を調整し、ほかの要求にも処理の機会を確保します。連結I/Oの効果はグループの条件を固定して別に測ります。
+4. 大容量GETの有無でサービスごとの待ち時間を比べます。短い要求が長く待つ場合は、一度に進める処理量を調整し、ほかの要求にも処理の機会を確保します。第6段階の`write_all_and_sync()`の効果はグループの条件を固定して別に測ります。
 
 Plan5の512並列では同期を共有すると要求ごとに同期する方式の13.1～22.5倍の処理量が得られました。既定の`strict`を保ち、高並列での推奨設定は`--durability group`とします。
 単独時と混在時のp99、処理量、同期回数を示し、[同期失敗](../../../tests/native/durability.test.ts)と[同時更新](../../../tests/native/group.test.ts)の試験で確定順と一括更新の整合性を確認して採否を決めます。
@@ -430,7 +481,17 @@ make test-wine
 - Plan5のネイティブ試験はLinuxで108件合格、MinGWでのWindows向けビルドは成功、Wineで74件合格、34件SKIPでした。Windows実機は未検証です。IOCPの完了と切断、Windows向けの障害注入、異常終了後の復旧、公式互換性試験を実機で確認します。Wineで扱えない条件は利用できる実機で`agent-rover`を使う計画です。
 - 同じNVMe上のディレクトリを分けた試験と別の物理ディスクを使った試験を区別します。プロセスの異常終了、障害注入、実機の電源断は別々に記録します。電源断の検証は専用の試験環境が利用できる場合に限り、実施できなければ未検証とします。
 
-### ベンチマーク
+### cardio単体とfasriteの性能比較
+
+第1段階の参照更新後に、Linuxで[cardio 1.6.0付属のベンチマーク][bench-target]を実行します。
+最初のコマンドで操作の検索、ファイルI/O、TCPを測り、次のコマンドではfasriteの読み出し単位と同じ256 KiBで[TCPの3方式][bench-tcp]を比べます。生成物の保存先はfasrite側の`build/plan6/`です。
+
+```sh
+make -C deps/cardio bench-io-uring BUILD_DIR="$PWD/build/plan6/cardio"
+make -C deps/cardio bench-io-uring BUILD_DIR="$PWD/build/plan6/cardio" BENCH_ARGS="50 262144 tcp"
+```
+
+cardio単体の測定にはHTTP処理やfasriteの保存処理が含まれません。単体での投入回数、コピー報告、解放待ち時間を、第6～8段階の実サーバーで観測した差と照合します。
 
 [Plan5の再測定手順](plan5-results.md#L531)から比較に使うコマンドを示します。第1、2、6、7段階で追加する測定プログラムの実行方法も、各段階の結果と一緒に記録します。
 
@@ -448,10 +509,10 @@ MODE=file CLIENTS=8 REQUESTS=256 SIZES=1024 MESSAGE_BYTES=1024 ROWS=1000 BATCH=1
 make bench-stream
 ```
 
-1. 直前の実装とPlan5の両方を基準にします。同じホストでCPUの割り当て、ビルド条件、保存先、ページキャッシュの状態をそろえます。変更前と変更後の実行順を入れ替えて繰り返し、互換性試験と時間を分けます。
+1. Plan5、cardioだけを1.6.0に更新した時点、各機能の導入前後を区別します。同じホストでCPUの割り当て、ビルド条件、保存先、ページキャッシュの状態をそろえます。変更前と変更後の実行順を入れ替えて繰り返し、互換性試験と時間を分けます。
 2. 速度の測定と`METRICS=1`による内訳の調査を分けます。書き込みでは準備中と測定中の失敗や再試行を別々に数えます。並行するI/Oの待ち時間は重なるため、合計値を転送時間として扱いません。
 3. 各回の値、中央値、最小・最大、応答時間の50、95、99パーセンタイル、サーバーとクライアントのCPU時間、最大RSSを記録します。処理量の改善率は`(変更後 / 変更前 - 1) × 100%`、応答時間の短縮率は`(1 - 変更後 / 変更前) × 100%`です。失敗を含む回は改善率の計算から除き、失敗件数を残します。
-4. `build/plan6/`以下に各回のコマンド、リビジョン、OS、CPUの割り当て、保存先、設定、ログ、終了状態を保存します。`BENCH_DIR`を指定する場合は毎回新しいディレクトリを使います。
+4. `build/plan6/`以下に各回のコマンド、fasriteとcardioのリビジョン、OS、カーネル、liburing、CPUの割り当て、保存先、実際に使ったI/O方式、ログ、終了状態を保存します。`BENCH_DIR`を指定する場合は毎回新しいディレクトリを使います。
 
 ## Plan6の完了判定
 
@@ -460,7 +521,7 @@ make bench-stream
 | データ混入 | 最小再現とfasriteで、領域の再利用と部分送信の影響を切り分けた。原因の特定と仮説のまま残る点を区別した |
 | HTTP | 1万接続のRSSと実際の削減量を示し、ヘッダー上限、転送中の内容、接続の再利用と回収を検証した |
 | 公式テスト | 既存の合格を維持し、新たな失敗がない。追加した公式ケースと移植版、残る未対応、SKIP、対象外を宣言位置から追跡できる |
-| cardio | 一括投入、連結I/O、ゼロコピー送信の結果を個別に示し、部分完了、失敗、キャンセル、解放を検査した |
+| cardio 1.6.0 | `deps/cardio`を`4796dd83`に固定し、依存先の更新だけによる変化を測った。先読みの全件待ちと個別待ち、WALの連結同期、送信と解放を待つ2方式を比較し、部分完了、失敗、キャンセル、解放を検査した |
 | 大容量GET | 元の内容の保持と終了時の解放を確認し、SDKとC++の1接続、4接続、混在負荷で各方式の採否を決めた |
 | 永続化 | 同期を共有する効果、追記後の保存量、復旧、断片化の影響を示し、成功応答時の保証を維持した |
 | 実行環境 | Linux、Windows向けビルド、Wine、Windows実機、別の物理ディスク、電源断について実施済みと未検証を区別した |
@@ -469,9 +530,13 @@ make bench-stream
 アップグレードを除く公式テストの全件合格は[移植計画](plan1-port-azurite.md)の最終目標です。未対応やSKIPが残る間は全件合格とは判定しません。
 
 [azurite]: https://github.com/Azure/Azurite/tree/b84d407df0df5901a4ab8cb2141db6bbde408d8d
-[cardio]: https://github.com/kekyo/cardio/tree/a90ba9fdd8c7d611af22eefc86b9c17d613bfd9f
-[uring]: https://github.com/kekyo/cardio/blob/a90ba9fdd8c7d611af22eefc86b9c17d613bfd9f/docs/en/linux-io-uring.md
-[iocp]: https://github.com/kekyo/cardio/blob/a90ba9fdd8c7d611af22eefc86b9c17d613bfd9f/docs/en/win32.md
+[release]: https://github.com/kekyo/cardio/releases/tag/1.6.0
+[cardio]: https://github.com/kekyo/cardio/tree/4796dd839a9a7b8b46ad2f622834d44a33261c98
+[uring]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/docs/ja/linux-io-uring.md
+[iocp]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/docs/ja/win32.md#L117-L145
+[helpers]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/docs/ja/helpers-and-primitives.md#L7-L25
+[supplemental]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/include/cardio.h#L33-L35
+[single]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/docs/ja/linux-io-uring.md#L183-L221
 [splice]: https://man7.org/linux/man-pages/man2/splice.2.html#NOTES
 [file-pipe]: https://github.com/torvalds/linux/blob/v7.0/mm/filemap.c#L2848-L2866
 [pipe-socket]: https://github.com/torvalds/linux/blob/v7.0/fs/splice.c#L828-L844
@@ -485,11 +550,29 @@ make bench-stream
 [flags]: https://github.com/Azure/Azurite/blob/b84d407df0df5901a4ab8cb2141db6bbde408d8d/tests/common/EnvironmentFunctions.test.ts#L317
 [linux-cli]: https://github.com/Azure/Azurite/blob/b84d407df0df5901a4ab8cb2141db6bbde408d8d/tests/linuxbinary.test.ts#L65-L134
 [production]: https://github.com/Azure/Azurite/blob/b84d407df0df5901a4ab8cb2141db6bbde408d8d/tests/blob/apis/versioning.production.parity.test.ts#L82
-[uring-submit]: https://github.com/kekyo/cardio/blob/a90ba9fdd8c7d611af22eefc86b9c17d613bfd9f/docs/en/linux-io-uring.md#L138-L145
-[submit-comment]: https://github.com/kekyo/cardio/blob/a90ba9fdd8c7d611af22eefc86b9c17d613bfd9f/include/cardio.h#L10298-L10317
-[submit-impl]: https://github.com/kekyo/cardio/blob/a90ba9fdd8c7d611af22eefc86b9c17d613bfd9f/include/cardio.h#L2554-L2590
-[complete-impl]: https://github.com/kekyo/cardio/blob/a90ba9fdd8c7d611af22eefc86b9c17d613bfd9f/include/cardio.h#L2708-L2722
-[take-impl]: https://github.com/kekyo/cardio/blob/a90ba9fdd8c7d611af22eefc86b9c17d613bfd9f/include/cardio.h#L2495-L2512
+[groups]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/docs/ja/linux-io-uring.md#L91-L148
+[group-rules]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/docs/ja/linux-io-uring.md#L142-L148
+[write-sync-guide]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/docs/ja/linux-io-uring.md#L121-L140
+[send-guide]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/docs/ja/linux-io-uring.md#L150-L181
+[submit-comment]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/include/cardio.h#L10667-L10685
+[batch-api]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/include/cardio.h#L10575-L10604
+[batch-each-api]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/include/cardio.h#L10606-L10616
+[linked-api]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/include/cardio.h#L10637-L10665
+[write-sync-api]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/include/cardio.h#L14404-L14438
+[send-buffer]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/include/cardio.h#L13739-L13769
+[send-wait-api]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/include/cardio.h#L13873-L13889
+[send-api]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/include/cardio.h#L13814-L13871
+[usage]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/include/cardio.h#L540-L548
+[send-state]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/include/cardio.h#L2413-L2431
+[complete-impl]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/include/cardio.h#L2547-L2576
+[lookup]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/include/cardio.h#L2509-L2512
+[file-tests]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/tests/cardio_io_uring_test.cpp#L483-L797
+[send-tests]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/tests/cardio_io_uring_test.cpp#L822-L1064
+[bench-target]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/Makefile#L255-L260
+[lookup-bench]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/benchmarks/io_uring.cpp#L75-L91
+[file-bench]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/benchmarks/io_uring.cpp#L110-L161
+[send-bench]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/benchmarks/io_uring.cpp#L191-L241
+[bench-tcp]: https://github.com/kekyo/cardio/blob/4796dd839a9a7b8b46ad2f622834d44a33261c98/benchmarks/io_uring.cpp#L248-L289
 [linked]: https://man7.org/linux/man-pages/man7/io_uring_linked_requests.7.html
 [enter]: https://man7.org/linux/man-pages/man2/io_uring_enter.2.html
 [send-zc]: https://man7.org/linux/man-pages/man3/io_uring_prep_send_zc.3.html
