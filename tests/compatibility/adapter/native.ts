@@ -350,3 +350,37 @@ const tableAdapters = () => {
 };
 if (process.env.FASRITE_NATIVE_SUITE?.startsWith('table/unit/'))
   tableAdapters();
+
+if (process.env.FASRITE_NATIVE_SUITE === 'blob/handlers/AppendBlobHandler') {
+  const m = load('./dist/src/blob/handlers/AppendBlobHandler.js');
+  m.default = new Proxy(m.default, {
+    construct: (_target, [, , , loose]) => ({
+      create: async (length: number) =>
+        invoke('createAppend', { length, loose }),
+      appendBlock: async (
+        stream: AsyncIterable<Buffer>,
+        length: number,
+        _options: object,
+        ctx: { request: { getHeader: (name: string) => string | undefined } }
+      ) =>
+        invoke('appendBlock', {
+          length,
+          chunks: await readChunks(stream),
+          md5: ctx.request.getHeader('content-md5') ?? undefined,
+        }),
+    }),
+  });
+}
+if (
+  process.env.FASRITE_NATIVE_SUITE === 'blob/handlers/PageBlobRangesManager'
+) {
+  const m = load('./dist/src/blob/handlers/PageBlobRangesManager.js');
+  m.default.prototype.selectImpactedRanges = (
+    ranges: object[],
+    start: number,
+    end: number
+  ) => {
+    const [first, last] = invoke('pageRanges', { ranges, start, end });
+    return [first ?? Infinity, last];
+  };
+}

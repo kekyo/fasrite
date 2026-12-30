@@ -20,6 +20,10 @@ export const verifiedTarget = (
   line: number
 ) => {
   if (!line || !calls.length) return false;
+  if (suite === 'blob/handlers/AppendBlobHandler')
+    return calls.includes(line < 161 ? 'createAppend' : 'appendBlock');
+  if (suite === 'blob/handlers/PageBlobRangesManager')
+    return calls.includes('pageRanges');
   if (suite === 'blob/memoryStore.unit')
     return line < 204
       ? calls.includes('chunks')

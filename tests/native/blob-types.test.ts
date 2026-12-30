@@ -126,3 +126,30 @@ test('lease-protected writes, version selection and tag predicates', async () =>
     await server.stop();
   }
 });
+
+test('strict append creation rejects a nonempty body without publishing it', async () => {
+  const server = await startServer();
+  try {
+    const c = blobSdk.BlobServiceClient.fromConnectionString(
+      connectionString(server.port)
+    ).getContainerClient('appendlength');
+    await c.create();
+    const b = c.getAppendBlobClient('new');
+    const url = await b.generateSasUrl({
+      permissions: blobSdk.BlobSASPermissions.parse('w'),
+      expiresOn: new Date(Date.now() + 60000),
+    });
+    const r = await fetch(url, {
+      method: 'PUT',
+      headers: { 'x-ms-blob-type': 'AppendBlob' },
+      body: 'x',
+    });
+    expect([r.status, r.headers.get('x-ms-error-code')]).toEqual([
+      400,
+      'InvalidOperation',
+    ]);
+    expect(await b.exists()).toBe(false);
+  } finally {
+    await server.stop();
+  }
+});

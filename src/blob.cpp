@@ -386,11 +386,28 @@ static std::map<uint64_t,uint64_t> written_pages(const record& row) {
     return pages;
 }
 
+void validate_append_length(uint64_t length,bool create,bool loose) {
+    if (create) {
+        if (length && !loose) throw http_error{400,"InvalidOperation"};
+    } else {
+        if (!length) throw http_error{400,"InvalidHeaderValue"};
+        if (length>100U*1024*1024) throw http_error{413,"RequestBodyTooLarge"};
+    }
+}
+
+std::pair<page_intervals::const_iterator,page_intervals::const_iterator>
+affected_pages(const page_intervals& ranges,uint64_t start,uint64_t limit) {
+    auto first=ranges.lower_bound(start);
+    if (first!=ranges.begin() && std::prev(first)->second>start) --first;
+    return {first,ranges.lower_bound(limit)};
+}
+
 static void replace_pages(record& row,uint64_t start,uint64_t limit,bool clear) {
     auto previous=written_pages(row);
     auto save=[&](uint64_t a,uint64_t b){row.fields["@page/"+std::to_string(a)]=std::to_string(b);};
-    for (auto [a,b]:previous) {
-        if (a>=limit || b<=start) continue;
+    auto [first,end]=affected_pages(previous,start,limit);
+    for (;first!=end;++first) {
+        auto [a,b]=*first;
         row.fields.erase("@page/"+std::to_string(a));
         if (a<start) save(a,start);
         if (b>limit) save(limit,b);
@@ -914,7 +931,7 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
             if (comp=="appendblock") {
                 if (row.fields["x-ms-blob-type"]!="AppendBlob") throw http_error{409,"InvalidBlobType"};
                 if (get(row.fields,"x-ms-blob-sealed")=="true") throw http_error{409,"BlobIsSealed"};
-                if (!payload.size) throw http_error{400,"InvalidHeaderValue"};
+                validate_append_length(payload.size,false,false);
                 auto pos=req.get("x-ms-blob-condition-appendpos");
                 auto max=req.get("x-ms-blob-condition-maxsize");
                 if (!pos.empty() && numeric(pos)!=row.size) throw http_error{412,"AppendPositionConditionNotMet"};
@@ -987,6 +1004,7 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
                 row.fields["x-ms-blob-sequence-number"]=seq.empty()?"0":std::to_string(numeric(seq));
                 extra="x-ms-blob-sequence-number: "+row.fields["x-ms-blob-sequence-number"]+"\r\n";
             } else if (type=="AppendBlob") {
+                validate_append_length(control.size(),true,false);
                 row.fields["x-ms-blob-committed-block-count"]="0";
                 row.fields["x-ms-blob-sealed"]="false";
             }

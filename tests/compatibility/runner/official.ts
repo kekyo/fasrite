@@ -71,6 +71,8 @@ for (const suite of inventory) {
   if (!all && selection !== file && selection !== name) continue;
   const native =
     [
+      'blob/handlers/AppendBlobHandler',
+      'blob/handlers/PageBlobRangesManager',
       'blob/conditions',
       'blob/utils',
       'blob/memoryStore.unit',

@@ -177,6 +177,24 @@ static promise<json> extent_operation(storage& store,const string& op,const json
 }
 
 static json invoke(const string& op,const json& args) {
+    if (op=="createAppend" || op=="appendBlock") {
+        validate_append_length(args.at("length"),op=="createAppend",args.value("loose",false));
+        if (op=="appendBlock") {
+            http_request req;
+            if (args.contains("md5")) req.fields.emplace_back("content-md5",args.at("md5"));
+            std::vector<string> chunks;
+            for (auto& chunk:args.at("chunks")) chunks.push_back(unbase64(chunk.get<string>()));
+            blob_checksums(req,chunks);
+        }
+        return nullptr;
+    }
+    if (op=="pageRanges") {
+        page_intervals ranges;
+        for (auto& r:args.at("ranges")) ranges.emplace(r.at("start").get<uint64_t>(),r.at("end").get<uint64_t>()+1);
+        auto [first,end]=affected_pages(ranges,args.at("start"),args.at("end").get<uint64_t>()+1);
+        return json::array({first==ranges.cend()?json(nullptr):json(std::distance(ranges.cbegin(),first)),
+            std::distance(ranges.cbegin(),end)-1});
+    }
     if (op=="headers") {
         auto result=json::object();
         for (auto name:{"ifMatch","ifNoneMatch"}) {
