@@ -14,6 +14,7 @@
 #include <cardio.h>
 #include <cstdint>
 #include <functional>
+#include <iosfwd>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -46,6 +47,7 @@ struct http_request {
     string method;  ///< HTTP verb.
     string target;  ///< Original, escaped request target.
     headers fields; ///< Ordered header fields.
+    string peer="127.0.0.1"; ///< Address of the connected client.
     bool encrypted = false; ///< True on an authenticated TLS transport.
     bool oauth = false; ///< Allow basic emulator claim validation.
 
@@ -96,6 +98,9 @@ using handler = std::function<promise<void>(const http_request&, body_reader&, r
 
 /// Per-listener transport, logging and authentication options.
 struct listener_options {
+    string host="127.0.0.1"; ///< IPv4 bind address.
+    unsigned keep_seconds=5; ///< Advertised idle timeout.
+    std::ostream* debug=nullptr; ///< Optional diagnostic output.
     bool access_log=false; ///< Log request lines and response status to stderr.
     string service; ///< Service name for Azurite-compatible CLI diagnostics.
     string cert; ///< Certificate chain in PEM format.
@@ -103,7 +108,7 @@ struct listener_options {
     bool oauth = false; ///< Enable the emulator's basic OAuth check over TLS.
 };
 
-/// Serve HTTP/1.1 on loopback.
+/// Serve HTTP/1.1 on the configured address.
 /// @param io Dispatcher-owned shared ring.
 /// @param port Requested TCP port or zero for an ephemeral port.
 /// @param handle Handler retained for all accepted connections.

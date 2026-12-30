@@ -164,3 +164,13 @@ for (const memory of [false, true]) {
     60000
   );
 }
+
+import { spawnSync } from 'node:child_process';
+test.skipIf(process.env.FASRITE_WINE === '1')(
+  'reject the legacy valueless debug flag',
+  () => {
+    expect(
+      spawnSync(testPath('fasrite'), ['--debug', '--version']).status
+    ).toBe(1);
+  }
+);

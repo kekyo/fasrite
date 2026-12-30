@@ -10,7 +10,8 @@ import { subscribe } from 'node:diagnostics_channel';
 import type { ClientRequest } from 'node:http';
 import { mkdirSync, symlinkSync } from 'node:fs';
 import { once } from 'node:events';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
+import { readFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -525,10 +526,16 @@ if (nativeSuite === 'blob/BlobServer' || nativeSuite === 'blob/accessLog') {
       return {
         start: async () => {
           await accountStore?.init();
+          const debug = join(
+            dirname(config.metadataDBPath),
+            'fasrite-debug.log'
+          );
           const child = spawn(testPath('fasrite'), [
             '--port',
             '0',
-            ...(config.accessLogWriteStream ? ['--accessLog'] : ['--debug']),
+            ...(config.accessLogWriteStream
+              ? ['--accessLog']
+              : ['--silent', '--debug', debug]),
             '--location',
             dirname(config.metadataDBPath),
             ...(accountStore
@@ -541,11 +548,14 @@ if (nativeSuite === 'blob/BlobServer' || nativeSuite === 'blob/accessLog') {
             if (config.accessLogWriteStream) {
               config.accessLogWriteStream.write(line + '\n');
               calls.push('accessLog');
-            } else logger.info(line);
+            } else process.stderr.write(line + '\n');
           });
           stop = async () => {
             child.kill();
             await closed;
+            if (!config.accessLogWriteStream)
+              for (const line of (await readFile(debug, 'utf8')).split('\n'))
+                if (line) logger.info(line);
           };
           const lines = createInterface({ input: child.stdout });
           const [line] = await Promise.race([once(lines, 'line'), closed]);

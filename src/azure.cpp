@@ -324,7 +324,7 @@ static time_t sas_date(const string& date) {
     return timegm(&tm);
 }
 
-static bool permitted_ip(string_view spec) {
+static bool permitted_ip(string_view spec,string_view peer) {
     auto parse=[](string_view address) {
         uint32_t ip=0;
         for (int i=0;i<4;++i) {
@@ -339,8 +339,9 @@ static bool permitted_ip(string_view spec) {
         return ip;
     };
     auto sep=spec.find('-');
-    if (sep==string_view::npos) return spec=="127.0.0.1";
-    return parse(spec.substr(0,sep))<=0x7f000001 && parse(spec.substr(sep+1))>=0x7f000001;
+    if (sep==string_view::npos) return spec==peer;
+    const auto ip=parse(peer);
+    return parse(spec.substr(0,sep))<=ip && parse(spec.substr(sep+1))>=ip;
 }
 
 bool basic_oauth(string_view level) {
@@ -445,7 +446,7 @@ static void check_sas(const context& ctx,string_view service,const storage& stor
     const auto now=std::time(nullptr);
     if (permissions.empty() || end.empty() || now>=sas_date(end) || (!start.empty() && now<sas_date(start)))
         throw http_error{403,"AuthenticationFailed"};
-    if (q.contains("sip") && !permitted_ip(query("sip"))) throw http_error{403,"AuthorizationSourceIPMismatch"};
+    if (q.contains("sip") && !permitted_ip(query("sip"),ctx.req.peer)) throw http_error{403,"AuthorizationSourceIPMismatch"};
     if (q.contains("spr") && query("spr")!="https,http" && !(ctx.req.encrypted && query("spr")=="https"))
         throw http_error{403,"AuthorizationProtocolMismatch"};
     const auto& method=ctx.req.method;

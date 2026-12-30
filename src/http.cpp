@@ -115,13 +115,14 @@ struct activity {
     socket_id fd;
     std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
     bool idle = false;
+    unsigned keep_seconds=5;
     uint64_t id=0;
 };
 
-// Keep an extra second beyond the advertised five while a client may still
+// Keep an extra second beyond the advertised timeout while a client may still
 // be assigning a reused connection. An active transfer has its own deadline.
-static constexpr int64_t remaining_ms(bool idle,int64_t elapsed) {
-    return (idle ? 6000 : 60000)-elapsed;
+static constexpr int64_t remaining_ms(bool idle,int64_t elapsed,int64_t seconds=5) {
+    return (idle ? (seconds+1)*1000 : 60000)-elapsed;
 }
 static_assert(remaining_ms(true,4999)>0 && remaining_ms(true,5000)>0 &&
     remaining_ms(true,5999)>0 && remaining_ms(true,6000)==0 &&
@@ -129,15 +130,16 @@ static_assert(remaining_ms(true,4999)>0 && remaining_ms(true,5000)>0 &&
 
 // Shutdown wakes the outstanding recv/send. The coroutine still owns its buffer
 // and descriptor until the kernel completion arrives, even on timeout.
-static promise<void> watch(std::weak_ptr<activity> weak) {
-    uint64_t delay = 5000;
+static promise<void> watch(std::weak_ptr<activity> weak,unsigned seconds) {
+    const auto interval=std::min<int64_t>(6000,(int64_t(seconds)+1)*1000);
+    uint64_t delay=std::min<int64_t>(5000,interval);
     for (;;) {
         co_await cardio::promises::delay(delay);
         auto active = weak.lock();
         if (!active) co_return;
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - active->last).count();
-        const auto remaining=remaining_ms(active->idle,elapsed);
+        const auto remaining=remaining_ms(active->idle,elapsed,seconds);
         if (remaining<=0) {
             if (metrics::enabled && active->idle) metrics::idle(active->id,elapsed);
 #ifdef _WIN32
@@ -147,7 +149,7 @@ static promise<void> watch(std::weak_ptr<activity> weak) {
 #endif
             co_return;
         }
-        delay = std::min<int64_t>(6000,remaining);
+        delay = std::min(interval,remaining);
     }
 }
 
@@ -173,6 +175,8 @@ class connection {
     std::unique_ptr<SSL,decltype(&SSL_free)> tls{nullptr,SSL_free};
     bool oauth;
     bool logging=false;
+    std::ostream* debug=nullptr;
+    string peer;
     bool sampling=false;
     std::shared_ptr<activity> active;
     static constexpr size_t header_limit=65536;
@@ -522,8 +526,15 @@ class connection {
             target+=rest.front();
             rest.remove_prefix(1);
         }
-        std::clog<<"127.0.0.1 - - ["<<stamp<<"] \""<<req.method<<' '<<target<<" HTTP/"
-            <<unsigned(parser.http_major)<<'.'<<unsigned(parser.http_minor)<<"\" "<<status<<' '<<bytes<<std::endl;
+        auto write=[&](std::ostream& out) {
+            out<<peer<<" - - ["<<stamp<<"] \""<<req.method<<' '<<target<<" HTTP/"
+               <<unsigned(parser.http_major)<<'.'<<unsigned(parser.http_minor)<<"\" "<<status<<' '<<bytes<<std::endl;
+        };
+        if (logging) write(std::clog);
+        if (debug && *debug) {
+            write(*debug);
+            if (!*debug) std::cerr<<"Cannot write --debug file\n";
+        }
     }
 
     string header(int status, uint64_t size, string_view fields) {
@@ -533,13 +544,13 @@ class connection {
 #ifdef _WIN32
         if (waiting_clients) keep=false;
 #endif
-        if (logging) log_request(status,omit_body?0:size);
+        if (logging || debug) log_request(status,omit_body?0:size);
         keep = keep && done;
         string head = "HTTP/1.1 " + std::to_string(status) + " " + reason(status) + "\r\n";
         if (status != 204 && status != 304) head += "Content-Length: " + std::to_string(size) + "\r\n";
         head += fields;
         if (metrics::enabled) head+="X-Fasrite-Connection: "+std::to_string(active->id)+"\r\n";
-        head += keep ? "Connection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\n" : "Connection: close\r\n\r\n";
+        head += keep ? "Connection: keep-alive\r\nKeep-Alive: timeout="+std::to_string(active->keep_seconds)+"\r\n\r\n" : "Connection: close\r\n\r\n";
         return head;
     }
 
@@ -564,6 +575,7 @@ class connection {
             req = {};
             req.encrypted=bool(tls);
             req.oauth=oauth;
+            req.peer=peer;
             headers_done = done = keep = started = expect = false;
             size_t bytes = 0;
             while (!headers_done) {
@@ -628,14 +640,22 @@ class connection {
     }
 
 public:
-    static promise<void> serve(io_engine& io, socket_id fd, handler handle, SSL_CTX* context, bool basic,bool logging
+    static promise<void> serve(io_engine& io, socket_id fd, handler handle, SSL_CTX* context,const listener_options& options
 #ifdef _WIN32
         , [[maybe_unused]] cardio::primitives::lock_handle slot
 #endif
     ) {
-        connection client(io, fd,context,basic);
-        client.logging=logging;
-        cardio::fire_and_forget(watch(client.active));
+        connection client(io,fd,context,options.oauth);
+        sockaddr_in address{};
+        socklen_t length=sizeof(address);
+        char peer[INET_ADDRSTRLEN]{};
+        if (getpeername(fd,reinterpret_cast<sockaddr*>(&address),&length)!=0 ||
+            !inet_ntop(AF_INET,&address.sin_addr,peer,sizeof(peer))) co_return;
+        client.peer=peer;
+        client.logging=options.access_log;
+        client.debug=options.debug;
+        client.active->keep_seconds=options.keep_seconds;
+        cardio::fire_and_forget(watch(client.active,options.keep_seconds));
         int status = 0;
         try {
             co_await client.run(handle);
@@ -707,13 +727,14 @@ promise<void> listen_http(io_engine& io, uint16_t port, handler handle, listener
 #endif
     sockaddr_in address{};
     address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (inet_pton(AF_INET,options.host.c_str(),&address.sin_addr)!=1)
+        throw std::invalid_argument("Invalid IPv4 bind address");
     address.sin_port = htons(port);
     auto addr = reinterpret_cast<sockaddr*>(&address);
     socklen_t length = sizeof(address);
     auto report=[&](string_view state) {
         std::cout<<"Azurite "<<options.service<<" service is "<<state<<" at "
-            <<(context?"https":"http")<<"://127.0.0.1:"<<ntohs(address.sin_port)<<std::endl;
+            <<(context?"https":"http")<<"://"<<options.host<<":"<<ntohs(address.sin_port)<<std::endl;
     };
     if (!options.service.empty()) report("starting");
     checked(::bind(listener.fd, addr, length));
@@ -724,7 +745,7 @@ promise<void> listen_http(io_engine& io, uint16_t port, handler handle, listener
     if (finite) cardio::fire_and_forget(finish_listener(io,listener.fd));
 #endif
     if (!options.service.empty()) report("successfully listening");
-    else std::cout << "Listening on 127.0.0.1:" << ntohs(address.sin_port) << std::endl;
+    else std::cout << "Listening on " << options.host << ":" << ntohs(address.sin_port) << std::endl;
     for (;;) {
 #ifdef _WIN32
         // Only the listener has a stable handle for the lifetime of the port.
@@ -746,7 +767,7 @@ promise<void> listen_http(io_engine& io, uint16_t port, handler handle, listener
         auto slot=std::move(co_await pending);
         --waiting_clients;
         auto fd=std::exchange(client.fd,INVALID_SOCKET);
-        cardio::fire_and_forget(connection::serve(io,fd,handle,context.get(),options.oauth,options.access_log,std::move(slot)));
+        cardio::fire_and_forget(connection::serve(io,fd,handle,context.get(),options,std::move(slot)));
 #else
         socket_id fd = co_await io.submit<int>([&listener](io_uring_sqe* sqe) {
             io_uring_prep_accept(sqe, listener.fd, nullptr, nullptr, SOCK_CLOEXEC);
@@ -765,7 +786,7 @@ promise<void> listen_http(io_engine& io, uint16_t port, handler handle, listener
         }
         if (fd<0) throw std::system_error(EINVAL,std::generic_category());
 #endif
-        cardio::fire_and_forget(connection::serve(io, fd, handle,context.get(),options.oauth,options.access_log));
+        cardio::fire_and_forget(connection::serve(io, fd, handle,context.get(),options));
 #endif
     }
 }

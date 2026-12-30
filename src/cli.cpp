@@ -12,6 +12,7 @@
 #include <cmath>
 #ifndef _WIN32
 #include <unistd.h>
+#include <arpa/inet.h>
 #endif
 
 namespace fasrite {
@@ -24,6 +25,13 @@ Azurite 3.38.0 compatible options
       --inMemoryPersistence        Volatile data, incompatible with --location
       --extentMemoryLimit MB       Blob and Queue payloads in memory (half of RAM)
   -s, --silent                     Suppress access logs (enabled by default)
+  -d, --debug FILE                 Append diagnostic logs even with --silent
+      --blobHost IPv4              Blob address (127.0.0.1, also accepts localhost)
+      --queueHost IPv4             Queue address (127.0.0.1)
+      --tableHost IPv4             Table address (127.0.0.1)
+      --blobKeepAliveTimeout SEC   Blob idle timeout (5, zero uses default)
+      --queueKeepAliveTimeout SEC  Queue idle timeout (5)
+      --tableKeepAliveTimeout SEC  Table idle timeout (5)
       --blobPort N                 Blob port (10000), 0 assigns a free port
       --queuePort N                Queue port (10001)
       --tablePort N                Table port (10002)
@@ -82,6 +90,7 @@ bool command_line::parse(int argc,char** argv) {
         auto option=arg.substr(0,equal);
         if (option=="-h" || option=="help") option="--help";
         if (option=="-v" || option=="version") option="--version";
+        if (option=="-d") option="--debug";
         if (option=="-s") option="--silent";
         if (option=="-l") option="--location";
         bool consumed=false;
@@ -99,6 +108,15 @@ bool command_line::parse(int argc,char** argv) {
             if (option==prefix+"Port") {
                 ports[j]=number(option,value(),65535);
                 per_service=true;
+            } else if (option==prefix+"Host") {
+                hosts[j]=value();
+                if (lower(hosts[j])=="localhost") hosts[j]="127.0.0.1";
+                in_addr address{};
+                if (inet_pton(AF_INET,hosts[j].c_str(),&address)!=1)
+                    throw std::invalid_argument("Invalid IPv4 address for "+string(option));
+            } else if (option==prefix+"KeepAliveTimeout") {
+                const auto seconds=number(option,value(),2147483);
+                timeouts[j]=seconds?seconds:5;
             } else continue;
             configured[j]=matched=true;
             break;
@@ -144,7 +162,7 @@ bool command_line::parse(int argc,char** argv) {
         } else if (option=="--versioning") versioning=true;
         else if (option=="--accountConfigFilePath") config=value();
         else if (option=="--accountStorePath") account_path=value();
-        else if (option=="--debug") debug=true;
+        else if (option=="--debug") debug=value();
         else if (option=="--accountConfigAsJson") documents=value();
         else if (option=="--skipApiVersionCheck") skip_check=true;
         else if (option=="--service") service=value();
@@ -166,6 +184,12 @@ bool command_line::parse(int argc,char** argv) {
     for (size_t i=0;i<3;++i)
         if (configured[i] && service!="all" && service!=names[i])
             throw std::invalid_argument("--"+names[i]+" options conflict with --service");
+    if (!specified_port && !benchmark) per_service=true;
+    if (service=="all" && per_service) {
+        for (size_t i=0;i<3;++i) for (size_t j=0;j<i;++j)
+            if (ports[i] && ports[i]==ports[j] && (hosts[i]==hosts[j] || hosts[i]=="0.0.0.0" || hosts[j]=="0.0.0.0"))
+                throw std::invalid_argument("Conflicting --"+names[i]+"Port and --"+names[j]+"Port");
+    }
     if (service=="all" && port>65533) throw std::invalid_argument("Insufficient --port range");
     if (benchmark && service!="blob") throw std::invalid_argument("--echo requires a single Blob listener");
     if (versioning && (!config.empty() || !documents.empty()))

@@ -10,6 +10,7 @@
 #include <array>
 #include <iostream>
 #include <filesystem>
+#include <fstream>
 #include <thread>
 #ifdef _WIN32
 #include <io.h>
@@ -53,9 +54,9 @@ int main(int argc, char** argv) {
         auto settings=initialize(dispatcher,parse_accounts(reader,cli.config,cli.documents));
         for (const auto& item:settings.versions)
             if (!accounts().contains(item.first)) throw std::invalid_argument("Unknown storage account");
-        if (cli.account_path.empty() && !cli.location.empty()) {
+        const bool default_account_path=cli.account_path.empty() && !cli.location.empty();
+        if (default_account_path) {
             cli.account_path=cli.location+"/__azurite_db_account_models__.json";
-            if (cli.debug) std::clog<<"No account model store provided, using "<<cli.account_path<<std::endl;
         }
         // Reject incompatible account data before creating any service files.
         if (!cli.location.empty()) {
@@ -66,6 +67,26 @@ int main(int argc, char** argv) {
         if (!cli.account_path.empty() && std::filesystem::exists(cli.account_path)) {
             account_store existing{cli.account_path,false,{},std::nullopt};
             initialize(dispatcher,existing.persisted(reader));
+        }
+        std::ofstream log;
+        if (!cli.debug.empty()) {
+            namespace fs=std::filesystem;
+            const auto path=fs::weakly_canonical(fs::absolute(cli.debug));
+            for (const auto& reserved:{cli.account_path,cli.options.cert,cli.options.key})
+                if (!reserved.empty() && fs::weakly_canonical(fs::absolute(reserved))==path)
+                    throw std::invalid_argument("--debug conflicts with a data or TLS file");
+            if (!cli.location.empty()) {
+                const auto relative=path.lexically_relative(fs::weakly_canonical(fs::absolute(cli.location)));
+                if (!relative.empty() && (*relative.begin()=="blob" || *relative.begin()=="queue" ||
+                    *relative.begin()=="table" || *relative.begin()=="accounts"))
+                    throw std::invalid_argument("--debug must be outside service data directories");
+            }
+            fs::create_directories(path.parent_path());
+            log.open(path,std::ios::app);
+            log<<"Starting fasrite"<<std::endl;
+            if (default_account_path) log<<"No account model store provided, using "<<cli.account_path<<std::endl;
+            if (!log) throw std::runtime_error("Cannot write --debug file");
+            cli.options.debug=&log;
         }
         auto remaining=cli.memory?std::make_shared<uint64_t>(cli.extent_limit):nullptr;
         const string names[]={"blob","queue","table"};
@@ -111,6 +132,8 @@ int main(int argc, char** argv) {
                 return (it==routes->end()?routes->begin():it)->second(req,in,out);
             };
             auto selected=cli.port && (!cli.specified_port || cli.service=="all")?cli.port+i:cli.port;
+            cli.options.host=cli.hosts[i];
+            cli.options.keep_seconds=cli.timeouts[i];
             if (cli.per_service) {
                 selected=cli.ports[i];
                 cli.options.service=i==0?"Blob":i==1?"Queue":"Table";
