@@ -26,6 +26,11 @@ export const verifiedTarget = (
   line: number
 ) => {
   if (!line || !calls.length) return false;
+  if (suite === 'blob/lokidb')
+    return (
+      calls.includes(line === 206 ? 'deleteBlob' : 'readBlob') &&
+      (line !== 128 || calls.includes('createBlob'))
+    );
   if (suite === 'blob/handlers/AppendBlobHandler')
     return calls.includes(line < 161 ? 'createAppend' : 'appendBlock');
   if (suite === 'blob/handlers/PageBlobRangesManager')
@@ -121,6 +126,8 @@ export const unsupportedReason = (
     if ([82, 151, 198].includes(line))
       return 'Intercepts Node readExtent, individual stream lifetime and late error events';
   }
+  if (name === 'blob/lokidb' && line === 128 && mode === 'memory')
+    return 'Reopens a persisted workspace with versioning disabled';
   if (name === 'blob/versioning.lokidb') {
     if ([77, 119, 182].includes(line))
       return 'Reads or writes a Loki collection, legacy JSON or its binary index';

@@ -262,3 +262,26 @@ test('appending the same tail does not copy a growing prefix or change snapshots
     await s.stop();
   }
 });
+
+test('disabled versioning exposes a single base blob after replacement', async () => {
+  const server = await startServer();
+  try {
+    const container = blobSdk.BlobServiceClient.fromConnectionString(
+      connectionString(server.port),
+      { retryOptions: { maxTries: 1 } }
+    ).getContainerClient('base');
+    await container.create();
+    const blob = container.getBlockBlobClient('item');
+    for (const text of ['old', 'replacement']) {
+      const result = await blob.upload(text, text.length);
+      expect(result.versionId).toBeUndefined();
+    }
+    const items = [];
+    for await (const item of container.listBlobsFlat({ includeVersions: true }))
+      items.push([item.name, item.versionId]);
+    expect(items).toEqual([['item', undefined]]);
+    expect((await blob.downloadToBuffer()).toString()).toBe('replacement');
+  } finally {
+    await server.stop();
+  }
+});

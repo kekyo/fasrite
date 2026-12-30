@@ -95,14 +95,11 @@ for (const suite of inventory) {
       'table/unit/serialization.unit',
       'table/unit/deserialization.unit',
     ].includes(name) && process.env.FASRITE_WINE !== '1';
-  const stateful =
-    name === 'blob/versioning.lokidb'
-      ? 'versions'
-      : ['blob/startupErrorRecovery', 'queue/startupErrorRecovery'].includes(
-            name
-          )
-        ? 'restart'
-        : undefined;
+  const stateful = ['blob/versioning.lokidb', 'blob/lokidb'].includes(name)
+    ? 'versions'
+    : ['blob/startupErrorRecovery', 'queue/startupErrorRecovery'].includes(name)
+      ? 'restart'
+      : undefined;
   const restart = name === 'blob/upgradeRegression' && mode === 'file';
   const legacyTable =
     kind === 'table' && suite.declarations.some((x) => x.exclusion);
@@ -237,7 +234,7 @@ for (const suite of inventory) {
       FASRITE_NATIVE_DRIVER: native
         ? resolve('build/native-driver')
         : undefined,
-      FASRITE_NATIVE_SUITE: native ? name : undefined,
+      FASRITE_NATIVE_SUITE: native || name === 'blob/lokidb' ? name : undefined,
       FASRITE_TEST_PORT: String(server?.port ?? 0),
       FASRITE_UNVERSIONED_PORT: plain ? String(plain.port) : undefined,
       FASRITE_TEST_SERVICE: kind,

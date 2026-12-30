@@ -170,7 +170,9 @@ for (const mode of modes) {
       (entry.driver === 'native-driver'
         ? !verifiedTarget(nativeSuite, entry.calls ?? [], entry.line ?? 0)
         : !entry.port ||
-          !['fasrite', 'batch-driver'].includes(entry.driver ?? ''))
+          !['fasrite', 'batch-driver'].includes(entry.driver ?? '') ||
+          (nativeSuite === 'blob/lokidb' &&
+            !verifiedTarget(nativeSuite, entry.calls ?? [], entry.line ?? 0)))
     )
       throw new Error('Missing execution target for ' + entry.title);
     if (declaration && !entry.line)

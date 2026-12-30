@@ -16,6 +16,15 @@ let sequence = 0;
 const calls: string[] = [];
 const closeDrivers = new Set<() => void>();
 
+/** Record a completed SDK request for the store fixtures.
+ * @param operation HTTP operation observed by the adapter.
+ */
+export const recordStoreRequest = (
+  operation: 'createBlob' | 'readBlob' | 'deleteBlob'
+) => {
+  calls.push(operation);
+};
+
 /** Return the operations observed since the previous case and reset the trace. */
 export const takeCalls = () => {
   for (const close of closeDrivers) close();
