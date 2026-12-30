@@ -46,6 +46,7 @@ static bool matches(string_view list,string_view value) {
         auto comma=list.find(',');
         auto item=list.substr(0,comma);
         while (!item.empty() && item.front()==' ') item.remove_prefix(1);
+        if (item.starts_with("*.") && lower(value).ends_with(lower(item.substr(1)))) return true;
         if (item==value || (item.ends_with('*') && value.starts_with(item.substr(0,item.size()-1)))) return true;
         if (comma==string_view::npos) break;
         list.remove_prefix(comma+1);

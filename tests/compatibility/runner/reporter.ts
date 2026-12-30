@@ -22,12 +22,19 @@ class Reporter {
     const passes: Result[] = [],
       failures: Result[] = [],
       pending: Result[] = [];
-    const add = (dest: Result[]) => (test: Case, error?: Error) => {
+    const add = (dest: Result[]) => (test: Case, error?: Error & {
+      statusCode?: number;
+      code?: string;
+      response?: { status?: number; headers?: Record<string, string> };
+    }) => {
+      const status = error?.statusCode ?? error?.response?.status;
+      const code = error?.response?.headers?.['x-ms-error-code'] ?? error?.code;
+      const summary = [status, code, error?.message].filter(Boolean).join(' ');
       dest.push({
         title: test.title,
         fullTitle: test.fullTitle(),
         duration: test.duration,
-        err: { message: error?.message, stack: error?.stack },
+        err: { message: summary || undefined, stack: error?.stack },
       });
     };
     runner.on('pass', add(passes));

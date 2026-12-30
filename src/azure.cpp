@@ -471,6 +471,8 @@ handler azure_service(storage& store,std::function<promise<void>(const context&,
             auto version=req.get("x-ms-version");
             if (!version.empty() && (version.size()!=10 || version[4]!='-' || version[7]!='-' ||
                 version.find_first_not_of("0123456789-")!=string_view::npos)) throw http_error{400,"InvalidHeaderValue"};
+            if (service=="blob" && get(ctx.query,"comp")=="userdelegationkey" && !req.get("authorization").starts_with("Bearer "))
+                throw http_error{403,"AuthenticationFailed","Only authentication scheme Bearer is supported"};
             if (req.method!="OPTIONS") ctx.authenticate(service,store);
             if (co_await handle_control(store,ctx,in,out)) co_return;
             co_await operation(ctx, in, out);

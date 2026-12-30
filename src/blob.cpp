@@ -140,7 +140,8 @@ static string list(const storage& store, const context& ctx, const string& conta
     result += containers ? "<Containers>" : "<Blobs>";
     string next, last, directory;
     std::map<std::pair<string,string>,const record*> items;
-    auto include=get(q,"include");
+    auto include=lower(get(q,"include"));
+    bool compound=!containers && (include.find("snapshots")!=string::npos || include.find("versions")!=string::npos);
     auto start=get(q,"startfrom");
     for (string category : {"b/","s/","v/"}) {
         if (category=="s/" && include.find("snapshots")==string::npos) continue;
@@ -159,6 +160,18 @@ static string list(const storage& store, const context& ctx, const string& conta
         }
         if (containers) break;
     }
+    record staged;
+    staged.fields["x-ms-blob-type"]="BlockBlob";
+    staged.fields["Content-Type"]="application/octet-stream";
+    if (!containers && include.find("uncommittedblobs")!=string::npos) {
+        auto root="u/"+container+"/";
+        auto begin=root+prefix;
+        for (auto it=store.rows.lower_bound(begin);it!=store.rows.end() && it->first.starts_with(begin);++it) {
+            auto name=it->first.substr(root.size());
+            name.resize(name.find('\0'));
+            items.try_emplace(std::pair(name,string("~")),&staged);
+        }
+    }
     for (auto& [tuple,item] : items) {
         auto name=tuple.first;
         if (name<start) continue;
@@ -169,14 +182,14 @@ static string list(const storage& store, const context& ctx, const string& conta
             directory = name;
         }
         auto cursor=name+"\x01"+tuple.second;
-        if (!marker.empty() && (marker.starts_with("f:")?("f:"+base64(cursor)==marker):name<=marker)) {
-            if (marker.starts_with("f:")) marker.clear();
+        if (compound && marker.starts_with("f:")) {
+            if ("f:"+base64(cursor)==marker) marker.clear();
             continue;
         }
-        if (marker.starts_with("f:")) continue;
+        if (!marker.empty() && name<=marker) continue;
         if (!limit) { next = last; break; }
         --limit;
-        last = containers ? name : "f:"+base64(cursor);
+        last = compound ? "f:"+base64(cursor) : name;
         if (pos != string::npos) {
             result += "<BlobPrefix><Name>"+xml(name)+"</Name></BlobPrefix>";
             continue;
@@ -202,6 +215,10 @@ static string list(const storage& store, const context& ctx, const string& conta
                 "</Content-Type><Content-MD5>"+get(props,"Content-MD5")+"</Content-MD5>";
             if (props.contains("x-ms-blob-sealed"))
                 result+="<Sealed>"+props.at("x-ms-blob-sealed")+"</Sealed>";
+            if (props.contains("x-ms-access-tier"))
+                result+="<AccessTier>"+xml(props.at("x-ms-access-tier"))+"</AccessTier>";
+            if (get(props,"x-ms-access-tier-inferred")=="true") result+="<AccessTierInferred>true</AccessTierInferred>";
+            if (props.contains("x-ms-tag-count")) result+="<TagCount>"+props.at("x-ms-tag-count")+"</TagCount>";
         }
         result += "</Properties>";
         if (get(q,"include").find("metadata") != string::npos) result += metadata_xml(row);
@@ -296,7 +313,8 @@ static void assemble(const storage& store, const context& ctx, const record* pre
 }
 
 static void content_properties(const http_request& req, record& row,bool preserve=false) {
-    if (!preserve || !row.fields.contains("Content-Type")) row.fields["Content-Type"] = "application/octet-stream";
+    if (req.get("x-ms-blob-type").empty() && !preserve) row.fields.erase("Content-Type");
+    else if (!preserve || !row.fields.contains("Content-Type")) row.fields["Content-Type"] = "application/octet-stream";
     if (auto value=req.get("x-ms-blob-content-md5");!value.empty()) row.fields["Content-MD5"]=value;
     else if (!preserve && req.get("x-ms-blob-type").empty()) row.fields.erase("Content-MD5");
     for (string name : {"content-type","cache-control","content-disposition","content-language","content-encoding"}) {
@@ -460,10 +478,10 @@ static bool valid_version(const string& version) {
 static record local_copy(const storage& store,const context& ctx) {
     auto source=ctx.req.get("x-ms-copy-source");
     auto scheme=source.find("://");
-    if (scheme==string_view::npos) throw http_error{400,"InvalidUri"};
+    if (scheme==string_view::npos) throw http_error{400,"InvalidHeaderValue"};
     source.remove_prefix(scheme+3);
     auto slash=source.find('/');
-    if (slash==string_view::npos) throw http_error{400,"InvalidUri"};
+    if (slash==string_view::npos) throw http_error{400,"InvalidHeaderValue"};
     auto host=lower(source.substr(0,slash));
     auto self=lower(ctx.req.get("host"));
     if (host!=self && !host.starts_with(string(account)+".blob."))
@@ -471,6 +489,12 @@ static record local_copy(const storage& store,const context& ctx) {
     http_request request{"GET",string(source.substr(slash)),{{"Host",host}}};
     request.encrypted=ctx.req.get("x-ms-copy-source").starts_with("https://");
     context from(request);
+    if (from.query.contains("snapshot") && from.query.contains("versionid"))
+        throw http_error{400,"MutuallyExclusiveQueryParameters"};
+    if (from.query.contains("snapshot") && !valid_version(from.query.at("snapshot")))
+        throw http_error{400,"InvalidHeaderValue"};
+    if (from.query.contains("versionid") && !valid_version(from.query.at("versionid")))
+        throw http_error{400,"InvalidQueryParameterValue"};
     if (from.query.contains("sig")) {
         try {
             from.authenticate("blob",store);
@@ -492,8 +516,11 @@ static record local_copy(const storage& store,const context& ctx) {
             key="v/"+from.path+'\0'+desired;
     }
     auto it=store.rows.find(key);
-    if (it==store.rows.end()) throw http_error{404,"CannotVerifyCopySource"};
+    if (it==store.rows.end()) throw http_error{404,from.query.contains("versionid")?"BlobNotFound":"CannotVerifyCopySource"};
     auto result=it->second;
+    auto tier=ctx.req.get("x-ms-access-tier");
+    if (tier.empty() && get(result.fields,"x-ms-access-tier")=="Archive") throw http_error{409,"BlobArchived"};
+    if (!tier.empty() && get(result.fields,"x-ms-blob-type")=="PageBlob") throw http_error{400,"InvalidHeaderValue"};
     auto expected=ctx.req.get("x-ms-source-if-match");
     if (!expected.empty() && expected!="*" && expected!=result.fields["ETag"])
         throw http_error{412,"SourceConditionNotMet"};
@@ -547,7 +574,7 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
             throw http_error{400,"BothUserTagsAndSourceTagsCopyPresentException"};
         if (!(co_await in.next()).empty()) throw http_error{400,"InvalidHeaderValue"};
         payload=local_copy(store,ctx);
-        if (writing) {
+        if (writing || !req.get("x-ms-source-content-md5").empty()) {
             checksums hash;
             response_writer consumer{{},[&](string_view bytes)->promise<void>{hash.add(bytes);co_return;}};
             co_await store.send(payload,consumer);
@@ -850,6 +877,7 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
             if (type.empty()) {
                 status=202;
                 extra="x-ms-copy-id: "+id+"\r\nx-ms-copy-status: success\r\n";
+                if (!req.get("x-ms-source-content-md5").empty()) extra+="Content-MD5: "+row.fields["Content-MD5"]+"\r\n";
             }
         } else if (comp=="blocklist") {
             row.fields["x-ms-blob-type"]="BlockBlob";

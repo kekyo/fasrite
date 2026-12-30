@@ -7,11 +7,14 @@
 
 namespace fasrite {
 static constexpr string_view prefix="@tag/";
+static constexpr string_view alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 +-.:=_/";
 static void replace_tags(record& row,const properties& tags) {
     if (tags.size()>10) throw http_error{400,"TagsTooLarge"};
     std::erase_if(row.fields,[](const auto& pair){return pair.first.starts_with(prefix);});
     for (const auto& [key,value]:tags) {
         if (key.empty() || key.size()>128 || value.size()>256) throw http_error{400,"InvalidTag"};
+        if (key.find_first_not_of(alphabet)!=string::npos || value.find_first_not_of(alphabet)!=string::npos)
+            throw http_error{400,"InvalidTag"};
         row.fields[string(prefix)+key]=value;
     }
     row.fields["x-ms-tag-count"]=std::to_string(tags.size());
@@ -100,7 +103,6 @@ static std::vector<comparison> parse(string_view condition,bool search) {
         if (op!="=" && op!="<>" && op!="<" && op!=">" && op!="<=" && op!=">=")
             throw http_error{400,"InvalidHeaderValue"};
         if (search) {
-            constexpr auto valid="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 +-.:=_/";
             const auto position="Error parsing query at or near character position "+std::to_string(terms.size()+1)+": ";
             if (name.empty() || name.size()>128)
                 throw http_error{400,"InvalidQueryParameterValue",position+"tag must be between 1 and 128 characters in length"};
@@ -108,9 +110,12 @@ static std::vector<comparison> parse(string_view condition,bool search) {
                 throw http_error{400,"InvalidQueryParameterValue",position+"tag value must be between 0 and 256 characters in length"};
             if (name.starts_with('@') && name!="@container")
                 throw http_error{400,"InvalidQueryParameterValue",position+"unsupported parameter"};
-            if ((name!="@container" && name.find_first_not_of(valid)!=string_view::npos) ||
-                expected.find_first_not_of(valid)!=string_view::npos || op=="<>")
+            if ((name!="@container" && name.find_first_not_of(alphabet)!=string_view::npos) ||
+                expected.find_first_not_of(alphabet)!=string_view::npos || op=="<>")
                 throw http_error{400,"InvalidQueryParameterValue",position+"character not permitted in tag name or value"};
+        } else if (name.empty() || name.find_first_not_of(alphabet)!=string_view::npos ||
+                   expected.find_first_not_of(alphabet)!=string_view::npos) {
+            throw http_error{400,"InvalidHeaderValue"};
         }
         terms.push_back({string(name),string(op),string(expected)});
         if (condition.empty()) break;
