@@ -1,0 +1,114 @@
+// fasrite - Faster native Azurite implementation
+// Copyright (c) Kouji Matsui. (@kekyo@mi.kekyo.net)
+// Under MIT.
+// https://github.com/kekyo/fasrite/
+//
+
+const platforms = [
+  {
+    os: 'linux',
+    cpu: 'amd64',
+    deb: 'amd64',
+    arch: 'x86_64',
+    npm: 'linux-x64',
+    oci: 'linux/amd64',
+  },
+  {
+    os: 'linux',
+    cpu: 'arm64',
+    deb: 'arm64',
+    arch: 'aarch64',
+    npm: 'linux-arm64',
+    oci: 'linux/arm64',
+  },
+  {
+    os: 'linux',
+    cpu: 'armv7l',
+    deb: 'armhf',
+    arch: 'armhf',
+    npm: null,
+    oci: 'linux/arm/v7',
+  },
+  {
+    os: 'linux',
+    cpu: 'riscv64',
+    deb: 'riscv64',
+    arch: null,
+    npm: null,
+    oci: 'linux/riscv64',
+  },
+  { os: 'linux', cpu: 'i686', deb: 'i386', arch: 'i686', npm: null, oci: null },
+  {
+    os: 'windows',
+    cpu: 'x86_64',
+    deb: null,
+    arch: null,
+    npm: 'win32-x64',
+    oci: null,
+  },
+  {
+    os: 'windows',
+    cpu: 'x86',
+    deb: null,
+    arch: null,
+    npm: 'win32-ia32',
+    oci: null,
+  },
+] as const;
+
+/** Build inputs shared by all formats for one OS, CPU and distribution. */
+export type Target = (typeof platforms)[number] & {
+  /** Distribution codename or windows. */
+  dist: string;
+  /** Unique build directory key. */
+  id: string;
+  /** Formats available from this build. */
+  formats: string[];
+};
+
+/** Supported builds, in release order. */
+export const targets: Target[] = platforms.flatMap((p) => {
+  const dists =
+    p.os === 'windows'
+      ? ['windows']
+      : p.deb === 'i386'
+        ? ['trixie']
+        : ['trixie', 'noble', 'resolute'];
+  return dists.map((dist) => {
+    const formats = p.deb ? ['deb'] : ['nsis'];
+    if (dist === dists[0]) {
+      formats.push('zip');
+      if (p.arch) formats.push('appimage');
+      if (p.npm) formats.push('npm');
+      if (p.oci) formats.push('image');
+    }
+    return { ...p, dist, id: dist + '-' + p.cpu, formats };
+  });
+});
+
+/** Filter the release matrix, rejecting requests with no deliverable.
+ * @param format Package kind, stage or all.
+ * @param os OS filter or empty.
+ * @param cpu Processor filter or empty.
+ * @param dist Codename filter or empty.
+ * @returns Matching builds.
+ */
+export const select = (
+  format: string,
+  os: string,
+  cpu: string,
+  dist: string
+) => {
+  const selected = targets.filter(
+    (t) =>
+      (!os || t.os === os) &&
+      (!cpu || t.cpu === cpu) &&
+      (!dist || t.dist === dist) &&
+      (format === 'stage' || format === 'all' || t.formats.includes(format))
+  );
+  if (!selected.length)
+    throw Error(
+      `Unsupported target: ${format} OS=${os} CPU=${cpu} DIST=${dist}`
+    );
+  return selected;
+};

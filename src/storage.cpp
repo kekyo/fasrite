@@ -811,6 +811,7 @@ promise<void> storage::checkpoint(bool rotating) {
     saved_sequence=seq;
     publication.finish();
     elapsed.finish(size);
+    co_return;
 }
 
 #ifndef _WIN32
