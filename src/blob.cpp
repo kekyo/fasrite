@@ -134,7 +134,7 @@ static string list(const storage& store, const context& ctx, const string& conta
     auto limit = q.contains("maxresults") ? std::min<uint64_t>(5000,numeric(q.at("maxresults"))) : 5000;
     if (!limit) throw http_error{400,"OutOfRangeQueryParameterValue"};
     string result = "<EnumerationResults ServiceEndpoint=\"http://" + xml(ctx.req.get("host")) +
-        "/" + string(account) + "\" ContainerName=\"" + xml(container) + "\"><Prefix>" + xml(prefix) +
+        "/" + ctx.account + "\" ContainerName=\"" + xml(container) + "\"><Prefix>" + xml(prefix) +
         "</Prefix><Marker>" + xml(marker) + "</Marker><MaxResults>" + std::to_string(limit) +
         "</MaxResults><Delimiter>" + xml(delimiter) + "</Delimiter>";
     result += containers ? "<Containers>" : "<Blobs>";
@@ -481,9 +481,9 @@ static bool valid_version(const string& version) {
     return iso_date(std::chrono::system_clock::from_time_t(time)).substr(0,19)==version.substr(0,19);
 }
 
-// A native copy is a new set of references to a pinned local source. Never
-// fetch a URL supplied by the request or resolve its host on the network.
-static record local_copy(const storage& store,const context& ctx) {
+// Pin a local source. Never fetch a URL supplied by the request or resolve
+// its host on the network.
+static promise<record> local_copy(storage& destination,const context& ctx) {
     auto source=ctx.req.get("x-ms-copy-source");
     auto scheme=source.find("://");
     if (scheme==string_view::npos) throw http_error{400,"InvalidHeaderValue"};
@@ -492,18 +492,21 @@ static record local_copy(const storage& store,const context& ctx) {
     if (slash==string_view::npos) throw http_error{400,"InvalidHeaderValue"};
     auto host=lower(source.substr(0,slash));
     auto self=lower(ctx.req.get("host"));
-    if (host!=self && !host.starts_with(string(account)+".blob."))
-        throw http_error{403,"CannotVerifyCopySource"};
+    if (host!=self && !host.starts_with(ctx.account+".blob."))
+        throw http_error{404,"CannotVerifyCopySource"};
     http_request request{"GET",string(source.substr(slash)),{{"Host",host}}};
     request.encrypted=ctx.req.get("x-ms-copy-source").starts_with("https://");
+    request.oauth=ctx.req.oauth;
     context from(request);
+    auto& store=*destination.peers->at(from.account);
+    const bool cross_account=&store!=&destination;
     if (from.query.contains("snapshot") && from.query.contains("versionid"))
         throw http_error{400,"MutuallyExclusiveQueryParameters"};
     if (from.query.contains("snapshot") && !valid_version(from.query.at("snapshot")))
         throw http_error{400,"InvalidHeaderValue"};
     if (from.query.contains("versionid") && !valid_version(from.query.at("versionid")))
         throw http_error{400,"InvalidQueryParameterValue"};
-    if (from.query.contains("sig")) {
+    if (from.query.contains("sig") && (cross_account || ctx.req.get("x-ms-requires-sync")!="true")) {
         try {
             from.authenticate("blob",store);
             if (ctx.req.get("x-ms-copy-source-tag-option")=="COPY") {
@@ -518,8 +521,10 @@ static record local_copy(const storage& store,const context& ctx) {
         if (lower(auth.substr(0,space))!="bearer") throw http_error{400,"InvalidHeaderValue"};
         const auto token=auth.find_first_not_of(" \t",space);
         if (token==string_view::npos) throw http_error{403,"CannotVerifyCopySource"};
-        request.oauth=ctx.req.oauth;
         request.fields.emplace_back("Authorization","Bearer "+string(auth.substr(token)));
+        try { from.authenticate("blob",store); }
+        catch (const http_error&) { throw http_error{403,"CannotVerifyCopySource"}; }
+    } else if (cross_account) {
         try { from.authenticate("blob",store); }
         catch (const http_error&) { throw http_error{403,"CannotVerifyCopySource"}; }
     } else if (ctx.query.contains("sig") && ctx.req.get("authorization").empty() &&
@@ -537,7 +542,8 @@ static record local_copy(const storage& store,const context& ctx) {
     if (it==store.rows.end()) throw http_error{404,from.query.contains("versionid")?"BlobNotFound":"CannotVerifyCopySource"};
     auto result=it->second;
     auto tier=ctx.req.get("x-ms-access-tier");
-    if (tier.empty() && get(result.fields,"x-ms-access-tier")=="Archive") throw http_error{409,"BlobArchived"};
+    if (tier.empty() && get(result.fields,"x-ms-access-tier")=="Archive")
+        throw http_error{409,cross_account?"CannotVerifyCopySource":"BlobArchived"};
     if (!tier.empty() && get(result.fields,"x-ms-blob-type")=="PageBlob") throw http_error{400,"InvalidHeaderValue"};
     auto expected=ctx.req.get("x-ms-source-if-match");
     if (!expected.empty() && expected!="*" && expected!=result.fields["ETag"])
@@ -555,7 +561,16 @@ static record local_copy(const storage& store,const context& ctx) {
     }
     for (auto name: {"@lease","@duration","@until","@snapshot","x-ms-lease-duration","x-ms-version-id","x-ms-is-current-version"})
         result.fields.erase(name);
-    return result;
+    if (cross_account) {
+        // Extent offsets belong to one account. Stream pinned bytes into the
+        // destination's private allocations before any metadata is published.
+        record copied;
+        copied.fields=std::move(result.fields);
+        response_writer consumer{{},[&](string_view bytes){return destination.append(copied,bytes);}};
+        co_await store.send(result,consumer);
+        co_return copied;
+    }
+    co_return result;
 }
 
 static promise<void> serve_blob(storage& store, bool versioning, const context& ctx, body_reader& in, response_writer& out) {
@@ -592,7 +607,7 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
         if (req.get("x-ms-copy-source-tag-option")=="COPY" && !req.get("x-ms-tags").empty())
             throw http_error{400,"BothUserTagsAndSourceTagsCopyPresentException"};
         if (!(co_await in.next()).empty()) throw http_error{400,"InvalidHeaderValue"};
-        payload=local_copy(store,ctx);
+        payload=co_await local_copy(store,ctx);
         if (writing || !req.get("x-ms-source-content-md5").empty()) {
             checksums hash;
             response_writer consumer{{},[&](string_view bytes)->promise<void>{hash.add(bytes);co_return;}};

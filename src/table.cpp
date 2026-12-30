@@ -101,7 +101,7 @@ static string escape_key(string_view text) {
 }
 
 static string endpoint(const context& ctx) {
-    return (ctx.req.encrypted?"https://":"http://")+string(ctx.req.get("host"))+"/"+string(account)+"/";
+    return (ctx.req.encrypted?"https://":"http://")+string(ctx.req.get("host"))+"/"+ctx.account+"/";
 }
 
 static bool minimal(const context& ctx) {
@@ -131,7 +131,7 @@ static entity present(const context& ctx,const string& name,const entity& data,c
         if (ctx.req.get("accept").find("fullmetadata")!=string_view::npos) {
             auto path=path_of(name,data);
             output["odata.id"]=endpoint(ctx)+path;
-            output["odata.type"]=string(account)+"."+name;
+            output["odata.type"]=ctx.account+"."+name;
             output["odata.editLink"]=path;
         }
     }
@@ -368,6 +368,7 @@ static table_reply transaction(const storage& store,const context& ctx,const str
         auto id=part.id.empty()?std::to_string(i+1):part.id;
         try {
             context nested(part.request,"table");
+            if (nested.account!=ctx.account) throw http_error{403,"AuthorizationFailure"};
             auto reply=operate(store,nested,part.body,batch,read?nullptr:&group);
             payload+=response_part(boundary,id,reply.status,reply.headers,reply.body);
         } catch (const http_error& failure) {

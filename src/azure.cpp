@@ -7,6 +7,7 @@
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 
@@ -155,7 +156,66 @@ void set_metadata(const http_request& req, record& row) {
     set_properties(req,row);
 }
 
-context::context(const http_request& request,string_view service) : req(request), id(identifier()) {
+const std::map<string,std::vector<string>>& accounts() {
+    static const auto configured=[] {
+        std::map<string,std::vector<string>> result;
+        auto env=std::getenv("AZURITE_ACCOUNTS");
+        if (!env || !*env) {
+            result[string(default_account)]={unbase64("Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==")};
+            return result;
+        }
+        string_view remaining(env);
+        while (!remaining.empty()) {
+            const auto sep=remaining.find(';');
+            auto entry=remaining.substr(0,sep);
+            remaining.remove_prefix(sep==string_view::npos?remaining.size():sep+1);
+            const auto colon=entry.find(':');
+            string name(entry.substr(0,colon));
+            if (colon==string_view::npos || name.size()<3 || name.size()>24 ||
+                name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789")!=string::npos || result.contains(name))
+                throw std::invalid_argument("Invalid storage account definition");
+            auto& keys=result[name];
+            entry.remove_prefix(colon+1);
+            for (;;) {
+                const auto end=entry.find(':');
+                string encoded(entry.substr(0,end));
+                if (keys.size()==2 || encoded.empty() || encoded.size()>4096)
+                    throw std::invalid_argument("Invalid storage account key");
+                // Node's Base64 account parser also accepts the unpadded URL alphabet.
+                std::replace(encoded.begin(),encoded.end(),'-','+');
+                std::replace(encoded.begin(),encoded.end(),'_','/');
+                encoded.append((4-encoded.size()%4)%4,'=');
+                string key(encoded.size(),'\0');
+                auto n=EVP_DecodeBlock(reinterpret_cast<unsigned char*>(key.data()),
+                    reinterpret_cast<const unsigned char*>(encoded.data()),encoded.size());
+                const int padding=encoded.ends_with("==")?2:encoded.ends_with('=')?1:0;
+                n-=padding;
+                if (n<=0 || encoded.find('=')<encoded.size()-padding)
+                    throw std::invalid_argument("Invalid storage account key");
+                key.resize(n);
+                keys.push_back(std::move(key));
+                if (end==string_view::npos) break;
+                entry.remove_prefix(end+1);
+            }
+        }
+        return result;
+    }();
+    return configured;
+}
+
+string request_account(const http_request& req) {
+    auto host=lower(req.get("host"));
+    auto dot=host.find('.');
+    string name;
+    if (dot!=string::npos && (host.find(".blob.")!=string::npos || host.find(".queue.")!=string::npos ||
+        host.find(".table.")!=string::npos || host.substr(dot).starts_with(".localhost"))) name=host.substr(0,dot);
+    else if (req.target.starts_with('/')) name=req.target.substr(1,req.target.find_first_of("/?",1)-1);
+    if (name.ends_with("-secondary")) name.resize(name.size()-10);
+    return name;
+}
+
+context::context(const http_request& request,string_view service) : req(request), account(request_account(request)), id(identifier()) {
+    if (!accounts().contains(account)) throw http_error{404,"ResourceNotFound"};
     string_view target(req.target);
     auto q = target.find('?');
     raw_path = target.substr(0,q);
@@ -202,20 +262,19 @@ static string signature(string_view text,string_view key) {
     return base64({reinterpret_cast<const char*>(mac), n});
 }
 
-// Azurite's documented, public development key is only for the loopback emulator.
-static string sign(string_view text) {
-    static const auto key=unbase64("Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==");
-    return signature(text,key);
-}
-
 // Public, deterministic seed used by the reference emulator for local tests.
 static string delegation_key(const string& fields) {
     return signature(fields,"azurite-user-delegation-signing-seed-v1");
 }
 
-static void verify(string_view actual, string_view expected) {
-    if (actual.size() != expected.size() || CRYPTO_memcmp(actual.data(), expected.data(), actual.size()) != 0)
-        throw http_error{403,"AuthorizationFailure"};
+static bool matches_signature(string_view actual,string_view expected) {
+    return actual.size()==expected.size() && CRYPTO_memcmp(actual.data(),expected.data(),actual.size())==0;
+}
+
+static bool signed_by(const string& account,string_view message,string_view actual) {
+    for (auto& key:accounts().at(account))
+        if (matches_signature(actual,signature(message,key))) return true;
+    return false;
 }
 
 static time_t sas_date(const string& date) {
@@ -250,6 +309,7 @@ static bool permitted_ip(string_view spec) {
 }
 
 static void check_sas(const context& ctx,string_view service,const storage& store) {
+    const auto& account=ctx.account;
     const auto& q=ctx.query;
     auto query=[&](string_view name){return get(q,name);};
     auto version=query("sv");
@@ -312,8 +372,8 @@ static void check_sas(const context& ctx,string_view service,const storage& stor
         if (delegated && version>="2026-04-06") message+="\n\n";
         for (auto name: {"rscc","rscd","rsce","rscl","rsct"}) message+="\n"+query(name);
     }
-    try { verify(query("sig"),delegated?signature(message,key):sign(message)); }
-    catch (const http_error&) {throw http_error{403,"AuthenticationFailed"};}
+    if (!(delegated?matches_signature(query("sig"),signature(message,key)):signed_by(account,message,query("sig"))))
+        throw http_error{403,"AuthenticationFailed"};
     auto start=query("st"),end=query("se");
     if (q.contains("si")) {
         auto name=ctx.path.substr(0,ctx.path.find('/'));
@@ -383,7 +443,7 @@ static void check_sas(const context& ctx,string_view service,const storage& stor
 
 // Only enabled explicitly on a TLS listener. Mirrors Azurite's basic, claims-only
 // emulator mode. Never use this for identity verification outside the emulator.
-static nlohmann::json check_bearer(string_view token,string_view service) {
+static nlohmann::json check_bearer(string_view token,string_view service,string_view account) {
     const auto first=token.find('.');
     const auto last=token.rfind('.');
     if (first==string_view::npos || first==last || !first || last+1>=token.size())
@@ -421,7 +481,7 @@ static nlohmann::json check_bearer(string_view token,string_view service) {
 }
 
 static string issue_delegation(const context& ctx,const string& body) {
-    const auto claims=check_bearer(ctx.req.get("authorization").substr(7),"blob");
+    const auto claims=check_bearer(ctx.req.get("authorization").substr(7),"blob",ctx.account);
     for (auto name: {"oid","tid"})
         if (!claims.contains(name) || !claims[name].is_string() || claims[name].get_ref<const string&>().empty())
             throw http_error{403,"AuthenticationFailed"};
@@ -455,6 +515,7 @@ static string issue_delegation(const context& ctx,const string& body) {
 }
 
 void context::authenticate(string_view service,const storage& store) const {
+    if (account!=store.owner) throw http_error{403,"AuthorizationFailure"};
     if (duplicate_signature) throw http_error{403,"AuthenticationFailed"};
     auto actual=req.get("authorization");
     if (actual.empty() && query.contains("sig")) return check_sas(*this,service,store);
@@ -471,7 +532,7 @@ void context::authenticate(string_view service,const storage& store) const {
     }
     if (req.encrypted && req.oauth && actual.starts_with("Bearer ")) {
         if (get(query,"comp")=="acl") throw http_error{403,service=="table"?"AuthorizationFailure":"AuthenticationFailed"};
-        check_bearer(actual.substr(7),service);
+        check_bearer(actual.substr(7),service,account);
         return;
     }
     auto date = req.get("x-ms-date");
@@ -490,8 +551,8 @@ void context::authenticate(string_view service,const storage& store) const {
         auto match=[&](const string& path) {
             auto input=text+path;
             if (query.contains("comp")) input+="?comp="+query.at("comp");
-            const string expected=(lite?"SharedKeyLite ":"SharedKey ")+string(account)+":"+sign(input);
-            return expected.size()==actual.size() && CRYPTO_memcmp(actual.data(),expected.data(),expected.size())==0;
+            const string prefix=(lite?"SharedKeyLite ":"SharedKey ")+account+":";
+            return actual.starts_with(prefix) && signed_by(account,input,actual.substr(prefix.size()));
         };
         if (match(raw_path) || (raw_path.ends_with('/') && match(raw_path.substr(0,raw_path.size()-1)))) return;
         if (secondary && raw_path.starts_with("/"+string(account)) &&
@@ -515,16 +576,18 @@ void context::authenticate(string_view service,const storage& store) const {
     for (auto& [name,value] : canonical) text += name + ":" + value + "\n";
     text += "/" + string(account) + raw_path;
     for (auto& [name,value] : query) text += "\n" + name + ":" + value;
-    const string expected = "SharedKey " + string(account) + ":" + sign(text);
+    const string prefix="SharedKey "+account+":";
+    if (!actual.starts_with(prefix)) throw http_error{403,"AuthorizationFailure"};
+    auto provided=actual.substr(prefix.size());
     if (secondary && !lower(req.get("host")).starts_with(string(account)+"-secondary.")) {
         auto original=text;
         auto pos=original.rfind("\n/"+string(account)+raw_path);
         if (pos!=string::npos) {
             original.insert(pos+3+2*account.size(),"-secondary");
-            if (actual=="SharedKey "+string(account)+":"+sign(original)) return;
+            if (signed_by(account,original,provided)) return;
         }
     }
-    verify(actual,expected);
+    if (!signed_by(account,text,provided)) throw http_error{403,"AuthorizationFailure"};
 }
 
 handler azure_service(storage& store,std::function<promise<void>(const context&, body_reader&, response_writer&)> operation,string service) {

@@ -30,7 +30,16 @@ inline const char* strptime(const char* input,const char* format,std::tm* out) {
 }
 #endif
 /// Development account used by the official emulator and SDK.
-inline constexpr string_view account = "devstoreaccount1";
+inline constexpr string_view default_account = "devstoreaccount1";
+
+/// Read and validate the configured emulator accounts once on startup.
+/// @return Account names and their binary signing keys.
+const std::map<string,std::vector<string>>& accounts();
+
+/// Identify the account selected by the host or path, including secondary endpoints.
+/// @param req Request received on a loopback listener.
+/// @return Account name without the secondary suffix.
+string request_account(const http_request& req);
 
 /// Decode a URL component, rejecting control characters.
 /// @param text Encoded input.
@@ -114,6 +123,7 @@ void set_acl(record& row,const string& body,string_view allowed);
 /// Request routing and common Azure response fields.
 struct context {
     const http_request& req; ///< Request being served.
+    string account; ///< Selected storage account.
     string raw_path; ///< Escaped path used for authentication.
     string path; ///< Decoded resource, relative to the account.
     properties query; ///< Decoded query parameters.

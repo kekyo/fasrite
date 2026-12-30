@@ -61,6 +61,9 @@ public:
     storage& operator=(const storage&) = delete;
     ~storage();
 
+    using registry=std::map<string,storage*,std::less<>>;
+    string owner; ///< Account owning the metadata and extents.
+    const registry* peers=nullptr; ///< Service-local accounts available for authorized copies.
     std::map<string, record, std::less<>> rows; ///< Ordered record index.
     cardio::primitives::mutex writer; ///< Hold from validation through commit, never across network I/O.
 

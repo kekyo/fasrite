@@ -1,4 +1,5 @@
-#include "storage.h"
+#include "azure.h"
+#include <array>
 #include <charconv>
 #include <iostream>
 
@@ -56,19 +57,36 @@ int main(int argc, char** argv) {
         if (benchmark && service!="blob") throw std::invalid_argument("Echo requires a single listener");
         const string names[]={"blob","queue","table"};
         std::vector<std::unique_ptr<storage>> stores;
+        std::array<storage::registry,3> registries;
         std::vector<promise<void>> servers;
-        for (const auto& name:names) {
+        for (unsigned i=0;i<3;++i) {
+            const auto& name=names[i];
             if (service!="all" && service!=name) continue;
-            auto& store=*stores.emplace_back(std::make_unique<storage>(io));
-            auto recovery=store.restore(location,name);
-            dispatcher.park();
-            if (!recovery.try_result()) throw std::runtime_error("Incomplete recovery");
+            for (const auto& [owner,keys]:accounts()) {
+                auto& store=*stores.emplace_back(std::make_unique<storage>(io));
+                store.owner=owner;
+                store.peers=&registries[i];
+                registries[i][owner]=&store;
+                string root=location;
+                if (!root.empty() && owner!=default_account) root+="/accounts/"+owner;
+                auto recovery=store.restore(root,name);
+                dispatcher.park();
+                if (!recovery.try_result()) throw std::runtime_error("Incomplete recovery");
+            }
         }
         if (stores.empty()) throw std::invalid_argument("Unknown service");
         for (unsigned i=0;i<3;++i) {
             if (service!="all" && service!=names[i]) continue;
-            auto& store=*stores[servers.size()];
-            auto handle=benchmark?handler(echo):i==0?blob_service(store,versioning):i==1?queue_service(store):table_service(store);
+            auto routes=std::make_shared<std::map<string,handler>>();
+            for (const auto& [owner,store]:registries[i])
+                routes->emplace(owner,benchmark?handler(echo):i==0?blob_service(*store,versioning):
+                    i==1?queue_service(*store):table_service(*store));
+            handler handle=routes->begin()->second;
+            if (routes->size()>1) handle=[routes](const http_request& req,body_reader& in,response_writer& out) {
+                auto it=routes->find(request_account(req));
+                // Unknown accounts receive the service's standard error response.
+                return (it==routes->end()?routes->begin():it)->second(req,in,out);
+            };
             auto selected=port && (!specified_port || service=="all")?port+i:port;
             servers.emplace_back(listen_http(io,selected,std::move(handle),options));
             (void)servers.back().try_result();

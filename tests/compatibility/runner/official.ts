@@ -9,8 +9,12 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { startServerAt } from '../../server.ts';
-import { connectionString } from '../adapter/account.ts';
+import { startConfiguredServerAt } from '../../server.ts';
+import {
+  account,
+  key as accountKey,
+  connectionString,
+} from '../adapter/account.ts';
 
 const mode = process.env.MODE ?? 'memory';
 if (!['memory', 'file'].includes(mode)) throw new Error('Invalid mode');
@@ -143,14 +147,26 @@ for (const suite of inventory) {
         ],
         { stdio: 'ignore' }
       );
+    // Account definitions from the pinned SAS and versioning fixtures.
+    const accounts =
+      name === 'blob/sas'
+        ? account +
+          ':' +
+          accountKey +
+          ':testing_key;devstoreaccount2:MTAwCjE2NQoyMjUKMTAzCjIxOAoyNDEKNDAKNzgKMTkxCjE3OAoyMTQKMTY5CjIxMwo2MQoyNTIKMTQxCg=='
+        : name === 'blob/apis/blockblob.versioning'
+          ? account + ':' + accountKey + ';devstoreaccount2:' + accountKey
+          : undefined;
     if (!restart)
-      server = await startServerAt(
+      server = await startConfiguredServerAt(
         kind === 'queue' ? 11001 : kind === 'table' ? 11002 : 0,
+        accounts,
         ...flags
       );
     if (name.includes('versioning'))
-      plain = await startServerAt(
+      plain = await startConfiguredServerAt(
         0,
+        accounts,
         ...(mode === 'file' ? ['--location', path + '/plain'] : [])
       );
     const pattern = restart

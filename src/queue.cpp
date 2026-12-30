@@ -105,7 +105,7 @@ static promise<void> collect(storage& store,std::weak_ptr<queue_indexes> weak) {
 static string list_queues(const storage& store,const context& ctx) {
     auto prefix=get(ctx.query,"prefix"),marker=get(ctx.query,"marker");
     auto count=parameter(ctx,"maxresults",5000,1,5000);
-    string endpoint=(ctx.req.encrypted?"https://":"http://")+string(ctx.req.get("host"))+"/"+string(account);
+    string endpoint=(ctx.req.encrypted?"https://":"http://")+string(ctx.req.get("host"))+"/"+ctx.account;
     string body="<EnumerationResults ServiceEndpoint=\""+xml(endpoint)+"\"><Prefix>"+xml(prefix)+
         "</Prefix><Marker>"+xml(marker)+"</Marker><MaxResults>"+std::to_string(count)+"</MaxResults><Queues>";
     string last,next;
