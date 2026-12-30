@@ -105,6 +105,12 @@ string metadata_xml(const record& row);
 /// @param row Service record.
 void set_metadata(const http_request& req, record& row);
 
+/// Store validated access policies and replace any earlier identifiers.
+/// @param row Queue, container or table.
+/// @param body SignedIdentifiers XML.
+/// @param allowed Service-specific permission alphabet.
+void set_acl(record& row,const string& body,string_view allowed);
+
 /// Request routing and common Azure response fields.
 struct context {
     const http_request& req; ///< Request being served.
@@ -123,7 +129,8 @@ struct context {
     /// Verify a Shared Key signature before reading the body.
     /// @param service Target service.
     /// @throws http_error If the account, timestamp or signature is invalid.
-    void authenticate(string_view service) const;
+    /// @param store Service store for access policy lookup.
+    void authenticate(string_view service,const storage& store) const;
 };
 
 /// Serve service properties and CORS requests.

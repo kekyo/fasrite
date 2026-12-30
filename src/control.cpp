@@ -4,6 +4,43 @@
 #include <charconv>
 
 namespace fasrite {
+void set_acl(record& row,const string& body,string_view allowed) {
+    std::erase_if(row.fields,[](auto& f){return f.first.starts_with("@acl");});
+    if (body.empty()) return;
+    if (body.find("<!DOCTYPE")!=string::npos) throw http_error{400,"InvalidXmlDocument"};
+    std::unique_ptr<xmlDoc,decltype(&xmlFreeDoc)> doc(
+        xmlReadMemory(body.data(),body.size(),nullptr,"UTF-8",XML_PARSE_NONET|XML_PARSE_NOERROR|XML_PARSE_NOWARNING),xmlFreeDoc);
+    auto root=doc?xmlDocGetRootElement(doc.get()):nullptr;
+    if (!root || doc->intSubset || doc->extSubset || !xmlStrEqual(root->name,BAD_CAST "SignedIdentifiers"))
+        throw http_error{400,"InvalidXmlDocument"};
+    auto text=[](xmlNode* node,const char* key)->string {
+        for (auto field=node->children;field;field=field->next) {
+            if (!xmlStrEqual(field->name,BAD_CAST key)) continue;
+            std::unique_ptr<xmlChar,xmlFreeFunc> value(xmlNodeGetContent(field),xmlFree);
+            if (value) return reinterpret_cast<char*>(value.get());
+        }
+        return {};
+    };
+    int count=0;
+    for (auto node=root->children;node;node=node->next) {
+        if (node->type!=XML_ELEMENT_NODE) continue;
+        auto id=text(node,"Id");
+        auto key="@acl/"+id+'\0';
+        if (!xmlStrEqual(node->name,BAD_CAST "SignedIdentifier") || ++count>5 || id.empty() || id.size()>64 ||
+            row.fields.contains(key)) throw http_error{400,"InvalidXmlDocument"};
+        row.fields[key]=id;
+        for (auto entry=node->children;entry;entry=entry->next) {
+            if (!xmlStrEqual(entry->name,BAD_CAST "AccessPolicy")) continue;
+            auto perms=text(entry,"Permission");
+            if (perms.find_first_not_of(allowed)!=string::npos) throw http_error{400,"InvalidXmlDocument"};
+            row.fields[key+"sp"]=perms;
+            row.fields[key+"st"]=text(entry,"Start");
+            row.fields[key+"se"]=text(entry,"Expiry");
+        }
+    }
+    row.fields["@acl"]=body;
+}
+
 static bool matches(string_view list,string_view value) {
     while (!list.empty()) {
         auto comma=list.find(',');

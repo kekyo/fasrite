@@ -527,6 +527,10 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
         } else if (comp=="pagelist") {
             co_await out.reply(200,page_ranges(*current),ctx.common+"Content-Type: application/xml\r\n"+
                 "x-ms-blob-content-length: "+std::to_string(current->size)+"\r\n");
+        } else if (directory && comp=="acl") {
+            auto content=get(current->fields,"@acl");
+            if (content.empty()) content="<SignedIdentifiers/>";
+            co_await out.reply(200,content,ctx.common+fields(*current)+"Content-Type: application/xml\r\n");
         } else if (directory || comp=="metadata") {
             co_await out.reply(200,{},ctx.common+fields(*current));
         } else if (comp.empty()) {
@@ -593,6 +597,20 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
         if (get(current->fields,"x-ms-blob-sealed")=="true") throw http_error{409,"BlobAlreadySealed"};
         auto row=*current;
         row.fields["x-ms-blob-sealed"]="true";
+        stamp(row);
+        extra=update_headers(row);
+        batch[key]=std::move(row);
+        status=200;
+    }
+    else if (directory && comp=="acl") {
+        if (!current) throw http_error{404,"ContainerNotFound"};
+        conditions(req,current,false);
+        auto row=*current;
+        set_acl(row,control,"racwdxyltfmeiop");
+        auto access=req.get("x-ms-blob-public-access");
+        if (access.empty()) row.fields.erase("x-ms-blob-public-access");
+        else if (access=="blob" || access=="container") row.fields["x-ms-blob-public-access"]=access;
+        else throw http_error{400,"InvalidHeaderValue"};
         stamp(row);
         extra=update_headers(row);
         batch[key]=std::move(row);

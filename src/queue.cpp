@@ -26,29 +26,17 @@ static int64_t parameter(const context& ctx,string_view name,int64_t fallback,in
     return value;
 }
 
-static string parse_queue_xml(const string& body,bool acl) {
+static string parse_message(const string& body) {
     if (body.find("<!DOCTYPE")!=string::npos) throw http_error{400,"InvalidXmlDocument"};
     std::unique_ptr<xmlDoc,decltype(&xmlFreeDoc)> doc(
         xmlReadMemory(body.data(),body.size(),nullptr,"UTF-8",XML_PARSE_NONET|XML_PARSE_NOERROR|XML_PARSE_NOWARNING),xmlFreeDoc);
     auto root=doc?xmlDocGetRootElement(doc.get()):nullptr;
     if (!root || doc->intSubset || doc->extSubset ||
-        !xmlStrEqual(root->name,BAD_CAST (acl?"SignedIdentifiers":"QueueMessage")))
+        !xmlStrEqual(root->name,BAD_CAST "QueueMessage"))
         throw http_error{400,"InvalidXmlDocument"};
-    unsigned policies=0;
     for (auto node=root->children;node;node=node->next) {
         if (node->type!=XML_ELEMENT_NODE) continue;
-        if (acl) {
-            if (!xmlStrEqual(node->name,BAD_CAST "SignedIdentifier") || ++policies>5)
-                throw http_error{400,"InvalidXmlDocument"};
-            for (auto child=node->children;child;child=child->next) {
-                for (auto field=child->children;field;field=field->next) {
-                    if (!xmlStrEqual(field->name,BAD_CAST "Permission")) continue;
-                    std::unique_ptr<xmlChar,xmlFreeFunc> value(xmlNodeGetContent(field),xmlFree);
-                    if (!value || string_view(reinterpret_cast<char*>(value.get())).find_first_not_of("raup")!=string::npos)
-                        throw http_error{400,"InvalidXmlDocument"};
-                }
-            }
-        } else if (xmlStrEqual(node->name,BAD_CAST "MessageText")) {
+        if (xmlStrEqual(node->name,BAD_CAST "MessageText")) {
             std::unique_ptr<xmlChar,xmlFreeFunc> value(xmlNodeGetContent(node),xmlFree);
             if (!value) throw http_error{400,"InvalidXmlDocument"};
             string message(reinterpret_cast<char*>(value.get()));
@@ -56,7 +44,6 @@ static string parse_queue_xml(const string& body,bool acl) {
             return message;
         }
     }
-    if (acl) return body;
     throw http_error{400,"InvalidXmlDocument"};
 }
 
@@ -176,7 +163,7 @@ static promise<void> serve_queue(storage& store,queue_indexes& queues,const cont
     bool peek=get(ctx.query,"peekonly")=="true";
     record payload;
     if (enqueue || (update && !body.empty())) {
-        auto text=parse_queue_xml(body,false);
+        auto text=parse_message(body);
         co_await store.append(payload,text);
     }
     auto lock=std::move(co_await store.writer.lock());
@@ -201,7 +188,7 @@ static promise<void> serve_queue(storage& store,queue_indexes& queues,const cont
                 status=201;
             } else {
                 auto existing=row.fields;
-                existing.erase("@acl");
+                std::erase_if(existing,[](auto& f){return f.first.starts_with("@acl");});
                 if (existing!=candidate.fields) throw http_error{409,"QueueAlreadyExists"};
                 status=204;
             }
@@ -212,7 +199,7 @@ static promise<void> serve_queue(storage& store,queue_indexes& queues,const cont
         } else if (comp=="acl" && verb=="GET") {
             response=row.fields.contains("@acl")?row.fields.at("@acl"):"<SignedIdentifiers/>";
         } else if (comp=="acl" && verb=="PUT") {
-            row.fields["@acl"]=parse_queue_xml(body,true);
+            set_acl(row,body,"raup");
             batch[key]=std::move(row);
             status=204;
         } else if (comp=="metadata" && verb=="PUT") {

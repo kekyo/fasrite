@@ -239,7 +239,7 @@ static bool permitted_ip(string_view spec) {
     return parse(spec.substr(0,sep))<=0x7f000001 && parse(spec.substr(sep+1))>=0x7f000001;
 }
 
-static void check_sas(const context& ctx,string_view service) {
+static void check_sas(const context& ctx,string_view service,const storage& store) {
     const auto& q=ctx.query;
     auto query=[&](string_view name){return get(q,name);};
     auto version=query("sv");
@@ -248,7 +248,7 @@ static void check_sas(const context& ctx,string_view service) {
     auto kind=query("restype");
     auto comp=query("comp");
     bool account_sas=q.contains("ss");
-    if (version.empty() || permissions.empty() || !q.contains("se") || q.contains("si"))
+    if (version.empty() || (account_sas && q.contains("si")))
         throw http_error{403,"AuthenticationFailed"};
     string message;
     if (account_sas) {
@@ -287,8 +287,25 @@ static void check_sas(const context& ctx,string_view service) {
     }
     try { verify(query("sig"),sign(message)); }
     catch (const http_error&) {throw http_error{403,"AuthenticationFailed"};}
+    auto start=query("st"),end=query("se");
+    if (q.contains("si")) {
+        auto name=ctx.path.substr(0,ctx.path.find('/'));
+        auto key=service=="table"?"t/"+lower(query("tn")):(service=="queue"?"q/":"c/")+name;
+        auto found=store.rows.find(key);
+        auto prefix="@acl/"+query("si")+'\0';
+        if (found==store.rows.end() || !found->second.fields.contains(prefix)) throw http_error{403,"AuthenticationFailed"};
+        auto apply=[&](const string& field,string& target){
+            auto stored=get(found->second.fields,prefix+field);
+            if (stored.empty()) return;
+            if (!target.empty()) throw http_error{403,"AuthenticationFailed"};
+            target=stored;
+        };
+        apply("sp",permissions);
+        apply("st",start);
+        apply("se",end);
+    }
     const auto now=std::time(nullptr);
-    if (now>=sas_date(q.at("se")) || (q.contains("st") && now<sas_date(q.at("st"))))
+    if (permissions.empty() || end.empty() || now>=sas_date(end) || (!start.empty() && now<sas_date(start)))
         throw http_error{403,"AuthenticationFailed"};
     if (q.contains("sip") && !permitted_ip(query("sip"))) throw http_error{403,"AuthorizationSourceIPMismatch"};
     if (q.contains("spr") && query("spr")!="https,http" && !(ctx.req.encrypted && query("spr")=="https"))
@@ -372,10 +389,21 @@ static void check_bearer(string_view token,string_view service) {
     if (!valid_audience) throw http_error{403,"AuthenticationFailed","Invalid audience."};
 }
 
-void context::authenticate(string_view service) const {
+void context::authenticate(string_view service,const storage& store) const {
     if (duplicate_signature) throw http_error{403,"AuthenticationFailed"};
     auto actual=req.get("authorization");
-    if (actual.empty() && query.contains("sig")) return check_sas(*this,service);
+    if (actual.empty() && query.contains("sig")) return check_sas(*this,service,store);
+    if (actual.empty() && service=="blob" && (req.method=="GET" || req.method=="HEAD")) {
+        auto slash=path.find('/');
+        auto container=store.rows.find("c/"+path.substr(0,slash));
+        if (container!=store.rows.end()) {
+            auto level=get(container->second.fields,"x-ms-blob-public-access");
+            auto comp=get(query,"comp");
+            if (level=="container" && comp=="list" && get(query,"restype")=="container") return;
+            if ((level=="container" || (level=="blob" && slash!=string::npos)) &&
+                (comp.empty() || comp=="metadata" || comp=="blocklist" || comp=="pagelist")) return;
+        }
+    }
     if (req.encrypted && req.oauth && actual.starts_with("Bearer ")) {
         if (get(query,"comp")=="acl") throw http_error{403,"AuthenticationFailed"};
         return check_bearer(actual.substr(7),service);
@@ -384,7 +412,7 @@ void context::authenticate(string_view service) const {
     const string timestamp(date.empty() ? req.get("date") : date);
     std::tm tm{};
     auto end = strptime(timestamp.c_str(), "%a, %d %b %Y %H:%M:%S GMT", &tm);
-    if (!end || *end || std::abs(std::difftime(std::time(nullptr), timegm(&tm))) > 900)
+    if (!(service=="table" && timestamp.empty()) && (!end || *end || std::abs(std::difftime(std::time(nullptr), timegm(&tm))) > 900))
         throw http_error{403, "AuthenticationFailed"};
 
     string text = req.method + "\n";
@@ -437,7 +465,7 @@ handler azure_service(storage& store,std::function<promise<void>(const context&,
         context ctx(req,service);
         http_error failure{};
         try {
-            if (req.method!="OPTIONS") ctx.authenticate(service);
+            if (req.method!="OPTIONS") ctx.authenticate(service,store);
             if (co_await handle_control(store,ctx,in,out)) co_return;
             co_await operation(ctx, in, out);
             co_return;

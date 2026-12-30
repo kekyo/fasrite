@@ -239,6 +239,20 @@ static table_reply operate(const storage& store,const context& ctx,const string&
     validate_name(name);
     auto tab=store.rows.find("t/"+lower(name));
     if (tab==store.rows.end()) throw http_error{404,"TableNotFound"};
+    if (!group && get(ctx.query,"comp")=="acl") {
+        table_reply acl;
+        if (method=="PUT") {
+            auto row=tab->second;
+            set_acl(row,body,"raud");
+            batch[tab->first]=std::move(row);
+        } else if (method=="GET") {
+            acl.status=200;
+            acl.headers+="Content-Type: application/xml\r\n";
+            acl.body=get(tab->second.fields,"@acl");
+            if (acl.body.empty()) acl.body="<SignedIdentifiers/>";
+        } else throw http_error{405,"MethodNotAllowed"};
+        return acl;
+    }
     if (method=="GET" && group) throw http_error{400,"InvalidInput"};
     if (method=="GET" && args.empty()) return query(store,ctx,name);
     bool inserting=method=="POST";
