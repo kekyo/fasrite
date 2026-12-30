@@ -654,15 +654,15 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
         co_await out.reply(202,response,ctx.common+"Content-Type: multipart/mixed; boundary="+boundary+"\r\n");
         co_return;
     }
-    if (comp=="blobs" && read) {
-        if (!container.empty() && !store.rows.contains(container_key)) throw http_error{404,"ContainerNotFound"};
-        auto body=find_tags(store,container,ctx.query);
+    if (read && (comp=="blobs" || comp=="list")) {
+        // Take the listing after earlier queued mutations have committed. Disk
+        // synchronization can suspend a writer after it has accepted a request.
+        auto guard=std::move(co_await store.writer.lock());
+        if ((comp=="blobs"?!container.empty():directory) && !store.rows.contains(container_key))
+            throw http_error{404,"ContainerNotFound"};
+        auto body=comp=="blobs"?find_tags(store,container,ctx.query):list(store,ctx,directory?container:string{});
+        guard.release();
         co_await out.reply(200,body,ctx.common+"Content-Type: application/xml\r\n");
-        co_return;
-    }
-    if (comp=="list" && read) {
-        if (directory && !store.rows.contains(container_key)) throw http_error{404,"ContainerNotFound"};
-        co_await out.reply(200,list(store,ctx,directory?container:string{}),ctx.common+"Content-Type: application/xml\r\n");
         co_return;
     }
     if (read) {

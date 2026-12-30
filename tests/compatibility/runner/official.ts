@@ -226,7 +226,10 @@ for (const suite of inventory) {
         resolve('deps/azurite/node_modules/mocha/bin/mocha.js'),
         '--exit',
         '--timeout',
-        '30000',
+        // Pagination fixtures commit 5,002 separate writes before the first query.
+        String(
+          process.env.CASE_TIMEOUT_MS ?? (mode === 'file' ? 180000 : 30000)
+        ),
         '--grep',
         legacyTable
           ? '^(?!.*(?:both old and new guids|legacy out-of-range Edm\\.Int64))(?=.*(?:' +
@@ -243,7 +246,9 @@ for (const suite of inventory) {
         cwd: path,
         stdio: 'inherit',
         env,
-        timeout: Number(process.env.SUITE_TIMEOUT_MS ?? 180000),
+        timeout: Number(
+          process.env.SUITE_TIMEOUT_MS ?? (mode === 'file' ? 360000 : 180000)
+        ),
       }
     );
     const [code, signal] = await once(child, 'exit');
