@@ -50,7 +50,7 @@ bench-http: build/fasrite
 	node benchmarks/http.ts
 
 clean:
-	$(RM) $(OBJECTS) $(OBJECTS:.o=.d) build/fasrite build/batch-driver build/native-driver build/checksum build/fasrite-test build/storage-test.o build/storage-test.d $(WIN_OBJECTS) $(WIN_OBJECTS:.o=.d) build/windows/fasrite.exe
+	$(RM) build/get $(OBJECTS) $(OBJECTS:.o=.d) build/fasrite build/batch-driver build/native-driver build/checksum build/fasrite-test build/storage-test.o build/storage-test.d $(WIN_OBJECTS) $(WIN_OBJECTS:.o=.d) build/windows/fasrite.exe
 
 -include $(OBJECTS:.o=.d)
 
@@ -155,3 +155,11 @@ bench-compare: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 .PHONY: bench-writes
 bench-writes: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	MODE=file node benchmarks/writes.ts
+
+build/get: benchmarks/get.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -luring -pthread -o $@
+
+.PHONY: bench-get
+bench-get: build/get build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
+	node benchmarks/get.ts
