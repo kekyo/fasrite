@@ -1,6 +1,6 @@
 import { test, expect } from 'vitest';
 import { launchServer, startConfiguredServerAt } from '../server.ts';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
@@ -101,6 +101,55 @@ test('separate accounts retain independent copies after deletion and restart', a
     ).toBe('one');
   } finally {
     await server.stop();
+    await rm(path, { recursive: true, force: true });
+  }
+});
+
+test('account versioning settings survive restart independently', async () => {
+  const path = await mkdtemp('build/version-config-');
+  const names = [account, 'testaccount1', 'prodaccount1'];
+  const start = () =>
+    startConfiguredServerAt(
+      0,
+      names.map((n) => n + ':' + key).join(';'),
+      '--location',
+      path,
+      '--accountConfigFilePath',
+      names.map((n) => n + ':' + path + '/' + n + '.json').join(',')
+    );
+  const configure = (name: string, isBlobVersioningEnabled: unknown) =>
+    writeFile(
+      path + '/' + name + '.json',
+      JSON.stringify({ isBlobVersioningEnabled })
+    );
+  try {
+    await Promise.all(names.map((name, i) => configure(name, i !== 0)));
+    for (const create of [true, false]) {
+      const server = await start();
+      try {
+        for (const [i, name] of names.entries()) {
+          const c = new blobSdk.BlobServiceClient(
+            'http://127.0.0.1:' + server.port + '/' + name,
+            new blobSdk.StorageSharedKeyCredential(name, key),
+            { retryOptions: { maxTries: 1 } }
+          ).getContainerClient('config');
+          const b = c.getBlockBlobClient('data');
+          if (create) {
+            await c.create();
+            await b.upload('one', 3);
+          }
+          expect(Boolean((await b.getProperties()).versionId)).toBe(i !== 0);
+          expect(Boolean((await b.upload('two', 3)).versionId)).toBe(i !== 0);
+        }
+      } finally {
+        await server.stop();
+      }
+    }
+    await configure(account, 'true');
+    await expect(start().then((server) => server.stop())).rejects.toThrow(
+      'Server startup failed'
+    );
+  } finally {
     await rm(path, { recursive: true, force: true });
   }
 });

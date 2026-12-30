@@ -396,7 +396,9 @@ if (nativeSuite?.endsWith('TokenAuthenticator.unit')) {
       validate: async () => {
         const result = invoke('oauthLevel', { level });
         if (!result.warning)
-          throw Error('Expected a rejected OAuth configuration');
+          throw Error(
+            'Valid OAuth levels require the HTTP authentication fixture'
+          );
         logger.warn(result.warning);
         return undefined;
       },
@@ -507,4 +509,31 @@ if (nativeSuite?.startsWith('table/unit/query.')) {
             },
       });
   }
+}
+
+if (nativeSuite === 'queue/unit/error.middleware') {
+  load('./dist/src/queue/generated/middleware/error.middleware.js').default = (
+    ctx: { contextID: string },
+    error: Error,
+    req: { getMethod(): string },
+    res: {
+      setStatusCode(code: number): void;
+      setHeader(k: string, v: string): void;
+      getBodyStream(): NodeJS.WritableStream;
+    },
+    next: () => void
+  ) => {
+    const result = invoke('queueError', {
+      id: ctx.contextID,
+      method: req.getMethod(),
+      message: error.message,
+    });
+    res.setStatusCode(result.status);
+    for (const line of result.headers.trimEnd().split('\r\n')) {
+      const colon = line.indexOf(':');
+      res.setHeader(line.slice(0, colon), line.slice(colon + 1).trim());
+    }
+    if (result.body) res.getBodyStream().write(result.body);
+    next();
+  };
 }

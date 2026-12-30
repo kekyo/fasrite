@@ -163,3 +163,42 @@ test('operation-specific transactional checksum headers match Azurite', async ()
     ];
   });
 });
+
+test('flat listing exposes staged blocks on request and decodes plus as space with a container SAS', async () => {
+  await compare('blob', async (port) => {
+    const c = blobSdk.BlobServiceClient.fromConnectionString(
+      connectionString(port)
+    ).getContainerClient('staged');
+    await c.create();
+    await c.getBlockBlobClient('staged').stageBlock('MQ==', 'abc', 3);
+    const listed = [];
+    for (const includeUncommitedBlobs of [false, true]) {
+      const names = [];
+      for await (const b of c.listBlobsFlat({ includeUncommitedBlobs }))
+        names.push(b.name);
+      listed.push(names);
+    }
+    await c.getBlockBlobClient('block blob/a').upload('', 0);
+    await c.getBlockBlobClient('block+blob/b').upload('', 0);
+    // A SAS lets us supply the original query bytes without SDK normalization.
+    const sas = await c.generateSasUrl({
+      permissions: blobSdk.ContainerSASPermissions.parse('l'),
+      expiresOn: new Date(Date.now() + 60000),
+    });
+    const response = await fetch(
+      sas + '&restype=container&comp=list&prefix=block+blob'
+    );
+    const body = await response.text();
+    const result = {
+      listed,
+      status: response.status,
+      names: Array.from(body.matchAll(/<Name>(.*?)<\/Name>/g), (m) => m[1]),
+    };
+    expect(result).toEqual({
+      listed: [[], ['staged']],
+      status: 200,
+      names: ['block blob/a'],
+    });
+    return result;
+  });
+});

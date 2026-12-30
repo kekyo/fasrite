@@ -214,6 +214,11 @@ static json invoke(const string& op,const json& args) {
         return tree;
     }
     if (op=="filterMatch") return compile_filter(args.at("query").get<string>()).matches(args.at("row"));
+    if (op=="queueError") {
+        auto response=queue_failure(args.at("method").get<string>(),args.at("id").get<string>(),
+            std::runtime_error(args.at("message").get<string>()));
+        return json{{"status",response.status},{"headers",response.headers},{"body",response.body}};
+    }
     if (op=="headers") {
         auto result=json::object();
         for (auto name:{"ifMatch","ifNoneMatch"}) {

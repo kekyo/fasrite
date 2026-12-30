@@ -11,18 +11,49 @@ const revision = execFileSync('git', ['rev-parse', 'HEAD'], {
   encoding: 'utf8',
 }).trim();
 const results = [];
-const upstream = 'tests/blob/apis/blob.test.ts';
-const declarations = (await readFile('deps/azurite/' + upstream, 'utf8')).split(
-  '\n'
-);
-for (const [line, phase] of [
-  [472, 'during'],
-  [514, 'before'],
-] as const) {
-  if (!declarations[line - 1]?.includes('disconnects ' + phase + ' '))
-    throw Error('Mismatched disconnect case: ' + phase + ' at line ' + line);
-  const file = 'tests/native/transfer.test.ts';
-  const title = 'drains file reads on disconnect ' + phase + ' download';
+const mappings: [string, number, string, string, string][] = [
+  ...([472, 514] as const).map(
+    (line): [string, number, string, string, string] => {
+      const phase = line === 472 ? 'during' : 'before';
+      return [
+        'blob/apis/blob',
+        line,
+        'disconnects ' + phase + ' ',
+        'transfer',
+        'drains file reads on disconnect ' + phase + ' download',
+      ];
+    }
+  ),
+  [
+    'blob/startupErrorRecovery',
+    128,
+    'GC startup errors',
+    'durability',
+    'blob refuses corrupt metadata and reopens the restored journal',
+  ],
+  [
+    'queue/startupErrorRecovery',
+    89,
+    'GC startup errors',
+    'durability',
+    'queue refuses corrupt metadata and reopens the restored journal',
+  ],
+  [
+    'common/LokiAccountModelStore',
+    402,
+    'multiple accounts with different configurations',
+    'combined',
+    'account versioning settings survive restart independently',
+  ],
+];
+for (const [suite, line, fragment, native, title] of mappings) {
+  const upstream = 'tests/' + suite + '.test.ts';
+  const declaration = (
+    await readFile('deps/azurite/' + upstream, 'utf8')
+  ).split('\n')[line - 1];
+  if (!declaration?.includes(fragment))
+    throw Error('Mismatched ported case at ' + upstream + ' line ' + line);
+  const file = 'tests/native/' + native + '.test.ts';
   const actual = report.testResults
     .find((test) => test.name.endsWith('/' + file))
     ?.assertionResults.find((test) => test.title === title);

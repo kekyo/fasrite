@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { startServer } from '../server.ts';
 import {
@@ -157,3 +157,80 @@ for (const durability of ['strict', 'group'])
         }
       }
     );
+
+for (const service of ['blob', 'queue']) {
+  test(
+    service + ' refuses corrupt metadata and reopens the restored journal',
+    async () => {
+      const root = await mkdtemp('build/recovery-');
+      const start = () => startServer('--service', service, '--location', root);
+      let server = await start();
+      const journal = root + '/' + service + '/metadata.journal';
+      try {
+        if (service === 'blob') {
+          const client = container(server.port);
+          await client.create();
+          await client.getBlockBlobClient('saved').upload('prior', 5);
+        } else {
+          const client = queues(server.port).getQueueClient('saved');
+          await client.create();
+          await client.sendMessage('prior');
+        }
+        await server.stop();
+        const data = await readFile(journal);
+        const corrupt = Buffer.from(data);
+        corrupt[corrupt.length - 10] ^= 1;
+        await writeFile(journal, corrupt);
+        await expect(start().then((s) => s.stop())).rejects.toThrow(
+          'Server startup failed'
+        );
+        expect((await readFile(journal)).equals(corrupt)).toBe(true);
+        await writeFile(journal, data);
+        server = await start();
+        if (service === 'blob')
+          expect(
+            (
+              await container(server.port)
+                .getBlockBlobClient('saved')
+                .downloadToBuffer()
+            ).toString()
+          ).toBe('prior');
+        else
+          expect(
+            (await queues(server.port).getQueueClient('saved').peekMessages())
+              .peekedMessageItems[0].messageText
+          ).toBe('prior');
+      } finally {
+        await server.stop();
+        await rm(root, { recursive: true, force: true });
+      }
+    }
+  );
+}
+
+test.skipIf(process.env.FASRITE_WINE === '1')(
+  'unexpected Queue write errors return a sanitized service error',
+  async () => {
+    const root = await mkdtemp('build/queue-error-');
+    const start = () => startServer('--service', 'queue', '--location', root);
+    let server = await start();
+    try {
+      await queues(server.port).getQueueClient('saved').create();
+      await server.stop();
+      process.env.FASRITE_BINARY = resolve('build/fasrite-test');
+      process.env.FASRITE_FAIL_AT = 'journal-write';
+      try {
+        server = await start();
+      } finally {
+        delete process.env.FASRITE_BINARY;
+        delete process.env.FASRITE_FAIL_AT;
+      }
+      await expect(
+        queues(server.port).getQueueClient('saved').sendMessage('hello')
+      ).rejects.toMatchObject({ statusCode: 500, code: 'InternalError' });
+    } finally {
+      await server.stop();
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+);

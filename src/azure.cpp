@@ -223,6 +223,21 @@ string request_account(const http_request& req) {
     return name;
 }
 
+static string service_headers(string_view service,const string& id) {
+    return "Date: " + http_date() + "\r\nx-ms-version: " + (service=="blob"?"2026-10-06":"2026-06-06") + "\r\nx-ms-request-id: " + id + "\r\n";
+}
+
+error_response queue_failure(string_view method,const string& id,const std::exception&) {
+    // Unexpected errors can contain private file paths. Keep diagnostics off the wire.
+    error_response result{500,service_headers("queue",id)+"x-ms-error-code: InternalError\r\n",{}};
+    if (method!="HEAD") {
+        result.headers+="Content-Type: application/xml\r\n";
+        result.body="<Error><Code>InternalError</Code><Message>The server encountered an internal error.\nRequestId:"
+            +xml(id)+"\nTime:"+iso_date()+"</Message></Error>";
+    }
+    return result;
+}
+
 context::context(const http_request& request,string_view service) : req(request), account(request_account(request)), id(identifier()) {
     if (!accounts().contains(account)) throw http_error{404,"ResourceNotFound"};
     string_view target(req.target);
@@ -257,7 +272,7 @@ context::context(const http_request& request,string_view service) : req(request)
             target.remove_prefix(end+1);
         }
     }
-    common = "Date: " + http_date() + "\r\nx-ms-version: " + (service=="blob"?"2026-10-06":"2026-06-06") + "\r\nx-ms-request-id: " + id + "\r\n";
+    common=service_headers(service,id);
     auto client = req.get("x-ms-client-request-id");
     if (!client.empty()) common += "x-ms-client-request-id: " + string(client) + "\r\n";
 }
@@ -318,7 +333,7 @@ static bool permitted_ip(string_view spec) {
 }
 
 bool basic_oauth(string_view level) {
-    if (level!="basic") throw std::invalid_argument("Unknown OAuth level");
+    if (lower(level)!="basic") throw std::invalid_argument("Unknown OAuth level");
     return true;
 }
 
@@ -620,6 +635,7 @@ handler azure_service(storage& store,std::function<promise<void>(const context&,
                                               response_writer& out) -> promise<void> {
         std::optional<context> parsed;
         http_error failure{};
+        std::optional<error_response> internal;
         try {
             auto& ctx=parsed.emplace(req,service);
             auto version=req.get("x-ms-version");
@@ -638,6 +654,13 @@ handler azure_service(storage& store,std::function<promise<void>(const context&,
             co_return;
         } catch (const http_error& error) {
             failure = error;
+        } catch (const std::exception& error) {
+            if (service!="queue" || !parsed) throw;
+            internal.emplace(queue_failure(req.method,parsed->id,error));
+        }
+        if (internal) {
+            co_await out.reply(internal->status,internal->body,internal->headers);
+            co_return;
         }
         if (!parsed) {
             auto body="<Error><Code>"+failure.code+"</Code><Message>"+failure.code+"</Message></Error>";

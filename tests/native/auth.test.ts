@@ -68,7 +68,7 @@ test('TLS with a local trust anchor and opt-in emulator OAuth validates token cl
     '--key',
     key,
     '--oauth',
-    'basic'
+    'BASIC'
   );
   try {
     const put = async (aud: string) => {

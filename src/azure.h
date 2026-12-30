@@ -7,6 +7,20 @@
 #endif
 
 namespace fasrite {
+/// Protocol response for an unexpected service failure.
+struct error_response {
+    int status; ///< HTTP status code.
+    string headers; ///< CRLF-terminated fields.
+    string body; ///< Optional error description.
+};
+
+/// Convert unexpected Queue errors without exposing diagnostic text.
+/// @param method HTTP method.
+/// @param id Service-generated request identifier.
+/// @param error Unexpected exception.
+/// @return Sanitized response.
+error_response queue_failure(string_view method,const string& id,const std::exception& error);
+
 /// Parse the emulator OAuth setting without exposing invalid input in diagnostics.
 /// @param level Command-line level.
 /// @return True for basic authentication. Throws for unknown settings.
