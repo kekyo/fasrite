@@ -105,6 +105,91 @@ test('separate accounts retain independent copies after deletion and restart', a
   }
 });
 
+test('copy hashes a pinned payload once and never trusts writable properties', async () => {
+  const path = await mkdtemp(resolve('build', 'digest-'));
+  const server = await startConfiguredServerAt(
+    0,
+    account + ':' + key + ';another:' + key,
+    '--metrics',
+    '--location',
+    path
+  );
+  const host = 'http://127.0.0.1:' + server.port;
+  const sample = async () => (await fetch(host + '/__fasrite/metrics')).json();
+  const client = (name: string) =>
+    new blobSdk.BlobServiceClient(
+      host + '/' + name,
+      new blobSdk.StorageSharedKeyCredential(name, key)
+    ).getContainerClient('payload');
+  try {
+    const a = client(account),
+      b = client('another');
+    await a.create();
+    await b.create();
+    const data = Buffer.alloc(512 * 1024 + 13, 42);
+    const source = a.getBlockBlobClient('from');
+    const destination = b.getBlockBlobClient('to');
+    const expiresOn = new Date(Date.now() + 60_000);
+    const signed = (blob: typeof source, permission: string) =>
+      blob.generateSasUrl({
+        permissions: blobSdk.BlobSASPermissions.parse(permission),
+        expiresOn,
+      });
+    await source.upload(data, data.length);
+    const put = async (
+      from: string,
+      to: string,
+      headers: Record<string, string> = {}
+    ) => {
+      const r = await fetch(to, {
+        method: 'PUT',
+        headers: {
+          'x-ms-version': '2023-11-03',
+          'x-ms-copy-source': from,
+          'x-ms-blob-type': 'BlockBlob',
+          ...headers,
+        },
+      });
+      await r.arrayBuffer();
+      return r;
+    };
+    const from = await signed(source, 'r');
+    const to = await signed(destination, 'cw');
+    await sample();
+    const first = await put(from, to);
+    expect(first.status).toBe(201);
+    expect((await sample()).fileRead.bytes).toBe(data.length);
+    const md5 = first.headers.get('content-md5')!;
+    const crc = first.headers.get('x-ms-content-crc64');
+    await destination.setHTTPHeaders({ blobContentMD5: Buffer.alloc(16) });
+    const local = await signed(destination, 'r');
+    const out = b.getBlockBlobClient('clone');
+    const clone = await signed(out, 'cw');
+    await sample();
+    const second = await put(local, clone, { 'x-ms-source-content-md5': md5 });
+    expect(second.status).toBe(201);
+    expect(second.headers.get('content-md5')).toBe(md5);
+    expect(second.headers.get('x-ms-content-crc64')).toBe(crc);
+    expect((await sample()).fileRead.bytes).toBe(0);
+    expect(
+      (
+        await put(local, clone, {
+          'x-ms-source-content-md5': md5,
+          'x-ms-source-range': 'bytes=1-65536',
+        })
+      ).status
+    ).toBe(400);
+    await destination.upload('new', 3);
+    expect(
+      (await put(local, clone, { 'x-ms-source-content-md5': md5 })).status
+    ).toBe(400);
+    expect(await out.downloadToBuffer()).toEqual(data);
+  } finally {
+    await server.stop();
+    await rm(path, { recursive: true, force: true });
+  }
+});
+
 test('account versioning settings survive restart independently', async () => {
   const path = await mkdtemp('build/version-config-');
   const names = [account, 'testaccount1', 'prodaccount1'];

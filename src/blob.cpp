@@ -65,11 +65,20 @@ class checksums {
     std::unique_ptr<EVP_MD_CTX,decltype(&EVP_MD_CTX_free)> md;
     bool compute_crc;
     uint64_t crc=0;
+    string verified_md5,verified_crc;
 public:
     checksums(bool need_md5,bool need_crc)
         : md(need_md5?EVP_MD_CTX_new():nullptr,EVP_MD_CTX_free), compute_crc(need_crc) {
         if (need_md5 && (!md || !EVP_DigestInit_ex2(md.get(),EVP_md5(),nullptr))) throw std::runtime_error("MD5 unavailable");
     }
+    // Only digests computed from the immutable full body can replace a read.
+    // Content-MD5 is a writable Blob property and may have any value.
+    void reuse(const record& source) {
+        if (get(source.fields,"x-ms-blob-type")!="BlockBlob") return;
+        if (md && !(verified_md5=get(source.fields,"@body-md5")).empty()) md.reset();
+        if (compute_crc && !(verified_crc=get(source.fields,"@body-crc")).empty()) compute_crc=false;
+    }
+    bool required() const { return md || compute_crc; }
     void add(string_view bytes) {
         metrics::timer elapsed(metrics::hash);
         if (md) {
@@ -85,7 +94,8 @@ public:
         elapsed.finish(bytes.size());
     }
     std::pair<string,string> finish(const expected_checksums& expected) {
-        string hash,encoded_crc;
+        auto hash=std::move(verified_md5);
+        auto encoded_crc=std::move(verified_crc);
         if (md) {
             unsigned char digest[EVP_MAX_MD_SIZE];
             unsigned int size=0;
@@ -110,10 +120,13 @@ std::pair<string,string> blob_checksums(const http_request& req,const std::vecto
     return hash.finish(expected);
 }
 
+static promise<record> local_copy(storage& destination,const context& ctx,checksums* hash);
+
 // A digest may be needed for validation even when it must not be echoed.
 // Keep transactional headers separate from the persisted Blob properties.
-static promise<string> transfer(storage& store,const http_request& req,body_reader& in,
+static promise<string> transfer(storage& store,const context& ctx,body_reader& in,
                                 record& row,string_view comp,bool copy,const expected_checksums& expected) {
+    const auto& req=ctx.req;
     bool supplied_md5=!expected.md5.empty();
     bool clear=comp=="page" && req.get("x-ms-page-write")=="clear";
     auto version=req.get("x-ms-version");
@@ -123,15 +136,20 @@ static promise<string> transfer(storage& store,const http_request& req,body_read
         comp=="block" ? !supplied_md5 : !clear;
     checksums hash(echo_md5 || supplied_md5,echo_crc || !expected.crc.empty());
     if (copy) {
-        response_writer consumer{{},[&](string_view bytes)->promise<void>{hash.add(bytes);co_return;}};
-        co_await store.send(row,consumer);
+        row=co_await local_copy(store,ctx,&hash);
     } else {
         metrics::timer uploading(metrics::upload);
         co_await store.upload(row,in,comp.empty(),[&](string_view part) { hash.add(part); });
         uploading.finish(row.size);
     }
     auto [md5,crc]=hash.finish(expected);
-    if (comp.empty()) row.fields["Content-MD5"]=md5;
+    if (comp.empty()) {
+        row.fields["Content-MD5"]=md5;
+        if (req.get("x-ms-blob-type")=="BlockBlob") {
+            row.fields["@body-md5"]=md5;
+            if (!crc.empty()) row.fields["@body-crc"]=crc;
+        }
+    }
     string result;
     if (echo_md5) result="Content-MD5: "+md5+"\r\n";
     if (echo_crc) result+="x-ms-content-crc64: "+crc+"\r\n";
@@ -600,7 +618,7 @@ bool valid_version(const string& version) {
 
 // Pin a local source. Never fetch a URL supplied by the request or resolve
 // its host on the network.
-static promise<record> local_copy(storage& destination,const context& ctx) {
+static promise<record> local_copy(storage& destination,const context& ctx,checksums* hash) {
     auto source=ctx.req.get("x-ms-copy-source");
     auto scheme=source.find("://");
     if (scheme==string_view::npos) throw http_error{400,"InvalidHeaderValue"};
@@ -675,17 +693,28 @@ static promise<record> local_copy(storage& destination,const context& ctx) {
         result.chunks=slice(result,start,n);
         result.size=n;
         result.fields.erase("Content-MD5");
+        result.fields.erase("@body-md5");
+        result.fields.erase("@body-crc");
     }
     for (auto name: {"@lease","@duration","@until","@snapshot","x-ms-lease-duration","x-ms-version-id","x-ms-is-current-version"})
         result.fields.erase(name);
+    if (hash) hash->reuse(result);
+    const bool compute=hash && hash->required();
     if (cross_account) {
         // Extent offsets belong to one account. Stream pinned bytes into the
         // destination's private allocations before any metadata is published.
         record copied;
         copied.fields=std::move(result.fields);
-        response_writer consumer{{},[&](string_view bytes){return destination.append(copied,bytes);}};
+        response_writer consumer{{},[&](string_view bytes){
+            if (compute) hash->add(bytes);
+            return destination.append(copied,bytes);
+        }};
         co_await store.send(result,consumer);
         co_return copied;
+    }
+    if (compute) {
+        response_writer consumer{{},[&](string_view bytes)->promise<void>{hash->add(bytes);co_return;}};
+        co_await store.send(result,consumer);
     }
     co_return result;
 }
@@ -734,12 +763,12 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
             throw http_error{400,"BothUserTagsAndSourceTagsCopyPresentException"};
         if (!(co_await in.next()).empty()) throw http_error{400,"InvalidHeaderValue"};
         expected_checksums expected(req,true,comp);
-        payload=co_await local_copy(store,ctx);
         if (writing || !req.get("x-ms-source-content-md5").empty() || !req.get("x-ms-source-content-crc64").empty())
-            integrity=co_await transfer(store,req,in,payload,comp,true,expected);
+            integrity=co_await transfer(store,ctx,in,payload,comp,true,expected);
+        else payload=co_await local_copy(store,ctx,nullptr);
     } else if (writing) {
         expected_checksums expected(req,false,comp);
-        integrity=co_await transfer(store,req,in,payload,comp,false,expected);
+        integrity=co_await transfer(store,ctx,in,payload,comp,false,expected);
     } else control=co_await read_text(in);
 
     if (comp=="batch" && req.method=="POST") {
@@ -1025,6 +1054,10 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
             if (!copying || !type.empty()) {
                 content_properties(req,row,copying && req.get("x-ms-copy-source-blob-properties")!="false");
                 row.fields["x-ms-blob-type"]=type;
+                if (type!="BlockBlob") {
+                    row.fields.erase("@body-md5");
+                    row.fields.erase("@body-crc");
+                }
             }
             if (copying && !type.empty()) {
                 extra=integrity;

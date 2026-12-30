@@ -206,8 +206,22 @@ test('Put Blob From URL checks all digest shapes but compares the highest priori
         response.headers.get('x-ms-content-crc64'),
       ];
     };
+    const first = await put({});
+    const stored = async () =>
+      Buffer.from((await target.getProperties()).contentMD5 ?? []).toString(
+        'base64'
+      );
+    await source.upload('different', 9);
+    const rejected = await put({ 'x-ms-source-content-md5': md5 });
+    const preserved = [
+      (await target.downloadToBuffer()).toString(),
+      await stored(),
+    ];
+    await source.upload('123456789', 9);
     return [
-      await put({}),
+      first,
+      rejected,
+      preserved,
       await put({ 'x-ms-source-content-md5': md5, 'content-md5': other }),
       await put({ 'x-ms-source-content-md5': other, 'content-md5': md5 }),
       await put({ 'x-ms-source-content-md5': md5, 'content-md5': 'YQ==' }),
