@@ -30,6 +30,12 @@ std::string sample() {
     emit("dataSync",data_sync);
     emit("journalSync",journal_sync);
     emit("transactions",transactions);
+    emit("checkpointStart",snapshot_start);
+    emit("checkpointEncode",snapshot_encode);
+    emit("checkpointCrc",snapshot_crc);
+    emit("checkpointWrite",snapshot_write);
+    emit("checkpointSync",snapshot_sync);
+    emit("checkpointPublish",snapshot_publish);
     emit("checkpoint",snapshot);
     return result+"}";
 }

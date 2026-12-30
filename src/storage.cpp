@@ -145,6 +145,7 @@ void storage::replay(string_view bytes, bool snapshot) {
         if (!snapshot && seq != sequence + 1) throw std::runtime_error("Missing transaction");
         sequence = seq;
         while (!payload.empty()) {
+            const auto before=payload.size();
             auto key = read_field(payload);
             if (!read_number(payload)) {
                 rows.erase(key);
@@ -174,6 +175,7 @@ void storage::replay(string_view bytes, bool snapshot) {
                 }
             }
             if (remaining) throw std::runtime_error("Incomplete payload");
+            row.encoded_size=before-payload.size();
             rows.insert_or_assign(std::move(key), std::move(row));
         }
     }
@@ -220,9 +222,9 @@ static promise<string> load(string path,size_t limit=SIZE_MAX) {
     co_return content;
 }
 
-static promise<void> save(HANDLE file,string content,uint64_t& offset,bool log=false) {
+static promise<void> save(HANDLE file,string content,uint64_t& offset,bool log=false,bool sync=true) {
     if (log) failure_point("journal-write");
-    metrics::timer writing(metrics::metadata_write);
+    metrics::timer writing(log?metrics::metadata_write:metrics::snapshot_write);
     auto bytes=std::as_bytes(std::span(content));
     while (!bytes.empty()) {
         auto n=co_await cardio::win32::write(file,bytes.first(std::min<size_t>(bytes.size(),1<<20)),offset);
@@ -231,10 +233,11 @@ static promise<void> save(HANDLE file,string content,uint64_t& offset,bool log=f
         bytes=bytes.subspan(n);
     }
     writing.finish(content.size());
+    if (!sync) co_return;
     if (log) failure_point("journal-sync");
-    metrics::timer elapsed(metrics::journal_sync);
+    metrics::timer elapsed(log?metrics::journal_sync:metrics::snapshot_sync);
     checked_file(FlushFileBuffers(file));
-    if (log) elapsed.finish();
+    elapsed.finish();
 }
 
 storage::~storage() {
@@ -277,9 +280,9 @@ static promise<string> load(io_engine& io, string path,size_t limit=SIZE_MAX) {
     co_return content;
 }
 
-static promise<void> save(io_engine& io, int fd, string content,bool log=false) {
+static promise<void> save(io_engine& io, int fd, string content,bool log=false,bool sync=true) {
     if (log) failure_point("journal-write");
-    metrics::timer writing(metrics::metadata_write);
+    metrics::timer writing(log?metrics::metadata_write:metrics::snapshot_write);
     auto bytes = std::as_bytes(std::span(content));
     while (!bytes.empty()) {
         auto n = co_await fs::write(io, fd, bytes.first(std::min<size_t>(bytes.size(), 1<<20)));
@@ -287,10 +290,11 @@ static promise<void> save(io_engine& io, int fd, string content,bool log=false) 
         bytes = bytes.subspan(n);
     }
     writing.finish(content.size());
+    if (!sync) co_return;
     if (log) failure_point("journal-sync");
-    metrics::timer elapsed(metrics::journal_sync);
+    metrics::timer elapsed(log?metrics::journal_sync:metrics::snapshot_sync);
     co_await fs::fsync(io,fd);
-    if (log) elapsed.finish();
+    elapsed.finish();
 }
 
 storage::~storage() {
@@ -356,6 +360,7 @@ promise<void> storage::restore(string root, string service) {
     if (first(other)<first(log)) log.swap(other);
     replay(log, false);
     replay(other, false);
+    for (const auto& [key,row]:rows) index_bytes+=row.encoded_size;
     restore_ranges();
     failure_point("startup");
     co_await checkpoint(false);
@@ -395,6 +400,10 @@ promise<void> storage::rotate() {
         co_await checkpoint(true);
         cut_power("published");
         co_await reset_spare();
+#ifdef FASRITE_TEST
+        if (auto phase=std::getenv("FASRITE_TRACE_STREAM"); phase && string_view(phase)=="slice")
+            std::cout<<"retired"<<std::endl;
+#endif
         cut_power("retired");
     } catch (...) {
         failed=true;
@@ -402,37 +411,97 @@ promise<void> storage::rotate() {
     }
 }
 
+// Resume from a key, never from an iterator across a suspension. A missing
+// original marks a later insert. Replacements and deletions retain old pins.
+bool storage::encode_piece(string& block) {
+    auto& [cursor,originals]=*freezing;
+    auto live=cursor?rows.upper_bound(*cursor):rows.begin();
+    while (live!=rows.end() || !originals.empty()) {
+        auto old=originals.begin();
+        if (old!=originals.end() && (live==rows.end() || old->first<=live->first)) {
+            if (live!=rows.end() && old->first==live->first) ++live;
+            if (old->second) encode(block,old->first,&*old->second);
+            cursor=old->first;
+            originals.erase(old);
+        } else {
+            encode(block,live->first,&live->second);
+            cursor=live->first;
+            ++live;
+        }
+        if (block.size()>=256*1024) break;
+    }
+    return live==rows.end() && originals.empty();
+}
+
+#ifdef FASRITE_TEST
+static promise<void> stream_event(io_engine& io,string_view event);
+#endif
+
 promise<void> storage::checkpoint(bool rotating) {
     metrics::timer elapsed(metrics::snapshot);
-    string payload;
-    for (auto& [key,row] : rows) encode(payload,key,&row);
-    // Capture the sequence and all metadata before the first suspension.
-    // Later commits may now append to the other journal.
-    auto frozen=frame(sequence,std::move(payload));
-    const auto size=frozen.size();
-    const auto next = directory + "metadata.next";
+    if (metrics::enabled) ++metrics::snapshot_start.calls;
+    // The size maintained at commit time lets us stream the original single
+    // frame, including the checksum, without copying a second full snapshot.
+    const auto size=index_bytes+32;
+    freezing.emplace();
+    string block;
+    number(block,index_bytes);
+    number(block,~index_bytes);
+    number(block,sequence);
+    uint64_t crc=0,written=0;
+    const auto next=directory+"metadata.next";
 #ifdef _WIN32
     {
         local_file file(open_file(next,CREATE_ALWAYS));
         uint64_t offset=0;
-        co_await save(file.handle,std::move(frozen),offset);
-    }
-    if (rotating) cut_power("snapshot-ready");
-    checked_file(MoveFileExW(std::filesystem::path(next).c_str(),std::filesystem::path(directory+"metadata.snapshot").c_str(),
-        MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH));
 #else
-    auto fd = co_await fs::open(io,next,O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC,0600);
+    auto fd=co_await fs::open(io,next,O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC,0600);
     try {
-        co_await save(io,fd,std::move(frozen));
-    } catch (...) {
+#endif
+        for (;;) {
+            metrics::timer encoding(metrics::snapshot_encode);
+            auto last=encode_piece(block);
+            encoding.finish(block.size());
+            metrics::timer checksum(metrics::snapshot_crc);
+            crc=crc64(block,crc);
+            checksum.finish(block.size());
+            if (last) {
+                number(block,crc);
+                freezing.reset();
+            }
+            const auto block_size=block.size();
+            written+=block_size;
+#ifdef _WIN32
+            co_await save(file.handle,std::move(block),offset,false,last);
+#else
+            co_await save(io,fd,std::move(block),false,last);
+#endif
+            if (last) break;
+#ifdef FASRITE_TEST
+            if (rotating && std::getenv("FASRITE_TRACE_STREAM") && written==block_size)
+                co_await stream_event(io,"slice");
+#endif
+            block.clear();
+        }
+    }
+#ifndef _WIN32
+    catch (...) {
         ::close(fd);
         throw;
     }
     co_await fs::close(io,fd);
+#endif
+    if (written!=size) throw std::runtime_error("Inconsistent checkpoint length");
     if (rotating) cut_power("snapshot-ready");
+    metrics::timer publication(metrics::snapshot_publish);
+#ifdef _WIN32
+    checked_file(MoveFileExW(std::filesystem::path(next).c_str(),std::filesystem::path(directory+"metadata.snapshot").c_str(),
+        MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH));
+#else
     co_await fs::rename(io,next,directory+"metadata.snapshot");
     co_await fs::fsync(io,folder);
 #endif
+    publication.finish();
     elapsed.finish(size);
 }
 
@@ -799,7 +868,13 @@ promise<void> storage::drain() {
                 if (disk) {
                     string payload;
                     for (auto& [key,row]:batch) {
+                        if (auto old=rows.find(key);old!=rows.end()) index_bytes-=old->second.encoded_size;
+                        const auto before=payload.size();
                         encode(payload,key,row?&*row:nullptr);
+                        if (row) {
+                            row->encoded_size=payload.size()-before;
+                            index_bytes+=row->encoded_size;
+                        }
                         if (row) for (auto& part:row->chunks)
                             if (part.pin && part.pin->dirty) dirty.push_back(part.pin.get());
                     }
@@ -835,7 +910,14 @@ promise<void> storage::drain() {
 #endif
                 if (metrics::enabled) metrics::transactions.calls+=updates.size();
             }
-            for (auto& batch:updates) exchange_rows(*this,batch);
+            for (auto& batch:updates) {
+                exchange_rows(*this,batch);
+                if (freezing) {
+                    for (auto& [key,old]:batch)
+                        if (!freezing->cursor || key>*freezing->cursor)
+                            freezing->originals.try_emplace(key,std::move(old));
+                }
+            }
             uint64_t threshold=512;
 #ifdef FASRITE_TEST
             if (std::getenv("FASRITE_CUT_AT")) threshold=3;

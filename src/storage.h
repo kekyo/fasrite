@@ -26,6 +26,7 @@ struct record {
     properties fields; ///< Persisted service properties.
     std::vector<extent> chunks; ///< Payload in logical order.
     uint64_t size = 0; ///< Logical byte length.
+    uint64_t encoded_size = 0; ///< Framed payload contribution, including this key.
     std::shared_ptr<const table_value> decoded{}; ///< Typed Table data, rebuilt from the journal on restart.
 };
 
@@ -65,6 +66,14 @@ class storage {
     std::deque<transaction*> waiting;
     bool grouped=false, running=false, failed=false;
     promise<void> drain();
+    // Preserve only the first pre-commit value of keys ahead of the writer.
+    struct checkpoint_view {
+        std::optional<string> cursor;
+        changes originals;
+    };
+    uint64_t index_bytes=0;
+    std::optional<checkpoint_view> freezing;
+    bool encode_piece(string& block);
     promise<void> checkpoint(bool rotating);
     void replay(string_view bytes, bool snapshot);
 public:
