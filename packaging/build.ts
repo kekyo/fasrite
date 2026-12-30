@@ -4,7 +4,7 @@
 // https://github.com/kekyo/fasrite/
 //
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   cpSync,
   mkdirSync,
@@ -234,10 +234,34 @@ const image = (t: Target) => {
     'REVISION=' + revision,
     '-t',
     'localhost/fasrite:' + version + '-' + t.cpu,
-    '-t',
-    'localhost/fasrite:dev',
+    ...(builds.filter((b) => b.oci && b.formats.includes('image')).length === 1
+      ? ['-t', 'localhost/fasrite:dev']
+      : []),
     context
   );
+};
+
+const manifest = (images: Target[]) => {
+  const tag = 'localhost/fasrite:' + version;
+  if (spawnSync('podman', ['manifest', 'exists', tag]).status === 0)
+    run('podman', 'manifest', 'rm', tag);
+  run('podman', 'manifest', 'create', tag);
+  for (const t of images) {
+    const [os, arch, variant] = t.oci!.split('/');
+    run(
+      'podman',
+      'manifest',
+      'add',
+      '--os',
+      os,
+      '--arch',
+      arch,
+      ...(variant ? ['--variant', variant] : []),
+      tag,
+      'containers-storage:' + tag + '-' + t.cpu
+    );
+  }
+  run('podman', 'tag', tag, 'localhost/fasrite:dev');
 };
 
 const distDir = resolve('build/dist');
@@ -336,3 +360,4 @@ for (const t of builds) {
   if (format === 'deb') await deb(t);
 }
 if (format === 'npm') await pack(builds, version, distDir);
+if (format === 'image' && builds.length > 1) manifest(builds);

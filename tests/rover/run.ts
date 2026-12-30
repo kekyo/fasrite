@@ -140,6 +140,16 @@ const run = async () => {
           30000
         )
       );
+      if (process.env.DISTRIBUTIONS === '1') {
+        console.log(
+          await command(
+            'distributions',
+            node,
+            ['tests/rover/packages.ts'],
+            420000
+          )
+        );
+      }
       return await command(
         'windows',
         node,

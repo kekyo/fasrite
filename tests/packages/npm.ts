@@ -108,8 +108,11 @@ try {
   const [current = 'build/dist', previous] = process.argv.slice(2);
   publish(previous ?? current);
   await npm('i', 'fasrite');
+  // On Windows, cmd.exe searches cwd before PATH. Keep the x64 test
+  // runner's node.exe out of the search path for a 32-bit installation.
+  const invoke = { cwd: dir, encoding: 'utf8' } as const;
   const version = () =>
-    execFileSync(command, [...args, '--version'], { encoding: 'utf8' }).trim();
+    execFileSync(command, [...args, '--version'], invoke).trim();
   const first = version();
   if (previous) publish(current);
   await npm('update', 'fasrite');
@@ -137,10 +140,13 @@ try {
     );
   else await smoke(exe, dir);
   assert.match(
-    execFileSync(command, [...args, '--help'], { encoding: 'utf8' }),
+    execFileSync(command, [...args, '--help'], invoke),
     /Usage: fasrite/
   );
-  assert.equal(spawnSync(command, [...args, '--not-an-option']).status, 1);
+  assert.equal(
+    spawnSync(command, [...args, '--not-an-option'], invoke).status,
+    1
+  );
   await npm('uninstall', 'fasrite');
   assert(!existsSync(exe));
   assert(existsSync(join(dir, 'test data', 'blob')));
@@ -151,9 +157,7 @@ try {
     recursive: true,
     force: true,
   });
-  const missing = spawnSync(command, [...args, '--version'], {
-    encoding: 'utf8',
-  });
+  const missing = spawnSync(command, [...args, '--version'], invoke);
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /--include=optional/);
   await npm('uninstall', 'fasrite');
