@@ -108,6 +108,24 @@ static string read_field(string_view& src) {
 static constexpr uint64_t embedded=extent::hole-1;
 static constexpr size_t inline_limit=1024;
 
+// Count the actual owners, including data still pinned by a reader, checkpoint
+// or snapshot. All journal payload ownership stays on the I/O dispatcher.
+struct journal_body {
+    static inline size_t live=0;
+    string data;
+    size_t cost() const { return data.capacity()+sizeof(journal_body)+sizeof(extent); }
+    explicit journal_body(string bytes):data(std::move(bytes)) { live+=cost(); }
+    ~journal_body() { live-=cost(); }
+};
+
+static std::shared_ptr<const string> keep_body(string bytes) {
+    auto body=std::make_shared<journal_body>(std::move(bytes));
+    return {body,&body->data};
+}
+
+static constexpr size_t append_limit=64*1024;
+static constexpr size_t body_budget=64*1024*1024;
+
 static void encode_extent(string& payload,const extent& chunk) {
     number(payload,chunk.memory?embedded:chunk.offset);
     number(payload,chunk.size);
@@ -275,7 +293,7 @@ void storage::replay(string_view bytes,bool snapshot,bool delta) {
                 if (offset==embedded) {
                     if (!size || size>inline_limit || size>payload.size())
                         throw std::runtime_error("Invalid inline payload");
-                    row.chunks.push_back({std::make_shared<string>(payload.substr(0,size)),0,size});
+                    row.chunks.push_back({keep_body(string(payload.substr(0,size))),0,size});
                     payload.remove_prefix(size);
                 } else {
                     if (offset!=extent::hole && (offset>tail || size>tail-offset))
@@ -860,7 +878,7 @@ static void join(record& row,record& piece) {
 bool storage::embed(record& row,string& bytes) const {
     if (directory.empty() || bytes.size()>inline_limit) return false;
     row.size=bytes.size();
-    if (row.size) row.chunks.push_back({std::make_shared<string>(std::move(bytes)),0,row.size});
+    if (row.size) row.chunks.push_back({keep_body(std::move(bytes)),0,row.size});
     return true;
 }
 
@@ -1064,6 +1082,35 @@ promise<void> storage::send(const record& row,response_writer& out) {
     if (trace.count) trace.publish();
 }
 
+// Pack the inline bytes in one write. Larger intervening appends stay in
+// place. The caller journals the replacement only after syncing its pins.
+promise<void> storage::spill_append(record& row) {
+    string bytes;
+    bytes.reserve(row.chunks.inline_size());
+    for (size_t i=0;i<row.chunks.size();++i) {
+        const auto& part=row.chunks[i];
+        if (part.memory) bytes.append(*part.memory,part.offset,part.size);
+    }
+    record disk;
+    co_await append(disk,bytes);
+    cut_power("append-written");
+    extent_list packed;
+    uint64_t used=0;
+    for (size_t first=0;first<row.chunks.size();) {
+        const auto memory=bool(row.chunks[first].memory);
+        size_t end=first+1;
+        while (end<row.chunks.size() && bool(row.chunks[end].memory)==memory) ++end;
+        const auto offset=row.chunks.offset(first);
+        const auto size=row.chunks.offset(end)-offset;
+        if (memory) {
+            packed.append(disk.chunks.range(used,size));
+            used+=size;
+        } else packed.append(row.chunks.range(offset,size));
+        first=end;
+    }
+    row.chunks=std::move(packed);
+}
+
 // Swapping the same batch twice restores both the index and the batch.
 // No coroutine may suspend between staging and undo. Concurrent HTTP reads
 // always see the previously published state during journal and data I/O.
@@ -1142,6 +1189,7 @@ promise<void> storage::drain() {
             const size_t limit=grouped && disk?64:1;
             std::vector<changes> updates;
             std::vector<allocation*> dirty;
+            bool spilled=false;
             string log;
             const auto queued=waiting.size();
             const auto start=clock::now();
@@ -1170,6 +1218,20 @@ promise<void> storage::drain() {
                 }
                 if (batch.empty()) continue;
                 if (disk) {
+                    bool packed=false;
+                    if (tx->delta && batch.size()==1 && batch.begin()->first==tx->delta->key) {
+                        auto& row=*batch.begin()->second;
+                        const auto bytes=row.chunks.inline_size();
+                        if (bytes>append_limit || (bytes && journal_body::live>body_budget)) {
+                            // Even under group commit, reads during the extent write
+                            // must only observe the last synchronized generation.
+                            if (limit>1) for (auto it=updates.rbegin();it!=updates.rend();++it)
+                                exchange_rows(*this,*it);
+                            co_await spill_append(row);
+                            if (limit>1) for (auto& staged:updates) exchange_rows(*this,staged);
+                            packed=spilled=true;
+                        }
+                    }
                     string payload;
                     for (auto& [key,row]:batch) {
                         auto old=rows.find(key);
@@ -1185,7 +1247,7 @@ promise<void> storage::drain() {
                             const auto& base=old->second;
                             const auto d=tx->delta;
                             // The base includes earlier transactions staged in this group.
-                            const bool appending=d && d->base==&base && d->key==key &&
+                            const bool appending=!packed && d && d->base==&base && d->key==key &&
                                 base.size+d->bytes==row->size &&
                                 base.chunks.size()+d->extents==row->chunks.size();
                             retained=appending?base.chunks.size():row->chunks.shared_prefix(base.chunks);
@@ -1222,6 +1284,7 @@ promise<void> storage::drain() {
                     co_await fs::fsync(io,data);
 #endif
                     elapsed.finish();
+                    if (spilled) cut_power("append-synced");
                     for (auto pin:dirty) pin->dirty=false;
                 }
                 journal_count+=updates.size();
@@ -1233,6 +1296,7 @@ promise<void> storage::drain() {
                 co_await save(io,journal,std::move(log),true);
 #endif
                 sync_time=clock::now()-before_sync;
+                if (spilled) cut_power("append-committed");
                 if (metrics::enabled) metrics::transactions.calls+=updates.size();
             }
             for (auto& batch:updates) {

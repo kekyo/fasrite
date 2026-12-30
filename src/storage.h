@@ -158,6 +158,7 @@ class storage {
     std::deque<transaction*> waiting;
     bool grouped=false, running=false, failed=false;
     promise<void> drain();
+    promise<void> spill_append(record& row);
     // Preserve only the first pre-commit value of keys ahead of the writer.
     struct checkpoint_view {
         std::optional<string> cursor;

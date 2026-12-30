@@ -176,7 +176,8 @@ static promise<string> transfer(storage& store,const context& ctx,body_reader& i
         row=co_await local_copy(store,ctx,&hash);
     } else {
         metrics::timer uploading(metrics::upload);
-        co_await store.upload(row,in,comp.empty(),[&](string_view part) { return hash.submit(part,store.digests); });
+        co_await store.upload(row,in,comp.empty() || comp=="appendblock",
+            [&](string_view part) { return hash.submit(part,store.digests); });
         uploading.finish(row.size);
     }
     auto [md5,crc]=hash.finish(expected);
