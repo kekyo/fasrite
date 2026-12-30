@@ -83,6 +83,10 @@ export const unsupportedReason = (
   line: number,
   mode = process.env.FASRITE_MODE
 ): string | undefined => {
+  if (name === 'blob/startupErrorRecovery' && line !== 104)
+    return line === 128
+      ? 'Reads corrupted Loki metadata during JavaScript GC startup; native startup failure is verified separately'
+      : 'Requires concurrent Azurite GC initialization; fasrite rebuilds extent ownership during recovery';
   if (name === 'blob/memoryStore.unit' && line === 167)
     return 'Azurite global shared default is half of Node totalmem; fasrite has service-local stores';
   if (name === 'blob/fsStore') {

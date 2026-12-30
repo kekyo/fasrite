@@ -344,6 +344,7 @@ promise<void> storage::restore(string root, string service) {
     replay(log, false);
     replay(other, false);
     restore_ranges();
+    failure_point("startup");
     co_await checkpoint(false);
     alternate=true;
     co_await reset_spare();

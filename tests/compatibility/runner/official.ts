@@ -78,7 +78,12 @@ for (const suite of inventory) {
       'table/unit/serialization.unit',
       'table/unit/deserialization.unit',
     ].includes(name) && process.env.FASRITE_WINE !== '1';
-  const stateful = name === 'blob/versioning.lokidb' ? 'versions' : undefined;
+  const stateful =
+    name === 'blob/versioning.lokidb'
+      ? 'versions'
+      : name === 'blob/startupErrorRecovery'
+        ? 'restart'
+        : undefined;
   const restart = name === 'blob/upgradeRegression' && mode === 'file';
   const legacyTable =
     kind === 'table' && suite.declarations.some((x) => x.exclusion);
