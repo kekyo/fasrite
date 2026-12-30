@@ -18,7 +18,11 @@ import { distribution, option, report } from './results.ts';
 
 const split = process.env.SPLIT ?? 'none';
 const accounts = option('ACCOUNTS', 1, 1, 2);
-const cpus = process.env.CPUS?.split(',').map(Number) ?? [];
+const cpus = process.env.CPUS
+  ? process.env.CPUS.split(',').map((value) =>
+      value.trim() ? Number(value) : NaN
+    )
+  : [];
 if (
   !['none', 'service', 'account'].includes(split) ||
   (split === 'account' && accounts !== 2) ||
