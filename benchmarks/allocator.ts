@@ -30,6 +30,8 @@ import { measure } from './measure.ts';
 import { sample } from './suite.ts';
 
 const binary = testPath('fasrite');
+const linked = process.env.JEMALLOC_BINARY;
+const executable = (use: boolean) => (use && linked ? resolve(linked) : binary);
 const library = process.env.JEMALLOC ?? 'libjemalloc.so.2';
 const destination = process.env.BENCH_DIR ?? testPath('allocator');
 const serverCpu = process.env.SERVER_CPU;
@@ -57,12 +59,12 @@ const revision = execFileSync('git', ['rev-parse', 'HEAD'], {
 }).trim();
 const providers = [];
 for (const use of [false, true]) {
-  const proc = spawnSync(binary, ['--version'], {
+  const proc = spawnSync(executable(use), ['--version'], {
     env: {
       ...process.env,
       LD_DEBUG: 'bindings',
       LD_BIND_NOW: '1',
-      LD_PRELOAD: use ? library : undefined,
+      LD_PRELOAD: use && !linked ? library : undefined,
       MALLOC_CONF: use ? 'stats_print:true' : undefined,
     },
     encoding: 'utf8',
@@ -73,7 +75,7 @@ for (const use of [false, true]) {
     .split('\n')
     .filter(
       (line) =>
-        line.includes('binding file ' + binary + ' ') &&
+        line.includes('binding file ' + executable(use) + ' ') &&
         /symbol .(malloc|free)'/.test(line)
     );
   assert.equal(bindings.length, 2, 'Cannot verify malloc and free bindings');
@@ -98,6 +100,7 @@ await writeFile(
       requests,
       serverCpu,
       storage,
+      linked,
       primary: {
         idle: 'afterKiB',
         fragments: 'rps',
@@ -144,8 +147,8 @@ const start = async (use: boolean, mode: Mode, root: string) => {
     serverCpu ? 'taskset' : 'env',
     [
       ...(serverCpu ? ['-c', serverCpu, 'env'] : []),
-      ...(use ? ['LD_PRELOAD=' + library] : []),
-      binary,
+      ...(use && !linked ? ['LD_PRELOAD=' + library] : []),
+      executable(use),
       ...args,
     ],
     { stdio: ['ignore', 'pipe', 'inherit'], timeout: 180000 }

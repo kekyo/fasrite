@@ -37,6 +37,10 @@ fasrite --inMemoryPersistence --extentMemoryLimit 64 -d ./logs/debug.log --disab
 
 To build on Linux, initialize the Git submodules and install GCC, Make, pkg-config, Cppcheck and development packages for liburing, OpenSSL and libxml2. Run `make` to produce `build/fasrite`. The runtime requires io_uring.
 
+## Choosing a memory allocator
+
+Linux builds use the system allocator by default. If you repeatedly read and update highly fragmented blobs, install the [jemalloc](https://jemalloc.net/) development package and try `make ALLOCATOR=jemalloc`. The resulting `build/jemalloc/fasrite` can retain more memory after connections close. `make ALLOCATOR=system` builds the default `build/fasrite` separately.
+
 ---
 
 ## License

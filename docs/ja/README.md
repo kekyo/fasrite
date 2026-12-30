@@ -28,4 +28,8 @@ fasrite --inMemoryPersistence --extentMemoryLimit 64 -d ./logs/debug.log --disab
 
 Linux では、サブモジュールを取得してから GCC、Make、pkg-config、Cppcheck、liburing、OpenSSL、libxml2 の開発パッケージを用意し、`make` で `build/fasrite` を作成します。実行には io_uring を使える環境が必要です。
 
+## メモリの割り当てを選ぶ
+
+Linux では標準のメモリアロケーターを使います。多数の断片に分かれた Blob の取得と更新を繰り返す場合は、[jemalloc](https://jemalloc.net/) の開発パッケージを入れて `make ALLOCATOR=jemalloc` を実行すると、`build/jemalloc/fasrite` を試せます。接続を閉じた後もメモリ使用量が増える場合があります。`make ALLOCATOR=system` で作る標準版は `build/fasrite` です。
+
 [English](../../README.md) · [MIT ライセンス](../../LICENSE)

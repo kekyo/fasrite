@@ -1,4 +1,14 @@
+ALLOCATOR ?= system
+ifeq ($(ALLOCATOR),jemalloc)
+OUT ?= build/jemalloc
+JEMALLOC_LIBS ?= -ljemalloc
+SERVER_LIBS = $(JEMALLOC_LIBS)
+ALLOCATOR_CHECK = check-jemalloc
+else ifeq ($(ALLOCATOR),system)
 OUT ?= build
+else
+$(error ALLOCATOR must be system or jemalloc)
+endif
 export FASRITE_BUILD_DIR := $(abspath $(OUT))
 CXX = g++
 CC = gcc
@@ -47,13 +57,18 @@ check-win-storage:
 	$(call analyze,$(CHECK_WINDOWS) -DFASRITE_TEST,src/storage.cpp)
 
 $(OUT)/fasrite $(OUT)/fasrite-test $(OUT)/native-driver $(OUT)/batch-driver: | check-linux
+$(OUT)/fasrite $(OUT)/fasrite-test: | $(ALLOCATOR_CHECK)
+.PHONY: check-jemalloc
+check-jemalloc:
+	@$(CC) -shared -x c /dev/null -x none $(JEMALLOC_LIBS) -o /dev/null || { echo "Install libjemalloc-dev or set JEMALLOC_LIBS for ALLOCATOR=jemalloc." >&2; exit 1; }
+
 $(OUT)/fasrite-test: | check-storage
 $(OUT)/native-driver $(OUT)/batch-driver $(OUT)/checksum $(OUT)/get $(OUT)/extents-bench $(OUT)/sync-bench $(OUT)/splice-bench: | check-drivers
 build/windows/fasrite.exe build/windows/fasrite-test.exe build/windows/native-driver.exe build/windows/checksum.exe: | check-windows
 build/windows/fasrite-test.exe: | check-win-storage
 
 $(OUT)/fasrite: $(OBJECTS)
-	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
+	$(CXX) $(LDFLAGS) $^ $(SERVER_LIBS) $(LDLIBS) -o $@
 
 $(OUT)/%.o: src/%.cpp
 	@mkdir -p $(@D)
@@ -79,7 +94,7 @@ $(OUT)/storage-test.o: src/storage.cpp
 -include $(OUT)/storage-test.d
 
 $(OUT)/fasrite-test: $(OUT)/storage-test.o $(filter-out $(OUT)/storage.o,$(OBJECTS))
-	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
+	$(CXX) $(LDFLAGS) $^ $(SERVER_LIBS) $(LDLIBS) -o $@
 
 $(OUT)/checksum: benchmarks/checksum.cpp $(OUT)/crc64.o
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
@@ -96,7 +111,7 @@ bench-idle: $(OUT)/fasrite
 	node benchmarks/idle.ts
 
 clean:
-	$(RM) -r build/check build/asan build/ubsan build/valgrind
+	$(RM) -r build/check build/asan build/ubsan build/valgrind build/jemalloc
 	$(RM) $(OUT)/extents-bench $(OUT)/sync-bench $(OUT)/splice-bench
 	$(RM) $(OUT)/get $(OBJECTS) $(OBJECTS:.o=.d) $(OUT)/fasrite $(OUT)/batch-driver $(OUT)/native-driver $(OUT)/checksum $(OUT)/fasrite-test $(OUT)/storage-test.o $(OUT)/storage-test.d $(WIN_OBJECTS) $(WIN_OBJECTS:.o=.d) build/windows/fasrite.exe build/windows/storage-test.o build/windows/storage-test.d build/windows/fasrite-test.exe build/windows/native-driver.exe build/windows/checksum.exe
 
@@ -274,7 +289,7 @@ test-asan test-ubsan test-valgrind: node_modules/.package-lock.json deps/azurite
 	+env -u FASRITE_BINARY -u LD_PRELOAD -u FASRITE_WINE FASRITE_DIAGNOSTIC=1 \
 	    ASAN_OPTIONS=halt_on_error=1:log_path=$(abspath build/asan/logs/asan) \
 	    UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1:log_path=$(abspath build/ubsan/logs/ubsan) \
-	    $(MAKE) OUT=build/$(DIAG) DIAGNOSTIC=$(DIAG) diagnostic-test
+	    $(MAKE) ALLOCATOR=system OUT=build/$(DIAG) DIAGNOSTIC=$(DIAG) diagnostic-test
 
 diagnostic-test: $(OUT)/checksum $(OUT)/fasrite $(OUT)/fasrite-test $(OUT)/native-driver $(OUT)/batch-driver deps/azurite/dist/tests/blob/apis/blockblob.test.js node_modules/.package-lock.json $(if $(filter asan ubsan,$(DIAGNOSTIC)),test)
 	node tests/diagnostics.ts $(DIAGNOSTIC)
@@ -290,3 +305,7 @@ test-windows-rover: windows-test-package
 .PHONY: bench-allocator
 bench-allocator: $(OUT)/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js node_modules/.package-lock.json
 	node benchmarks/allocator.ts
+
+.PHONY: bench-allocator-report
+bench-allocator-report: node_modules/.package-lock.json
+	node benchmarks/allocator-report.ts
