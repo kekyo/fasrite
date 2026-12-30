@@ -4,6 +4,7 @@
 // https://github.com/kekyo/fasrite/
 //
 
+import { rejects } from 'node:assert/strict';
 import {
   blobSdk,
   connectionString,
@@ -61,6 +62,12 @@ await compare(
           })
         );
         if (n === 50000) {
+          // Keep the expected rejection out of the timed range reads.
+          for (const b of blobs)
+            await rejects(b.appendBlock(payload, appendBytes), {
+              statusCode: 409,
+              code: 'BlockCountExceedsLimit',
+            });
           await bench('append ' + n + ' end', 512, async (id) => {
             const data = await blobs[id % targets].downloadToBuffer(
               n * 1024 - 512,

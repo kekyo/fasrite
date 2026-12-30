@@ -1048,6 +1048,9 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
                 if (row.fields["x-ms-blob-type"]!="AppendBlob") throw http_error{409,"InvalidBlobType"};
                 if (get(row.fields,"x-ms-blob-sealed")=="true") throw http_error{409,"BlobIsSealed"};
                 validate_append_length(payload.size,false,false);
+                auto& count=row.fields["x-ms-blob-committed-block-count"];
+                const auto blocks=numeric(count);
+                if (blocks>=50000) throw http_error{409,"BlockCountExceedsLimit"};
                 auto pos=req.get("x-ms-blob-condition-appendpos");
                 auto max=req.get("x-ms-blob-condition-maxsize");
                 if (!pos.empty() && numeric(pos)!=row.size) throw http_error{412,"AppendPositionConditionNotMet"};
@@ -1058,8 +1061,7 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
                 metrics::timer adding(metrics::extent_append);
                 row.chunks.append(payload.chunks);
                 adding.finish(payload.size);
-                auto& count=row.fields["x-ms-blob-committed-block-count"];
-                count=std::to_string(numeric(count)+1);
+                count=std::to_string(blocks+1);
                 extra+="x-ms-blob-committed-block-count: "+count+"\r\n";
             } else {
                 if (row.fields["x-ms-blob-type"]!="PageBlob") throw http_error{409,"InvalidBlobType"};
