@@ -18,7 +18,9 @@ for (const path of paths) {
   const visit = (node: ts.Node) => {
     if (
       ts.isCallExpression(node) &&
-      /^(it|test)(\.(skip|only))?$/.test(node.expression.getText(tree))
+      /^(?:(it|test)(\.(skip|only))?|\(.*\? it\.skip : it\))$/.test(
+        node.expression.getText(tree)
+      )
     ) {
       const title = node.arguments[0]?.getText(tree) ?? '';
       const upgrade =
@@ -27,7 +29,11 @@ for (const path of paths) {
         (path === 'blob/upgradeRegression.test.ts' &&
           /should upgrade without data loss|legacy contentMD5|persisted null contentMD5/.test(
             title
-          ));
+          )) ||
+        (path === 'table/apis/table.entity.query.test.ts' &&
+          title.includes('both old and new guids')) ||
+        (path === 'table/apis/table.validation.rest.test.ts' &&
+          title.includes('legacy out-of-range Edm.Int64'));
       declarations.push({
         line: tree.getLineAndCharacterOfPosition(node.getStart()).line + 1,
         title,

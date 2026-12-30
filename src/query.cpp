@@ -56,7 +56,7 @@ static value numeric_value(const string& input,bool real) {
     if (real) {
         double n;
         auto [end,ec]=std::from_chars(input.data(),last,n);
-        if (ec==std::errc{} && end==last) return n;
+        if (ec==std::errc{} && end==last && std::isfinite(n)) return n;
     } else {
         int64_t n;
         auto [end,ec]=std::from_chars(input.data(),last,n);

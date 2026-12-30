@@ -97,7 +97,7 @@ string http_date(time_t time) {
     return text;
 }
 
-string decode(string_view text) {
+static string decode_component(string_view text,bool filter) {
     string result;
     for (size_t i = 0; i < text.size(); ++i) {
         unsigned char c = text[i];
@@ -108,10 +108,14 @@ string decode(string_view text) {
             if (parsed.ec != std::errc{} || parsed.ptr != begin + 2) throw http_error{400, "InvalidUri"};
             i += 2;
         }
-        if (c < 32 || c == 127) throw http_error{400, "InvalidUri"};
+        if (c==0 || c=='\r' || c=='\n' || (!filter && (c<32 || c==127))) throw http_error{400, "InvalidUri"};
         result += static_cast<char>(c);
     }
     return result;
+}
+
+string decode(string_view text) {
+    return decode_component(text,false);
 }
 
 string fields(const record& row) {
@@ -166,6 +170,7 @@ context::context(const http_request& request,string_view service) : req(request)
         if (raw_path != prefix && !raw_path.starts_with(prefix + "/")) throw http_error{404, "ResourceNotFound"};
         if (raw_path != prefix) path = decode(string_view(raw_path).substr(prefix.size()+1));
     }
+    if (service=="table" && path.ends_with('/')) path.pop_back();
     if (q != string::npos) {
         target.remove_prefix(q+1);
         while (!target.empty()) {
@@ -176,7 +181,7 @@ context::context(const http_request& request,string_view service) : req(request)
             string value(eq == string::npos ? "" : part.substr(eq+1));
             std::replace(value.begin(), value.end(), '+', ' ');
             if (query.contains(name) && name=="sig") duplicate_signature=true;
-            query[name] = decode(value);
+            query[name] = decode_component(value,service=="table" && name=="$filter");
             if (end == string::npos) break;
             target.remove_prefix(end+1);
         }
@@ -263,7 +268,7 @@ static void check_sas(const context& ctx,string_view service,const storage& stor
             throw http_error{403,"AuthorizationResourceTypeMismatch"};
     } else if (service=="table") {
         auto name=lower(ctx.path.substr(0,ctx.path.find('(')));
-        if (name.empty() || name=="tables" || name=="$batch" || name!=lower(query("tn")) ||
+        if (name.empty() || name=="tables" || name=="$batch" || (!query("tn").empty() && name!=lower(query("tn"))) ||
             q.contains("spk") || q.contains("srk") || q.contains("epk") || q.contains("erk"))
             throw http_error{403,"AuthorizationResourceTypeMismatch"};
         message=permissions+"\n"+query("st")+"\n"+query("se")+"\n/table/"+string(account)+"/"+name;
@@ -290,7 +295,7 @@ static void check_sas(const context& ctx,string_view service,const storage& stor
     auto start=query("st"),end=query("se");
     if (q.contains("si")) {
         auto name=ctx.path.substr(0,ctx.path.find('/'));
-        auto key=service=="table"?"t/"+lower(query("tn")):(service=="queue"?"q/":"c/")+name;
+        auto key=service=="table"?"t/"+lower(ctx.path.substr(0,ctx.path.find('('))):(service=="queue"?"q/":"c/")+name;
         auto found=store.rows.find(key);
         auto prefix="@acl/"+query("si")+'\0';
         if (found==store.rows.end() || !found->second.fields.contains(prefix)) throw http_error{403,"AuthenticationFailed"};
@@ -317,8 +322,6 @@ static void check_sas(const context& ctx,string_view service,const storage& stor
         bool management=ctx.path.empty() || ctx.path.starts_with("Tables");
         string required=method=="GET"?(ctx.path=="Tables"?"l":"r"):method=="DELETE"?"d":
             management?"w":method=="POST"?"a":"u";
-        if (!management && method!="GET" && method!="DELETE" && method!="POST" && ctx.req.get("if-match").empty())
-            required="au";
         if (required.find_first_not_of(permissions)!=string::npos) throw http_error{403,"AuthorizationPermissionMismatch"};
         return;
     }
@@ -406,7 +409,7 @@ void context::authenticate(string_view service,const storage& store) const {
         }
     }
     if (req.encrypted && req.oauth && actual.starts_with("Bearer ")) {
-        if (get(query,"comp")=="acl") throw http_error{403,"AuthenticationFailed"};
+        if (get(query,"comp")=="acl") throw http_error{403,service=="table"?"AuthorizationFailure":"AuthenticationFailed"};
         return check_bearer(actual.substr(7),service);
     }
     auto date = req.get("x-ms-date");
@@ -465,9 +468,10 @@ void context::authenticate(string_view service,const storage& store) const {
 handler azure_service(storage& store,std::function<promise<void>(const context&, body_reader&, response_writer&)> operation,string service) {
     return [&store,service=std::move(service),operation = std::move(operation)](const http_request& req, body_reader& in,
                                               response_writer& out) -> promise<void> {
-        context ctx(req,service);
+        std::optional<context> parsed;
         http_error failure{};
         try {
+            auto& ctx=parsed.emplace(req,service);
             auto version=req.get("x-ms-version");
             if (!version.empty() && (version.size()!=10 || version[4]!='-' || version[7]!='-' ||
                 version.find_first_not_of("0123456789-")!=string_view::npos)) throw http_error{400,"InvalidHeaderValue"};
@@ -480,6 +484,13 @@ handler azure_service(storage& store,std::function<promise<void>(const context&,
         } catch (const http_error& error) {
             failure = error;
         }
+        if (!parsed) {
+            auto body="<Error><Code>"+failure.code+"</Code><Message>"+failure.code+"</Message></Error>";
+            co_await out.reply(failure.status,req.method=="HEAD"?string{}:body,
+                "Content-Type: application/xml\r\nx-ms-error-code: "+failure.code+"\r\nx-ms-request-id: "+identifier()+"\r\n");
+            co_return;
+        }
+        const auto& ctx=*parsed;
         if (service=="table") {
             co_await out.reply(failure.status,table_error(failure,ctx.id),ctx.common+"Content-Type: application/json;odata=minimalmetadata;charset=utf-8\r\nx-ms-error-code: "+failure.code+"\r\n");
             co_return;

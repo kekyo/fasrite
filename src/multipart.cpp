@@ -101,7 +101,8 @@ string response_part(const string& boundary,const string& id,int status,string_v
     string result="--"+boundary+"\r\nContent-Type: application/http\r\nContent-Transfer-Encoding: binary\r\n";
     if (!id.empty()) result+="Content-ID: "+id+"\r\n";
     result+="\r\nHTTP/1.1 "+std::to_string(status);
-    result+=status==202?" Accepted":status==204?" No Content":status<300?" OK":" Error";
+    result+=status==201?" Created":status==202?" Accepted":status==204?" No Content":
+        status==404?" Not Found":status==412?" Precondition Failed":status<300?" OK":" Error";
     result+="\r\n";
     result+=fields;
     if (status!=204) result+="Content-Length: "+std::to_string(body.size())+"\r\n";

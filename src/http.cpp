@@ -95,19 +95,21 @@ struct socket_handle {
 struct activity {
     socket_id fd;
     std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+    bool idle = false;
 };
 
 // Shutdown wakes the outstanding recv/send. The coroutine still owns its buffer
 // and descriptor until the kernel completion arrives, even on timeout.
 static promise<void> watch(std::weak_ptr<activity> weak) {
-    uint64_t delay = 60000;
+    uint64_t delay = 5000;
     for (;;) {
         co_await cardio::promises::delay(delay);
         auto active = weak.lock();
         if (!active) co_return;
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - active->last).count();
-        if (elapsed >= 60000) {
+        const int timeout=active->idle?5000:60000;
+        if (elapsed >= timeout) {
 #ifdef _WIN32
             ::shutdown(active->fd, SD_BOTH);
 #else
@@ -115,7 +117,7 @@ static promise<void> watch(std::weak_ptr<activity> weak) {
 #endif
             co_return;
         }
-        delay = 60000 - elapsed;
+        delay = std::min<int64_t>(5000,timeout-elapsed);
     }
 }
 
@@ -308,7 +310,7 @@ class connection {
         string head = "HTTP/1.1 " + std::to_string(status) + " " + reason(status) + "\r\n";
         if (status != 204 && status != 304) head += "Content-Length: " + std::to_string(size) + "\r\n";
         head += fields;
-        head += keep ? "\r\n" : "Connection: close\r\n\r\n";
+        head += keep ? "Connection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\n" : "Connection: close\r\n\r\n";
         co_await send(head);
     }
 
@@ -324,6 +326,7 @@ class connection {
             size_t bytes = 0;
             while (!headers_done) {
                 if (!available) co_await receive();
+                active->idle=false;
                 bytes += parse();
                 if (bytes > buffer.size()) throw http_error{431, "RequestHeaderTooLarge"};
             }
@@ -338,6 +341,8 @@ class connection {
                 [this](string_view data) { return send(omit_body ? string_view{} : data); }
             };
             co_await handle(req, in, out);
+            active->idle=true;
+            active->last=std::chrono::steady_clock::now();
         } while (keep);
     }
 

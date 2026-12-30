@@ -66,6 +66,7 @@ static string property_string(const entity& data,const string& name) {
 }
 
 static void validate_name(const string& name) {
+    if (lower(name)=="tables") throw http_error{400,"InvalidResourceName"};
     if (name.size()<3 || name.size()>63) throw http_error{400,"OutOfRangeInput"};
     if (!std::isalpha(static_cast<unsigned char>(name.front())) ||
         !std::all_of(name.begin(),name.end(),[](unsigned char c){return std::isalnum(c);}))
@@ -76,6 +77,10 @@ static string check_key(const string& key) {
     if (key.find_first_of("/\\#?")!=string::npos ||
         std::any_of(key.begin(),key.end(),[](unsigned char ch){return ch<32 || ch==127;}))
         throw http_error{400,"InvalidInput"};
+    // U+0080 through U+009F are also disallowed in Table keys.
+    for (size_t i=1;i<key.size();++i)
+        if (key[i-1]=='\xc2' && static_cast<unsigned char>(key[i])<=0x9f)
+            throw http_error{400,"InvalidInput"};
     auto result=ordinal(key);
     if (result.size()>4096) throw http_error{400,"KeyValueTooLarge"};
     return result;
@@ -283,7 +288,6 @@ static table_reply operate(const storage& store,const context& ctx,const string&
     if (!check.empty() && check!="*" && (check.size()<4 || !lower(check).starts_with("w/\"") ||
         !check.ends_with('"') || check.substr(3,check.size()-4).find('"')!=string_view::npos))
         throw http_error{400,"InvalidInput"};
-    if (inserting && exists) throw http_error{409,"EntityAlreadyExists"};
     if (!exists && (!write || !check.empty())) throw http_error{404,"ResourceNotFound"};
     if (exists && !check.empty() && check!="*" && check!=it->second.fields.at("etag"))
         throw http_error{412,"UpdateConditionNotSatisfied"};
@@ -302,7 +306,13 @@ static table_reply operate(const storage& store,const context& ctx,const string&
     if (!write) throw http_error{405,"MethodNotAllowed"};
     auto row=merge && exists?it->second.decoded->data:entity::object();
     for (auto& [field,value]:data.items()) {
-        if (field.starts_with("odata.") || field.ends_with("@odata.type") || field=="Timestamp" || value.is_null()) continue;
+        if (field.starts_with("odata.") || field.ends_with("@odata.type") || field=="Timestamp") continue;
+        if (value.is_null()) {
+            auto annotation=data.find(field+"@odata.type");
+            if (annotation!=data.end() && (*annotation=="Edm.Double" || *annotation=="Edm.DateTime"))
+                throw http_error{400,"InvalidInput"};
+            continue;
+        }
         if (field.empty() || field.size()>255 || field.find_first_of("-/\\#?")!=string::npos)
             throw http_error{400,"PropertyNameInvalid"};
         string type=field+"@odata.type";
@@ -322,6 +332,7 @@ static table_reply operate(const storage& store,const context& ctx,const string&
         if (data.contains(type)) row[type]=data.at(type);
         else row.erase(type);
     }
+    if (inserting && exists) throw http_error{409,"EntityAlreadyExists"};
     row["PartitionKey"]=pk;
     row["RowKey"]=rk;
     auto timestamp=iso_date();
@@ -350,16 +361,18 @@ static table_reply transaction(const storage& store,const context& ctx,const str
     if (parts.size()>100) throw http_error{400,"InvalidInput"};
     string outer="batchresponse_"+identifier(),inner="changesetresponse_"+identifier();
     string group,payload;
+    const bool read=parts.size()==1 && parts.front().request.method=="GET";
+    const auto& boundary=read?outer:inner;
     for (size_t i=0;i<parts.size();++i) {
         auto& part=parts[i];
         auto id=part.id.empty()?std::to_string(i+1):part.id;
         try {
-            context nested(part.request);
-            auto reply=operate(store,nested,part.body,batch,&group);
-            payload+=response_part(inner,id,reply.status,reply.headers,reply.body);
+            context nested(part.request,"table");
+            auto reply=operate(store,nested,part.body,batch,read?nullptr:&group);
+            payload+=response_part(boundary,id,reply.status,reply.headers,reply.body);
         } catch (const http_error& failure) {
             batch.clear();
-            payload=response_part(inner,id,failure.status,json_content,
+            payload=response_part(boundary,id,failure.status,json_content,
                 table_error(failure,ctx.id,std::to_string(i)+":"));
             break;
         }
@@ -367,8 +380,9 @@ static table_reply transaction(const storage& store,const context& ctx,const str
     table_reply reply;
     reply.status=202;
     reply.headers+="Content-Type: multipart/mixed; boundary="+outer+"\r\n";
-    reply.body="--"+outer+"\r\nContent-Type: multipart/mixed; boundary="+inner+"\r\n\r\n"+
-        payload+"--"+inner+"--\r\n--"+outer+"--\r\n";
+    if (!read) payload="--"+outer+"\r\nContent-Type: multipart/mixed; boundary="+inner+"\r\n\r\n"+
+        payload+"--"+inner+"--\r\n";
+    reply.body=payload+"--"+outer+"--\r\n";
     return reply;
 }
 

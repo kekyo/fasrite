@@ -1,6 +1,13 @@
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
+import {
+  copyFile,
+  mkdir,
+  mkdtemp,
+  rm,
+  readFile,
+  writeFile,
+} from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { startServerAt } from '../../server.ts';
 import { connectionString } from '../adapter/account.ts';
@@ -23,6 +30,7 @@ const all = selection === 'all';
 const extra = new Set([
   'blob/authentication',
   'blob/blobCorsRequest',
+  'blob/blobKeepAliveTimeout',
   'blob/blockblob.highlevel',
   'blob/https',
   'blob/oauth',
@@ -33,11 +41,13 @@ const extra = new Set([
   'queue/oauth',
   'queue/queueAuthentication',
   'queue/queueCorsRequest',
+  'queue/queueKeepAliveTimeout',
   'queue/queueSas',
   'queue/queueSpecialnaming',
   'table/auth/oauth',
   'table/auth/sas',
   'table/auth/tableCorsRequest',
+  'table/KeepAlive/tableKeepAliveTimeout',
 ]);
 const results: object[] = [];
 let executed = 0,
@@ -52,7 +62,9 @@ for (const suite of inventory) {
   if (service !== 'all' && kind !== service) continue;
   if (!all && selection !== file && selection !== name) continue;
   const restart = name === 'blob/upgradeRegression' && mode === 'file';
-  if (restart)
+  const legacyTable =
+    kind === 'table' && suite.declarations.some((x) => x.exclusion);
+  if (restart || legacyTable)
     for (const d of suite.declarations.filter((x) => x.exclusion)) {
       excluded++;
       results.push({
@@ -104,6 +116,11 @@ for (const suite of inventory) {
   try {
     await rm(report, { force: true });
     if (tls) await mkdir(path + '/tests');
+    if (name === 'table/apis/table.entity.query') {
+      const fixture = '/tests/table/database/__db_table_guid_bin__.json';
+      await mkdir(path + '/tests/table/database', { recursive: true });
+      await copyFile('deps/azurite' + fixture, path + fixture);
+    }
     if (tls)
       execFileSync(
         'openssl',
@@ -173,7 +190,11 @@ for (const suite of inventory) {
         '--timeout',
         '30000',
         '--grep',
-        pattern,
+        legacyTable
+          ? '^(?!.*(?:both old and new guids|legacy out-of-range Edm\\.Int64))(?=.*(?:' +
+            pattern +
+            '))'
+          : pattern,
         '--reporter',
         resolve('tests/compatibility/runner/reporter.ts'),
         '--reporter-option',
