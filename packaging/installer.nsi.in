@@ -1,0 +1,122 @@
+Unicode True
+RequestExecutionLevel user
+!include "WinMessages.nsh"
+!include "LogicLib.nsh"
+!define PRODUCT "fasrite-{{cpu}}"
+!define APPKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT}"
+Name "fasrite {{version}} ({{cpu}})"
+OutFile "{{output}}"
+InstallDir "$LOCALAPPDATA\Programs\${PRODUCT}"
+InstallDirRegKey HKCU "${APPKEY}" "InstallLocation"
+Page directory
+Page instfiles
+UninstPage uninstConfirm
+UninstPage instfiles
+
+; Locate only a complete, case-insensitive PATH component. Refuse a truncated
+; registry value instead of overwriting a long user PATH.
+!macro pathFunction prefix
+Function ${prefix}FindPath
+  StrCpy $0 ""
+  StrCpy $1 0
+  StrCpy $9 0
+  loop:
+    ClearErrors
+    EnumRegValue $2 HKCU "Environment" $1
+    IfErrors scan
+    IntOp $1 $1 + 1
+    StrCmp $2 "Path" 0 loop
+    StrCpy $9 1
+    ClearErrors
+    ReadRegStr $0 HKCU "Environment" "Path"
+    IfErrors tooLong
+  scan:
+    StrLen $1 $0
+    StrLen $2 $INSTDIR
+    StrCpy $3 0
+    StrCpy $4 0
+  next:
+    StrCpy $5 $0 1 $4
+    StrCmp $5 "" compare
+    StrCmp $5 ";" compare
+    IntOp $4 $4 + 1
+    Goto next
+  compare:
+    IntOp $6 $4 - $3
+    StrCpy $7 $0 $6 $3
+    StrCmp $7 $INSTDIR found
+    StrCmp $5 "" missing
+    IntOp $4 $4 + 1
+    StrCpy $3 $4
+    Goto next
+  missing:
+    StrCpy $3 -1
+  found:
+    Return
+  tooLong:
+    MessageBox MB_OK|MB_ICONSTOP "Cannot safely read the user PATH." /SD IDOK
+    SetErrorLevel 1
+    Abort
+FunctionEnd
+!macroend
+!insertmacro pathFunction ""
+!insertmacro pathFunction "un."
+
+Section "fasrite"
+  Call FindPath
+  ${If} $3 == -1
+    IntOp $6 $1 + $2
+    IntOp $6 $6 + 1
+    ${If} $6 >= ${NSIS_MAX_STRLEN}
+      MessageBox MB_OK|MB_ICONSTOP "The user PATH is too long." /SD IDOK
+      SetErrorLevel 1
+      Abort
+    ${EndIf}
+  ${EndIf}
+  SetOutPath "$INSTDIR"
+  File /r "{{stage}}\*"
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+  WriteRegStr HKCU "${APPKEY}" "DisplayName" "fasrite ({{cpu}})"
+  WriteRegStr HKCU "${APPKEY}" "DisplayVersion" "{{version}}"
+  WriteRegStr HKCU "${APPKEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "${APPKEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  ${If} $3 == -1
+    ${If} $0 == ""
+      StrCpy $0 "$INSTDIR"
+    ${Else}
+      StrCpy $0 "$INSTDIR;$0"
+    ${EndIf}
+    WriteRegExpandStr HKCU "Environment" "Path" "$0"
+    WriteRegDWORD HKCU "${APPKEY}" "AddedPath" 1
+    WriteRegDWORD HKCU "${APPKEY}" "HadPath" $9
+    SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=2000
+  ${EndIf}
+SectionEnd
+
+Section "Uninstall"
+  ReadRegDWORD $8 HKCU "${APPKEY}" "AddedPath"
+  ${If} $8 == 1
+    Call un.FindPath
+    ${If} $3 != -1
+      ${If} $5 == ";"
+        IntOp $4 $4 + 1
+      ${ElseIf} $3 > 0
+        IntOp $3 $3 - 1
+      ${EndIf}
+      StrCpy $6 $0 $3
+      StrCpy $7 $0 "" $4
+      ReadRegDWORD $9 HKCU "${APPKEY}" "HadPath"
+      ${If} "$6$7" == ""
+      ${AndIf} $9 == 0
+        DeleteRegValue HKCU "Environment" "Path"
+      ${Else}
+        WriteRegExpandStr HKCU "Environment" "Path" "$6$7"
+      ${EndIf}
+      SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=2000
+    ${EndIf}
+  ${EndIf}
+  DeleteRegKey HKCU "${APPKEY}"
+{{cleanup}}
+  Delete "$INSTDIR\Uninstall.exe"
+  RMDir "$INSTDIR"
+SectionEnd

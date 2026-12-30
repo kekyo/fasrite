@@ -249,10 +249,44 @@ const appimage = (t: Target) => {
   );
 };
 
+const nsis = async (t: Target) => {
+  const stage = resolve(directory(t), 'stage');
+  const entries = readdirSync(stage, { recursive: true, withFileTypes: true });
+  const cleanup = entries
+    .map((entry) => {
+      const file = resolve(entry.parentPath, entry.name)
+        .slice(stage.length + 1)
+        .replaceAll('/', '\\');
+      return (
+        '  ' +
+        (entry.isDirectory() ? 'RMDir' : 'Delete') +
+        ' "$INSTDIR\\' +
+        file +
+        '"'
+      );
+    })
+    .reverse()
+    .join('\n');
+  const script = directory(t) + '/installer.nsi';
+  const output = distDir + '/' + stem(t) + '-setup.exe';
+  writeFileSync(
+    script,
+    await render('installer.nsi', {
+      version,
+      cpu: t.cpu,
+      stage,
+      output,
+      cleanup,
+    })
+  );
+  run('makensis', '-WX', script);
+};
+
 for (const t of builds) {
   await prepare(t);
   if (format === 'image') image(t);
   if (format === 'zip') zip(t);
+  if (format === 'nsis') await nsis(t);
   if (format === 'appimage') appimage(t);
   if (format === 'deb') await deb(t);
 }
