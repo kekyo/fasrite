@@ -4,8 +4,10 @@
 
 - Azurite の統合コマンドと同じ起動引数で 3 サービスを利用できます。引数を省略すると作業ディレクトリに保存します。保存形式が異なるため、既存の Azurite データとは別の保存先を指定してください。
 - CRC64 は実行時に CPU を判定し、PCLMUL と汎用処理を自動で選びます。
-- jemalloc は Linux のビルド時に選べます。1,024 分割した Blob の試験では最終版で処理量が約 31% 増えました。1 万接続を閉じた後のメモリ使用量も増えたため、システム標準を既定にしました。
+- Linux では計測後に jemalloc を既定に変更しました。1,024 分割した Blob の試験では処理量が約 31% 増え、1 万接続を閉じた後のメモリ使用量も増えました。システム標準の malloc は `make ALLOCATOR=system` で選べます。
 - ビルドと試験の CI を整備しました。非公開リポジトリでの CodeQL の検証は保留です。
+
+この記録では、システム標準の malloc を使ったビルドを「標準版」と呼びます。既定を変更した後も、性能比較の基準には標準版を使います。
 
 | 試験 | 基準の合格数 | 今回の合格数 | 失敗 | SKIP | 未対応宣言 | 対象外宣言 |
 |---|---:|---:|---:|---:|---:|---:|
@@ -40,7 +42,7 @@ Linux の 135 件には移植版 15 件が含まれます。公式テストに�
 
 強制終了を模した終了コード 71 の 1 件では、`definitely lost` と `indirectly lost` は 0 バイト、`possibly lost` は 12,398 バイト、`still reachable` は 401,527 バイトでした。この 1 件でも不正な読み書きは失敗として扱います。io_uring でカーネルが書き込んだデータは、完了時に実際の読み取りバイト数だけを Memcheck に通知します。
 
-検査用の一時プログラムで、ヒープの範囲外アクセス、符号付き整数のオーバーフロー、不正な書き込みをそれぞれ起こしました。3 種類とも診断を記録し、親の試験が失敗しました。検査後の通常版にサニタイザーと jemalloc の動的リンクはありません。
+検査用の一時プログラムで、ヒープの範囲外アクセス、符号付き整数のオーバーフロー、不正な書き込みをそれぞれ起こしました。3 種類とも診断を記録し、親の試験が失敗しました。検査後の標準版にサニタイザーと jemalloc の動的リンクはありません。
 
 ## 第3段階　GitHub Actions
 
@@ -128,9 +130,9 @@ fasrite --inMemoryPersistence --extentMemoryLimit 64 -d ./logs/debug.log --disab
 
 `--service`、`--port`、`--accessLog`、`--accountStorePath`、`--echo`、`--metrics`、`--buffers`、`--durability`、`--versioning`、Linux の `--hash-workers` は fasrite 固有の引数です。
 
-## 第7段階　jemalloc を選べる条件
+## 第7段階　jemalloc の測定とビルド設定
 
-Linux では `make ALLOCATOR=jemalloc` で `build/jemalloc/fasrite` を作れます。起動時の環境変数は不要です。標準版は `make` または `make ALLOCATOR=system` で作る `build/fasrite` です。Windows と診断用のビルドでは標準版と同じアロケーターを使います。
+Linux では `make` または `make ALLOCATOR=jemalloc` で `build/fasrite` を作れます。起動時の環境変数は不要です。`make ALLOCATOR=system` では `build/system/fasrite` を作成します。Windows と診断用のビルドでは引き続き各環境の標準の malloc を使います。
 
 ### 採用の根拠
 
@@ -141,7 +143,7 @@ Linux では `make ALLOCATOR=jemalloc` で `build/jemalloc/fasrite` を作れま
 | メモリ保存の Blob、1,024 分割 | 30.13% | 32.08% | 27.32% | 9.29% |
 | ファイル保存の Queue、`group`、8 並列 | 11.69% | 10.56% | 10.29% | 7.89% |
 
-192 KiB を送受信した 1 万接続を閉じた後、RSS の中央値は標準版が 137,658 KiB、リンク版が 164,962 KiB でした。組ごとの増加率の中央値は 20.65% です。本文なしでも 17.41% 増えました。このため、jemalloc は利用者がビルド時に選択する方式で採用しました。
+192 KiB を送受信した 1 万接続を閉じた後、RSS の中央値は標準版が 137,658 KiB、リンク版が 164,962 KiB でした。組ごとの増加率の中央値は 20.65% です。本文なしでも 17.41% 増えました。
 
 ### 比較方法と制約
 
@@ -206,13 +208,13 @@ A と B は初回の中央値を整数に丸めた値です。改善率は各組
 Linux で `libjemalloc-dev`、`taskset`、十分な空きポートとファイル記述子を用意します。CPU 番号は実行環境に合わせます。既存の測定値を上書きしないよう、出力には新しいディレクトリを指定してください。
 
 ```sh
-make
-make ALLOCATOR=jemalloc test
+make test
+make ALLOCATOR=system test
 export SERVER_CPU=2 REQUESTS=512 BENCH_STORAGE=/dev/shm
 export BENCH_DIR="$(mktemp -d "$PWD/build/allocator-XXXXXX")"
 PHASE=noise PAIRS=5 taskset -c 4 make bench-allocator
 PHASE=compare PAIRS=10 taskset -c 4 make bench-allocator
-export JEMALLOC_BINARY="$PWD/build/jemalloc/fasrite"
+export JEMALLOC_BINARY="$PWD/build/fasrite"
 export CASES='^(memory/queue/1|memory/table/1|strict/table/8|strict/table/32|group/blob/32|group/queue/8|group/table/32|memory/fragments/1024|idle/empty/10000|idle/body/10000)$'
 PHASE=repeat PAIRS=10 taskset -c 4 make bench-allocator
 make bench-allocator-report
@@ -235,7 +237,7 @@ RPS の改善率の中央値は 1,024 分割した Blob で 50.09%、Queue で 1
 | Blob、1,024 分割 | 5.35% | 30.95%（20 組） | 30.66%（20 組） | 2 回とも改善を再現 |
 | Queue、`group`、8 並列 | 26.31% | 9.34%（18 組） | 8.90%（17 組） | 変動幅の範囲内 |
 
-このため、jemalloc を試す対象として案内するのは、断片の多い Blob を繰り返し読み書きする場合です。Queue の速度改善は判断を保留します。最終版の 320 回も要求の失敗、再試行は 0 件でした。
+断片の多い Blob を繰り返し読み書きする場合に、jemalloc で速度が改善しました。Queue の速度改善は判断を保留します。最終版の 320 回も要求の失敗、再試行は 0 件でした。
 
 最終版の出力先は `build/plan7/confirmed/` と `build/plan7/extended/` です。再現時は新しい `BENCH_DIR` をそれぞれ用意し、前節の `JEMALLOC_BINARY` を設定したまま実行します。
 
