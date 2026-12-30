@@ -132,6 +132,16 @@ const stageWindows = (t: Target, stage: string) => {
     );
 };
 
+const render = async (name: string, values: Record<string, string>) => {
+  const sourceId = 'packaging/' + name + '.in';
+  const output = await runScriptOnceToText(readFileSync(sourceId, 'utf8'), {
+    variables: new Map(Object.entries(values)),
+    sourceId,
+  });
+  if (!output) throw Error('Cannot render ' + sourceId);
+  return output;
+};
+
 const prepare = async (t: Target) => {
   const stage = directory(t) + '/stage';
   rmSync(stage, { recursive: true, force: true });
@@ -146,15 +156,10 @@ const prepare = async (t: Target) => {
     'json/LICENSE.MIT',
   ])
     cpSync('deps/' + file, stage + '/licenses/' + file.replace('/', '-'));
-  const variables = new Map(
-    Object.entries({ version, revision, target: t.id })
+  writeFileSync(
+    stage + '/NOTICE',
+    await render('NOTICE', { version, revision, target: t.id })
   );
-  const notice = await runScriptOnceToText(
-    readFileSync('packaging/NOTICE.in', 'utf8'),
-    { variables, sourceId: 'packaging/NOTICE.in' }
-  );
-  if (!notice) throw Error('Cannot render NOTICE');
-  writeFileSync(stage + '/NOTICE', notice);
 };
 
 const image = (t: Target) => {
@@ -203,8 +208,36 @@ const zip = (t: Target) => {
   execFileSync('zip', ['-q', '-X', '-r', archive, base], { cwd: root });
 };
 
+const deb = async (t: Target) => {
+  if (!t.deb) throw Error('No deb for ' + t.id);
+  const dir = directory(t);
+  rmSync(dir + '/deb', { recursive: true, force: true });
+  inside(t, 'bash', 'packaging/deb.sh');
+  const dependencies = readFileSync(dir + '/shlibs', 'utf8').match(
+    /^shlibs:Depends=(.+)$/m
+  )?.[1];
+  if (!dependencies) throw Error('Cannot resolve dependencies in ' + t.id);
+  writeFileSync(
+    dir + '/deb/DEBIAN/control',
+    await render('control', { version, arch: t.deb, dependencies })
+  );
+  const release = {
+    trixie: 'debian13-trixie',
+    noble: 'ubuntu24.04-noble',
+    resolute: 'ubuntu26.04-resolute',
+  }[t.dist];
+  run(
+    'dpkg-deb',
+    '--root-owner-group',
+    '--build',
+    dir + '/deb',
+    distDir + '/fasrite-' + release + '_' + version + '_' + t.deb + '.deb'
+  );
+};
+
 for (const t of builds) {
   await prepare(t);
   if (format === 'image') image(t);
   if (format === 'zip') zip(t);
+  if (format === 'deb') await deb(t);
 }

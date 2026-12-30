@@ -1,0 +1,10 @@
+Package: fasrite
+Version: {{version}}
+Architecture: {{arch}}
+Section: devel
+Priority: optional
+Maintainer: Kouji Matsui <kekyo@mi.kekyo.net>
+Depends: {{dependencies}}
+Homepage: https://github.com/kekyo/fasrite
+Description: Local Azure Storage emulator
+ Provides Blob, Queue and Table services for local development.
