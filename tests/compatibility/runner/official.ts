@@ -196,6 +196,12 @@ for (const suite of inventory) {
       FASRITE_TEST_PORT: String(server?.port ?? 0),
       FASRITE_UNVERSIONED_PORT: plain ? String(plain.port) : undefined,
       FASRITE_TEST_SERVICE: kind,
+      FASRITE_BATCH_DRIVER:
+        name === 'blob/apis/blockblob.versioning' &&
+        process.env.FASRITE_WINE !== '1'
+          ? resolve('build/batch-driver')
+          : undefined,
+      FASRITE_MODE: mode,
       FASRITE_VERSION_CONFIG: versionConfig,
       FASRITE_CONTRACT:
         name === 'blob/apis/blob.versioning.contract' ? '1' : undefined,
@@ -273,7 +279,8 @@ for (const suite of inventory) {
           title: item.fullTitle,
           status,
           reason: item.err.message,
-          port: server?.port,
+          port: item.port ?? server?.port,
+          driver: item.driver ?? 'fasrite',
         });
   } catch (error) {
     console.error(name, error);
@@ -292,6 +299,14 @@ for (const suite of inventory) {
 }
 const summary = {
   target: 'fasrite',
+  fasriteRevision: execFileSync('git', ['rev-parse', 'HEAD'], {
+    encoding: 'utf8',
+  }).trim(),
+  azuriteRevision: execFileSync(
+    'git',
+    ['-C', 'deps/azurite', 'rev-parse', 'HEAD'],
+    { encoding: 'utf8' }
+  ).trim(),
   platform:
     process.env.FASRITE_WINE === '1' ? 'windows-wine' : process.platform,
   mode,

@@ -92,12 +92,17 @@ public:
     promise<void> commit(changes batch);
 };
 
+struct context;
+/// Read an account's versioning policy at the start of an authenticated operation.
+using version_policy=std::function<promise<bool>(const context&)>;
+
 /// Configure the Blob handler.
 /// @param store Shared backing store for all connections.
 /// @param versioning Retain previous blob versions when enabled.
 /// @param config Optional account settings file, reread before each operation.
+/// @param policy Optional dynamic policy, also invoked for individual batch operations.
 /// @return Request handler for the Blob listener.
-handler blob_service(storage& store,bool versioning,string config={});
+handler blob_service(storage& store,bool versioning,string config={},version_policy policy={});
 /// Create the Queue request handler and rebuild its visibility indexes.
 /// @param store Queue service store.
 /// @return Request handler.

@@ -573,7 +573,7 @@ static promise<record> local_copy(storage& destination,const context& ctx) {
     co_return result;
 }
 
-static promise<void> serve_blob(storage& store, bool versioning, const context& ctx, body_reader& in, response_writer& out) {
+static promise<void> serve_blob(storage& store, bool versioning, const context& ctx, body_reader& in, response_writer& out,const version_policy& policy) {
     auto& req=ctx.req;
     auto slash=ctx.path.find('/');
     auto container=ctx.path.substr(0,slash);
@@ -628,7 +628,7 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
         };
         try { requests=parse_batch(req,control); }
         catch (const http_error& error) { response=invalid("0",error.code); }
-        auto operation=blob_service(store,versioning);
+        auto operation=blob_service(store,versioning,{},policy);
         for (const auto& sub:requests) {
             const auto& part=sub.request;
             auto uri=context(part);
@@ -983,14 +983,15 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
     co_await out.reply(status,{},ctx.common+extra);
 }
 
-handler blob_service(storage& store,bool versioning,string config) {
-    return azure_service(store,[&store,versioning,config=std::move(config)](const context& ctx, body_reader& in, response_writer& out)->promise<void> {
+handler blob_service(storage& store,bool versioning,string config,version_policy policy) {
+    return azure_service(store,[&store,versioning,config=std::move(config),policy=std::move(policy)](const context& ctx, body_reader& in, response_writer& out)->promise<void> {
         bool enabled=versioning;
-        if (!config.empty()) {
+        if (policy) enabled=co_await policy(ctx);
+        else if (!config.empty()) {
             auto data=co_await store.read_config(config);
             enabled=versioning_enabled(data);
         }
-        co_await serve_blob(store,enabled,ctx,in,out);
+        co_await serve_blob(store,enabled,ctx,in,out,policy);
     });
 }
 } // namespace fasrite

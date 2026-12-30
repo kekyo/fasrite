@@ -6,6 +6,8 @@ type Result = {
   title: string;
   fullTitle: string;
   duration?: number;
+  port?: number;
+  driver?: string;
   err: { message?: string; stack?: string };
 };
 
@@ -42,6 +44,8 @@ class Reporter {
           title: test.title,
           fullTitle: test.fullTitle(),
           duration: test.duration,
+          port: Number(process.env.FASRITE_ACTIVE_PORT) || undefined,
+          driver: process.env.FASRITE_ACTIVE_DRIVER,
           err: { message: summary || undefined, stack: error?.stack },
         });
       };

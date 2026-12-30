@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import { writeFile } from 'node:fs/promises';
+import { batchServer, type AccountStore } from './batch.ts';
 
 const load = createRequire(
   new URL('../../../deps/azurite/package.json', import.meta.url)
@@ -17,8 +18,14 @@ const factories: Record<string, string> = {
 // directly from server.config, even in Azurite's external connection mode.
 const factory = load(factories[service]).default;
 factory.prototype.createServer = (...args: unknown[]) => {
-  const accountStore = args[4] as
-    { hasBlobVersioningEnabledInConfiguration(): boolean } | undefined;
+  const accountStore = args[4] as AccountStore | undefined;
+  const driver = process.env.FASRITE_BATCH_DRIVER;
+  if (
+    driver &&
+    accountStore &&
+    !accountStore.hasBlobVersioningEnabledInConfiguration()
+  )
+    return batchServer(driver, accountStore);
   const plain = process.env.FASRITE_UNVERSIONED_PORT;
   const endpoint =
     plain &&
@@ -30,6 +37,7 @@ factory.prototype.createServer = (...args: unknown[]) => {
   return {
     config: { host: '127.0.0.1', port: endpoint },
     start: async () => {
+      process.env.FASRITE_ACTIVE_PORT = String(endpoint);
       const file = process.env.FASRITE_VERSION_CONFIG;
       if (file && accountStore)
         await writeFile(

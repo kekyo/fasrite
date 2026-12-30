@@ -10,6 +10,7 @@ class RestartServer {
   server?: Awaited<ReturnType<typeof startServer>>;
   async start() {
     this.server = await startServer('--location', 'state');
+    process.env.FASRITE_ACTIVE_PORT = String(this.server.port);
   }
   getHttpServerAddress() {
     if (!this.server) throw new Error('No active Blob listener');
