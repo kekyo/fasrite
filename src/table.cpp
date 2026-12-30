@@ -140,9 +140,10 @@ entity present(const context& ctx,const string& name,const entity& data,const st
 
 static table_reply query(const storage& store,const context& ctx,const string& name) {
     bool tables=name=="Tables";
-    auto filter=compile_filter(get(ctx.query,"$filter"));
-    // Literal-only trees are valid syntax, but cannot select Table entities.
-    if (filter.constant) throw http_error{400,"InvalidInput"};
+    const auto expression=get(ctx.query,"$filter");
+    auto filter=compile_filter(expression);
+    // Azurite accepts standalone boolean selectors before validating the tree.
+    if (filter.constant && expression!="true" && expression!="false") throw http_error{400,"InvalidInput"};
     auto root=tables?string("t/"):"e/"+lower(name)+"/";
     auto prefix=root;
     if (!tables && filter.partition) prefix+=*filter.partition+"/";
