@@ -15,11 +15,19 @@ namespace fasrite {
 namespace fs = cardio::io_urings;
 #endif
 
+static void failure_point([[maybe_unused]] string_view point) {
+#ifdef FASRITE_TEST
+    if (auto name=std::getenv("FASRITE_FAIL_AT");name && name==point)
+        throw std::runtime_error("Injected failure: "+string(point));
+#endif
+}
+
 // Each allocation owns [first,end). Publication only drops the old reference
 // after the replacing transaction is durable. Readers and snapshots also pin it.
 struct allocation {
     std::weak_ptr<free_ranges> pool;
     uint64_t first,end;
+    bool dirty=false; // Recovered extents are already durable.
     allocation(const std::shared_ptr<free_ranges>& ranges,uint64_t start,uint64_t limit)
         : pool(ranges),first(start),end(limit) {}
     ~allocation() {
@@ -191,6 +199,7 @@ static promise<string> load(string path,size_t limit=SIZE_MAX) {
 }
 
 static promise<void> save(HANDLE file,string content,uint64_t& offset,bool log=false) {
+    if (log) failure_point("journal-write");
     metrics::timer writing(metrics::metadata_write);
     auto bytes=std::as_bytes(std::span(content));
     while (!bytes.empty()) {
@@ -200,6 +209,7 @@ static promise<void> save(HANDLE file,string content,uint64_t& offset,bool log=f
         bytes=bytes.subspan(n);
     }
     writing.finish(content.size());
+    if (log) failure_point("journal-sync");
     metrics::timer elapsed(metrics::journal_sync);
     checked_file(FlushFileBuffers(file));
     if (log) elapsed.finish();
@@ -245,6 +255,7 @@ static promise<string> load(io_engine& io, string path,size_t limit=SIZE_MAX) {
 }
 
 static promise<void> save(io_engine& io, int fd, string content,bool log=false) {
+    if (log) failure_point("journal-write");
     metrics::timer writing(metrics::metadata_write);
     auto bytes = std::as_bytes(std::span(content));
     while (!bytes.empty()) {
@@ -253,6 +264,7 @@ static promise<void> save(io_engine& io, int fd, string content,bool log=false) 
         bytes = bytes.subspan(n);
     }
     writing.finish(content.size());
+    if (log) failure_point("journal-sync");
     metrics::timer elapsed(metrics::journal_sync);
     co_await fs::fsync(io,fd);
     if (log) elapsed.finish();
@@ -381,7 +393,9 @@ promise<void> storage::append(record& row, string_view bytes) {
             row.chunks.back().size+=length;
             row.chunks.back().pin->end+=length;
         } else row.chunks.push_back({nullptr,pos,length,std::make_shared<allocation>(available,pos,pos+length)});
+        row.chunks.back().pin->dirty=true;
         while (length) {
+            failure_point("write");
             metrics::timer elapsed(metrics::write);
 #ifdef _WIN32
             auto chunk=std::as_bytes(std::span(bytes.data(),std::min<uint64_t>(65536,length)));
@@ -448,12 +462,16 @@ promise<void> storage::commit(changes batch) {
         try {
             if (sequence && sequence % 128 == 0) co_await checkpoint();
             string payload;
-            bool sync = false;
+            // Only clear pins owned by this transaction. Other writes may
+            // finish on the same data file while this fsync is in flight.
+            std::vector<allocation*> dirty;
             for (auto& [key,row] : batch) {
                 encode(payload,key,row ? &*row : nullptr);
-                sync |= row && !row->chunks.empty();
+                if (row) for (auto& part:row->chunks)
+                    if (part.pin && part.pin->dirty) dirty.push_back(part.pin.get());
             }
-            if (sync) {
+            if (!dirty.empty()) {
+                failure_point("data-sync");
                 metrics::timer elapsed(metrics::data_sync);
 #ifdef _WIN32
                 checked_file(FlushFileBuffers(data));
@@ -461,6 +479,7 @@ promise<void> storage::commit(changes batch) {
                 co_await fs::fsync(io,data);
 #endif
                 elapsed.finish();
+                for (auto pin:dirty) pin->dirty=false;
             }
             if (metrics::enabled) ++metrics::transactions.calls;
 #ifdef _WIN32
