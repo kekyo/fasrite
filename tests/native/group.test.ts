@@ -24,7 +24,7 @@ for (const policy of ['strict', 'group']) {
       try {
         const origin = container(server.port);
         await origin.create();
-        const items = Array.from({ length: 32 }, (_, i) => 'id-' + i);
+        const items = Array.from({ length: 96 }, (_, i) => 'id-' + i);
         const counters = async () =>
           (
             await fetch(
