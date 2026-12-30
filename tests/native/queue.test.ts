@@ -29,23 +29,25 @@ for (const mode of ['memory', 'file'])
       const queue = app.queue;
       await queue.create();
       const sent = await queue.sendMessage('A & <1>');
-      await queue.sendMessage('B', { messageTimeToLive: 1 });
+      await queue.sendMessage('B');
       const item = (await queue.receiveMessages({ visibilityTimeout: 60 }))
         .receivedMessageItems[0];
       expect(item.messageText).toBe('A & <1>');
       expect(item.messageId).toBe(sent.messageId);
       expect(
-        (await queue.peekMessages()).peekedMessageItems[0].messageText
-      ).toBe('B');
+        (
+          await queue.peekMessages({ numberOfMessages: 2 })
+        ).peekedMessageItems.map((x) => x.messageText)
+      ).toEqual(['B']);
+      // The expiring message may disappear during a slow process restart.
+      await queue.sendMessage('expires', { messageTimeToLive: 1 });
       if (mode === 'file') {
         await app.stop();
         app = await start();
       }
-      expect(
-        (
-          await app.queue.peekMessages({ numberOfMessages: 2 })
-        ).peekedMessageItems.map((x) => x.messageText)
-      ).toEqual(['B']);
+      const next = (await app.queue.receiveMessages()).receivedMessageItems[0];
+      expect(next.messageText).toBe('B');
+      await app.queue.deleteMessage(next.messageId, next.popReceipt);
       const updated = await app.queue.updateMessage(
         item.messageId,
         item.popReceipt,
