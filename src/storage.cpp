@@ -25,9 +25,6 @@
 #endif
 
 namespace fasrite {
-#ifndef _WIN32
-namespace fs = cardio::io_urings;
-#endif
 
 static void failure_point([[maybe_unused]] string_view point) {
 #ifdef FASRITE_TEST
@@ -379,18 +376,18 @@ storage::~storage() {
     if (folder!=INVALID_HANDLE_VALUE) CloseHandle(folder);
 }
 #else
-static promise<void> make_directory(io_engine& io, string path) {
+static promise<void> make_directory(io_engine& io, const string& path) {
     try {
-        co_await fs::mkdir(io, path, 0700);
+        co_await io.mkdir(path, 0700);
     } catch (const std::system_error& e) {
         if (e.code().value() != EEXIST) throw;
     }
 }
 
-static promise<string> load(io_engine& io, string path,size_t limit=SIZE_MAX) {
+static promise<string> load(io_engine& io, const string& path,size_t limit=SIZE_MAX) {
     int fd;
     try {
-        fd = co_await fs::open(io, path, O_RDONLY | O_CLOEXEC);
+        fd = co_await io.open(path, O_RDONLY | O_CLOEXEC);
     } catch (const std::system_error& e) {
         if (e.code().value() == ENOENT) co_return string{};
         throw;
@@ -399,7 +396,7 @@ static promise<string> load(io_engine& io, string path,size_t limit=SIZE_MAX) {
     try {
         std::array<char, 65536> buffer;
         for (;;) {
-            auto n = co_await fs::read(io, fd, std::as_writable_bytes(std::span(buffer)));
+            auto n = co_await io.read(fd, std::as_writable_bytes(std::span(buffer)));
             if (!n) break;
 #ifdef FASRITE_MEMCHECK
             // The kernel writes directly through io_uring, outside Memcheck.
@@ -412,7 +409,7 @@ static promise<string> load(io_engine& io, string path,size_t limit=SIZE_MAX) {
         ::close(fd);
         throw;
     }
-    co_await fs::close(io,fd);
+    co_await io.close(fd);
     co_return content;
 }
 
@@ -421,7 +418,7 @@ static promise<void> save(io_engine& io, int fd, string content,bool log=false,b
     metrics::timer writing(log?metrics::metadata_write:metrics::snapshot_write);
     auto bytes = std::as_bytes(std::span(content));
     while (!bytes.empty()) {
-        auto n = co_await fs::write(io, fd, bytes.first(std::min<size_t>(bytes.size(), 1<<20)));
+        auto n = co_await io.write(fd, bytes.first(std::min<size_t>(bytes.size(), 1<<20)));
         if (!n) throw std::runtime_error("Short metadata write");
         bytes = bytes.subspan(n);
     }
@@ -429,7 +426,7 @@ static promise<void> save(io_engine& io, int fd, string content,bool log=false,b
     if (!sync) co_return;
     if (log) failure_point("journal-sync");
     metrics::timer elapsed(log?metrics::journal_sync:metrics::snapshot_sync);
-    co_await fs::fsync(io,fd);
+    co_await io.fsync(fd);
     elapsed.finish();
 }
 
@@ -471,17 +468,15 @@ promise<void> storage::restore(string root, string service) {
         current /= part;
         if (!part.empty() && part != "/") co_await make_directory(io,current.string());
     }
-    folder = co_await fs::open(io,directory,O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    folder = co_await io.open(directory,O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (flock(folder,LOCK_EX | LOCK_NB) < 0) throw std::system_error(errno,std::generic_category(),"Storage directory locked");
     if (service != "table") {
         co_await make_directory(io,directory + "extents");
-        data = co_await fs::open(io,directory+"extents/00000001.dat",O_RDWR | O_CREAT | O_CLOEXEC,0600);
-        struct statx info{};
-        co_await fs::statx(io,data,"",AT_EMPTY_PATH,STATX_SIZE,info);
-        tail = info.stx_size;
-        int extents = co_await fs::open(io,directory+"extents",O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        co_await fs::fsync(io,extents);
-        co_await fs::close(io,extents);
+        data = co_await io.open(directory+"extents/00000001.dat",O_RDWR | O_CREAT | O_CLOEXEC,0600);
+        tail = co_await io.size(data);
+        int extents = co_await io.open(directory+"extents",O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        co_await io.fsync(extents);
+        co_await io.close(extents);
     }
     auto snapshot = co_await load(io,directory + "metadata.snapshot");
     auto log = co_await load(io,directory + "metadata.journal");
@@ -511,7 +506,7 @@ promise<void> storage::restore(string root, string service) {
     alternate=false;
     co_await reset_spare();
 #ifndef _WIN32
-    co_await fs::fsync(io,folder);
+    co_await io.fsync(folder);
 #endif
 }
 
@@ -556,8 +551,8 @@ promise<void> storage::publish(const string& name) {
         MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH));
     co_return;
 #else
-    co_await fs::rename(io,next,directory+name);
-    co_await fs::fsync(io,folder);
+    co_await io.rename(next,directory+name);
+    co_await io.fsync(folder);
 #endif
 }
 
@@ -574,15 +569,15 @@ promise<void> storage::write_config(string path,string content) {
         MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH));
 #else
     const auto parent=std::filesystem::path(path).parent_path();
-    int fd=co_await fs::open(io,next,O_CREAT|O_TRUNC|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600);
+    int fd=co_await io.open(next,O_CREAT|O_TRUNC|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600);
     try { co_await save(io,fd,std::move(content)); }
     catch (...) { ::close(fd); throw; }
-    co_await fs::close(io,fd);
-    co_await fs::rename(io,next,path);
-    fd=co_await fs::open(io,parent.empty()?".":parent.string(),O_RDONLY|O_DIRECTORY|O_CLOEXEC);
-    try { co_await fs::fsync(io,fd); }
+    co_await io.close(fd);
+    co_await io.rename(next,path);
+    fd=co_await io.open(parent.empty()?".":parent.string(),O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    try { co_await io.fsync(fd); }
     catch (...) { ::close(fd); throw; }
-    co_await fs::close(io,fd);
+    co_await io.close(fd);
 #endif
 }
 
@@ -600,10 +595,10 @@ promise<void> storage::publish_head(uint64_t seq,unsigned count) {
         co_await save(file.handle,std::move(head),offset);
     }
 #else
-    int fd=co_await fs::open(io,next,O_CREAT|O_TRUNC|O_WRONLY|O_CLOEXEC,0600);
+    int fd=co_await io.open(next,O_CREAT|O_TRUNC|O_WRONLY|O_CLOEXEC,0600);
     try { co_await save(io,fd,std::move(head)); }
     catch (...) { ::close(fd); throw; }
-    co_await fs::close(io,fd);
+    co_await io.close(fd);
 #endif
     co_await publish("metadata.head");
 }
@@ -614,14 +609,14 @@ promise<void> storage::retire(unsigned count) {
 #ifdef _WIN32
         std::filesystem::remove(path);
 #else
-        try { co_await fs::unlink(io,path); }
+        try { co_await io.unlink(path); }
         catch (const std::system_error& error) {
             if (error.code().value()!=ENOENT) throw;
         }
 #endif
     }
 #ifndef _WIN32
-    co_await fs::fsync(io,folder);
+    co_await io.fsync(folder);
 #endif
     co_return;
 }
@@ -634,9 +629,9 @@ promise<void> storage::reset_spare() {
     checked_file(FlushFileBuffers(spare));
     co_return;
 #else
-    if (spare>=0) co_await fs::close(io,std::exchange(spare,-1));
-    spare=co_await fs::open(io,path,O_CREAT|O_TRUNC|O_WRONLY|O_CLOEXEC,0600);
-    co_await fs::fsync(io,spare);
+    if (spare>=0) co_await io.close(std::exchange(spare,-1));
+    spare=co_await io.open(path,O_CREAT|O_TRUNC|O_WRONLY|O_CLOEXEC,0600);
+    co_await io.fsync(spare);
 #endif
 }
 
@@ -742,7 +737,7 @@ promise<void> storage::checkpoint(bool rotating) {
         local_file file(open_file(next,CREATE_ALWAYS));
         uint64_t offset=0;
 #else
-    auto fd=co_await fs::open(io,next,O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC,0600);
+    auto fd=co_await io.open(next,O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC,0600);
     try {
 #endif
         for (;;) {
@@ -776,7 +771,7 @@ promise<void> storage::checkpoint(bool rotating) {
         ::close(fd);
         throw;
     }
-    co_await fs::close(io,fd);
+    co_await io.close(fd);
 #endif
     if (written!=size) throw std::runtime_error("Inconsistent checkpoint length");
     if (rotating) cut_power("snapshot-ready");
@@ -813,14 +808,6 @@ promise<void> storage::checkpoint(bool rotating) {
     elapsed.finish(size);
     co_return;
 }
-
-#ifndef _WIN32
-static size_t transferred(cardio::io_uring_completion event) {
-    if (event.result < 0) throw std::system_error(-event.result,std::generic_category());
-    if (event.result == 0) throw std::runtime_error("Short extent transfer");
-    return event.result;
-}
-#endif
 
 // A shared page may outlive its row through snapshots, copies and active reads.
 // Charge logical payload bytes on the I/O dispatcher until its last slice dies.
@@ -893,9 +880,9 @@ promise<void> storage::append(record& row, string_view bytes,const bool* cancel)
             auto n=co_await cardio::iocps::write(io,data,chunk,pos);
             if (!n) throw std::runtime_error("Short extent write");
 #else
-            auto n = co_await io.submit<size_t>([this,bytes,pos,length](io_uring_sqe* sqe) {
-                io_uring_prep_write(sqe, data, bytes.data(), std::min<uint64_t>(128*1024,length), pos);
-            }, transferred);
+            auto chunk=std::as_bytes(std::span(bytes.data(),static_cast<size_t>(std::min<uint64_t>(128*1024,length))));
+            auto n=co_await io.write(data,chunk,pos);
+            if (!n) throw std::runtime_error("Short extent transfer");
 #endif
             elapsed.finish(n);
             pos += n;
@@ -1056,9 +1043,8 @@ promise<void> storage::read_at(std::span<char> dest,uint64_t offset,const bool& 
         auto n=co_await cardio::iocps::read(io,data,std::as_writable_bytes(dest),offset);
         if (!n) throw std::runtime_error("Short extent read");
 #else
-        auto n=co_await io.submit<size_t>([this,dest,offset](io_uring_sqe* sqe) {
-            io_uring_prep_read(sqe,data,dest.data(),dest.size(),offset);
-        },transferred);
+        auto n=co_await io.read(data,std::as_writable_bytes(dest),offset);
+        if (!n) throw std::runtime_error("Short extent transfer");
 #ifdef FASRITE_MEMCHECK
         VALGRIND_MAKE_MEM_DEFINED_IF_ADDRESSABLE(dest.data(),n);
 #endif
@@ -1078,7 +1064,7 @@ static promise<void> stream_event(io_engine& io,string_view event) {
     std::cout<<event<<std::endl;
     if (event==selected) {
         std::array<std::byte,1> ack{};
-        if (!(co_await fs::read(io,STDIN_FILENO,ack))) throw std::runtime_error("Observer exited");
+        if (!(co_await io.read(STDIN_FILENO,ack))) throw std::runtime_error("Observer exited");
     }
     co_return;
 }
@@ -1380,7 +1366,7 @@ promise<void> storage::drain() {
 #ifdef _WIN32
                     checked_file(FlushFileBuffers(data));
 #else
-                    co_await fs::fsync(io,data);
+                    co_await io.fsync(data);
 #endif
                     elapsed.finish();
                     if (spilled) cut_power("append-synced");

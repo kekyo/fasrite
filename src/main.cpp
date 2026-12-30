@@ -84,6 +84,9 @@ int main(int argc, char** argv) {
             fs::create_directories(path.parent_path());
             log.open(path,std::ios::app);
             log<<"Starting fasrite"<<std::endl;
+#ifndef _WIN32
+            log<<"I/O: "<<io.description<<std::endl;
+#endif
             if (default_account_path) log<<"No account model store provided, using "<<cli.account_path<<std::endl;
             if (!log) throw std::runtime_error("Cannot write --debug file");
             cli.options.debug=&log;

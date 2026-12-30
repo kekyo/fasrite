@@ -45,7 +45,7 @@ jobs:
             sudo dpkg --add-architecture i386
           fi
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config liburing-dev libxml2-dev libssl-dev openssl cppcheck
+          sudo apt-get install -y build-essential pkg-config libuv1-dev liburing-dev libxml2-dev libssl-dev openssl cppcheck
           case "$SUITE" in
             test)
               sudo apt-get install -y qemu-user libjemalloc-dev

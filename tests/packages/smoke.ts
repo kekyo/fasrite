@@ -52,8 +52,13 @@ export const exercise = async (
 /** Check a CLI outside its installation directory, including recovery.
  * @param executable Absolute path to the installed program.
  * @param cwd Disposable data directory.
+ * @param restricted Optional test filter to deny ring setup on selected starts.
  */
-export const smoke = async (executable: string, cwd: string) => {
+export const smoke = async (
+  executable: string,
+  cwd: string,
+  restricted?: { filter: string; write: boolean }
+) => {
   const win = executable.endsWith('.exe') && process.platform !== 'win32';
   const command = win ? 'wine' : executable;
   const options = win ? [executable] : [];
@@ -73,9 +78,11 @@ export const smoke = async (executable: string, cwd: string) => {
     `fasrite ${versions[0]} (based on Azurite ${versions[1]}, ${versions[2]})`
   );
   for (const write of [true, false]) {
+    const filtered = restricted?.write === write;
     const child = spawn(
-      command,
+      filtered ? restricted.filter : command,
       [
+        ...(filtered ? ['1', command] : []),
         ...options,
         '--blobPort',
         '0',

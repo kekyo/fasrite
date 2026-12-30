@@ -144,6 +144,19 @@ static int checked(int value) {
     return value;
 }
 
+// Retry only interrupted operations or a readiness race on nonblocking sockets.
+// The caller owns the fd and buffers until the coroutine returns.
+template<typename Operation>
+static promise<int> ready(int fd,cardio::fd_event interest,Operation operation) {
+    for (;;) {
+        const int result=operation();
+        if (result!=-1) co_return result;
+        if (errno==EINTR) continue;
+        if (errno!=EAGAIN && errno!=EWOULDBLOCK) throw std::system_error(errno,std::generic_category());
+        co_await cardio::from_fd(fd,interest);
+    }
+}
+
 static int completed(cardio::io_uring_completion result) {
     if (result.result < 0) throw std::system_error(-result.result, std::generic_category());
     return result.result;
@@ -356,9 +369,11 @@ class connection {
             if (!peer_reset(error)) throw;
         }
 #else
-        const int n = co_await io.submit<int>([this,bytes](io_uring_sqe* sqe) {
+        const int n = co_await (io.ring ? io.ring->submit<int>([this,bytes](io_uring_sqe* sqe) {
             io_uring_prep_recv(sqe, socket.fd, bytes.data(), bytes.size(), 0);
-        }, completed);
+        }, completed) : ready(socket.fd,cardio::fd_event::read,[this,bytes] {
+            return ::recv(socket.fd,bytes.data(),bytes.size(),0);
+        }));
 #ifdef FASRITE_MEMCHECK
         // Only the bytes actually received by the kernel have been initialized.
         VALGRIND_MAKE_MEM_DEFINED_IF_ADDRESSABLE(bytes.data(),n);
@@ -398,9 +413,11 @@ class connection {
         const auto total=remaining;
         while (remaining) {
             metrics::timer elapsed(metrics::transmit);
-            auto n=co_await io.submit<int>([this,&msg](io_uring_sqe* sqe) {
+            auto n=co_await (io.ring ? io.ring->submit<int>([this,&msg](io_uring_sqe* sqe) {
                 io_uring_prep_sendmsg(sqe,socket.fd,&msg,MSG_NOSIGNAL);
-            },completed);
+            },completed) : ready(socket.fd,cardio::fd_event::write,[this,&msg] {
+                return ::sendmsg(socket.fd,&msg,MSG_NOSIGNAL);
+            }));
             sent(n,remaining,elapsed);
             remaining-=n;
             // A short send may stop in the middle of any of the borrowed slices.
@@ -439,9 +456,11 @@ class connection {
                 if (!peer_reset(error)) throw;
             }
 #else
-            int n = co_await io.submit<int>([this, part](io_uring_sqe* sqe) {
+            int n = co_await (io.ring ? io.ring->submit<int>([this, part](io_uring_sqe* sqe) {
                 io_uring_prep_send(sqe, socket.fd, part.data(), part.size(), MSG_NOSIGNAL);
-            }, completed);
+            }, completed) : ready(socket.fd,cardio::fd_event::write,[this,part] {
+                return ::send(socket.fd,part.data(),part.size(),MSG_NOSIGNAL);
+            }));
 #endif
             sent(n,part.size(),elapsed);
             data.remove_prefix(n);
@@ -742,10 +761,8 @@ public:
 // The test parent closes its pipe after the last request. Wake accept without
 // tearing down the dispatcher, so every outstanding operation can finish.
 static promise<void> finish_listener(io_engine& io, socket_id fd) {
-    char byte;
-    co_await io.submit<int>([&](io_uring_sqe* sqe) {
-        io_uring_prep_read(sqe, STDIN_FILENO, &byte, 1, -1);
-    }, completed);
+    std::array<std::byte,1> byte{};
+    co_await io.read(STDIN_FILENO,byte);
     checked(::shutdown(fd, SHUT_RDWR));
     co_return;
 }
@@ -785,7 +802,7 @@ promise<void> listen_http(io_engine& io, uint16_t port, handler handle, listener
     socket_handle listener(create_socket());
     checked(setsockopt(listener.fd,SOL_SOCKET,SO_EXCLUSIVEADDRUSE,reinterpret_cast<const char*>(&yes),sizeof(yes)));
 #else
-    socket_handle listener(checked(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)));
+    socket_handle listener(checked(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | (io.ring?0:SOCK_NONBLOCK), 0)));
     checked(setsockopt(listener.fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)));
     checked(setsockopt(listener.fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes)));
 #endif
@@ -833,14 +850,20 @@ promise<void> listen_http(io_engine& io, uint16_t port, handler handle, listener
         auto fd=std::exchange(client.fd,INVALID_SOCKET);
         cardio::fire_and_forget(connection::serve(io,fd,handle,context.get(),options,std::move(slot)));
 #else
-        socket_id fd = co_await io.submit<int>([&listener](io_uring_sqe* sqe) {
+        socket_id fd = co_await (io.ring ? io.ring->submit<int>([&listener](io_uring_sqe* sqe) {
             io_uring_prep_accept(sqe, listener.fd, nullptr, nullptr, SOCK_CLOEXEC);
         }, [](cardio::io_uring_completion event) {
 #ifdef FASRITE_DIAGNOSTICS
             if (event.result==-EINVAL) return -1;
 #endif
             return completed(event);
-        });
+        }) : ready(listener.fd,cardio::fd_event::read,[&listener] {
+            const int client=::accept4(listener.fd,nullptr,nullptr,SOCK_CLOEXEC|SOCK_NONBLOCK);
+#ifdef FASRITE_DIAGNOSTICS
+            if (client<0 && errno==EINVAL) return -2;
+#endif
+            return client;
+        }));
 #ifdef FASRITE_DIAGNOSTICS
         if (fd<0 && finite) {
             // The completed promise still owns its arguments. Release the

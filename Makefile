@@ -18,7 +18,7 @@ endif
 export FASRITE_BUILD_DIR := $(abspath $(OUT))
 CXX = g++
 CC = gcc
-CPPFLAGS = -Isrc -isystem deps/cardio/include -isystem deps/llhttp/include -DCARDIO_WITH_LINUX_IO_URING=1
+CPPFLAGS = -Isrc -isystem deps/cardio/include -isystem deps/llhttp/include -DCARDIO_WITH_LINUX_IO_URING=1 -D_FILE_OFFSET_BITS=64
 CXXFLAGS = -std=c++20 -O2 -g -Wall -Wextra -Wpedantic
 CFLAGS = -std=c99 -O2
 ifneq ($(DIAGNOSTIC),)
@@ -30,7 +30,8 @@ CXXFLAGS += -O1 -g -fno-omit-frame-pointer $(SANITIZE_$(DIAGNOSTIC))
 LDFLAGS += $(SANITIZE_$(DIAGNOSTIC)) $(if $(filter asan,$(DIAGNOSTIC)),-no-pie)
 endif
 CPPFLAGS += -isystem deps/json/single_include $(shell pkg-config --cflags libxml-2.0)
-LDLIBS = -luring -pthread -lssl -lcrypto $(shell pkg-config --libs libxml-2.0)
+UV_LIBS ?= -luv
+LDLIBS = $(UV_LIBS) -luring -pthread -lssl -lcrypto $(shell pkg-config --libs libxml-2.0)
 OBJECTS = $(patsubst src/%.cpp,$(OUT)/%.o,$(wildcard src/*.cpp)) $(addprefix $(OUT)/llhttp/,api.o http.o llhttp.o)
 
 .PHONY: all test clean bench-http
@@ -137,6 +138,15 @@ $(OUT)/fasrite-test: $(OUT)/storage-test.o $(filter-out $(OUT)/storage.o,$(OBJEC
 
 $(OUT)/checksum: benchmarks/checksum.cpp $(OUT)/crc64.o
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
+
+$(OUT)/restrict: tests/packages/restrict.c
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) -Wall -Wextra $< -o $@
+
+.PHONY: test-io
+test-io: $(OUT)/restrict $(OUT)/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
+	node tests/packages/io.ts
+	$(OUT)/restrict 1 node tests/packages/smoke.ts $(OUT)/fasrite
 
 .PHONY: bench-checksum
 bench-checksum: $(OUT)/checksum
