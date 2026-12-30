@@ -379,7 +379,7 @@ else
 bench-allocator bench-allocator-report:
 	$(MAKE) ALLOCATOR=system $@
 endif
-PACKAGE_TARGETS = package-stage image
+PACKAGE_TARGETS = package-stage image package-zip
 .PHONY: $(PACKAGE_TARGETS)
 $(PACKAGE_TARGETS): build/generated/version.h
 	node packaging/build.ts $@ "$(OS)" "$(CPU)" "$(DIST)"

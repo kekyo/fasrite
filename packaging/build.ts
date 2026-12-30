@@ -101,8 +101,29 @@ const stageWindows = (t: Target, stage: string) => {
     directory(t) + '/fasrite.debug'
   );
   run(tools + 'strip', '-o', stage + '/fasrite.exe', obj + '/fasrite.exe');
-  for (const file of readdirSync(obj).filter((f) => f.endsWith('.dll')))
-    cpSync(obj + '/' + file, stage + '/' + file);
+  // Follow actual PE imports so obsolete DLLs in an incremental build
+  // directory cannot leak into a release.
+  const system =
+    /^(advapi32|bcrypt|crypt32|kernel32|msvcrt|mswsock|user32|ws2_32)\.dll$/i;
+  const present = readdirSync(obj);
+  const queue = new Set(['fasrite.exe']);
+  for (const file of queue) {
+    const info = execFileSync(tools + 'objdump', ['-p', obj + '/' + file], {
+      encoding: 'utf8',
+      maxBuffer: 16 << 20,
+    });
+    if (
+      !info.includes('file format pei-' + (t.cpu === 'x86' ? 'i386' : 'x86-64'))
+    )
+      throw Error('Incorrect machine type in ' + file);
+    for (const [, dll] of info.matchAll(/DLL Name: (\S+)/gi)) {
+      if (system.test(dll)) continue;
+      const match = present.find((f) => f.toLowerCase() === dll.toLowerCase());
+      if (!match) throw Error('Missing DLL ' + dll + ' for ' + file);
+      if (!queue.has(match)) cpSync(obj + '/' + match, stage + '/' + match);
+      queue.add(match);
+    }
+  }
   cpSync(cache + '/share/licenses', stage + '/licenses', { recursive: true });
   for (const name of ['gcc-mingw-w64-base', 'mingw-w64-common'])
     cpSync(
@@ -169,7 +190,21 @@ const image = (t: Target) => {
   );
 };
 
+const distDir = resolve('build/dist');
+mkdirSync(distDir, { recursive: true });
+const stem = (t: Target) => ['fasrite', version, t.os, t.cpu].join('-');
+const zip = (t: Target) => {
+  const base = stem(t);
+  const root = directory(t) + '/portable';
+  rmSync(root, { recursive: true, force: true });
+  cpSync(directory(t) + '/stage', root + '/' + base, { recursive: true });
+  const archive = distDir + '/' + base + '.zip';
+  rmSync(archive, { force: true });
+  execFileSync('zip', ['-q', '-X', '-r', archive, base], { cwd: root });
+};
+
 for (const t of builds) {
   await prepare(t);
   if (format === 'image') image(t);
+  if (format === 'zip') zip(t);
 }
