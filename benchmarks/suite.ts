@@ -41,6 +41,9 @@ export const compare = async (
         ? startReference(path, fileMode, service)
         : startServer(
             ...(metrics ? ['--metrics'] : []),
+            ...(fileMode && process.env.DURABILITY
+              ? ['--durability', process.env.DURABILITY]
+              : []),
             '--service',
             service,
             ...(fileMode ? ['--location', path] : [])
@@ -68,7 +71,7 @@ export const compare = async (
           sync: fileMode
             ? reference
               ? 'periodic metadata autosave'
-              : 'sync before response'
+              : (process.env.DURABILITY ?? 'strict') + ' sync before response'
             : undefined,
         })
       );

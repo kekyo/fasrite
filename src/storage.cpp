@@ -449,53 +449,124 @@ promise<void> storage::send(const record& row, response_writer& out) {
     }
 }
 
-promise<cardio::primitives::lock_handle> storage::lock() {
-    metrics::timer elapsed(metrics::lock_wait);
-    auto guard=std::move(co_await writer.lock());
-    elapsed.finish();
-    co_return std::move(guard);
-}
-
-promise<void> storage::commit(changes batch) {
-    if (failed) throw std::runtime_error("Storage needs recovery");
-    if (!directory.empty()) {
-        try {
-            if (sequence && sequence % 128 == 0) co_await checkpoint();
-            string payload;
-            // Only clear pins owned by this transaction. Other writes may
-            // finish on the same data file while this fsync is in flight.
-            std::vector<allocation*> dirty;
-            for (auto& [key,row] : batch) {
-                encode(payload,key,row ? &*row : nullptr);
-                if (row) for (auto& part:row->chunks)
-                    if (part.pin && part.pin->dirty) dirty.push_back(part.pin.get());
-            }
-            if (!dirty.empty()) {
-                failure_point("data-sync");
-                metrics::timer elapsed(metrics::data_sync);
-#ifdef _WIN32
-                checked_file(FlushFileBuffers(data));
-#else
-                co_await fs::fsync(io,data);
-#endif
-                elapsed.finish();
-                for (auto pin:dirty) pin->dirty=false;
-            }
-            if (metrics::enabled) ++metrics::transactions.calls;
-#ifdef _WIN32
-            co_await save(journal,frame(++sequence,std::move(payload)),journal_offset,true);
-#else
-            co_await save(io,journal,frame(++sequence,std::move(payload)),true);
-#endif
-        } catch (...) {
-            // Never append after an uncertain or partial transaction.
-            failed = true;
-            throw;
+// Swapping the same batch twice restores both the index and the batch.
+// No coroutine may suspend between staging and undo. Concurrent HTTP reads
+// always see the previously published state during journal and data I/O.
+static void exchange_rows(storage& store,changes& batch) {
+    for (auto& [key,value]:batch) {
+        auto it=store.rows.find(key);
+        if (it==store.rows.end()) {
+            if (value) store.rows.emplace(key,std::move(*value));
+            value.reset();
+        } else if (value) {
+            std::swap(*value,it->second);
+        } else {
+            value.emplace(std::move(it->second));
+            store.rows.erase(it);
         }
     }
-    for (auto& [key,row] : batch) {
-        if (row) rows.insert_or_assign(key,std::move(*row));
-        else rows.erase(key);
+}
+
+struct storage::transaction {
+    std::function<void(changes&)> prepare;
+    metrics::timer wait{metrics::lock_wait};
+    cardio::promise_source<void> done{};
+    std::exception_ptr error{};
+};
+
+promise<void> storage::transact(std::function<void(changes&)> prepare) {
+    if (failed) throw std::runtime_error("Storage needs recovery");
+    transaction tx{std::move(prepare)};
+    auto completion=tx.done.get_promise();
+    waiting.push_back(&tx);
+    if (!running) {
+        running=true;
+        cardio::fire_and_forget(drain());
     }
+    co_await completion;
+}
+
+promise<void> storage::drain() {
+    // The first arrival starts I/O immediately. Only requests already queued
+    // behind that I/O can share the next sync; no timer delays lone requests.
+    std::vector<transaction*> group;
+    while (!waiting.empty()) {
+        try {
+            group.clear();
+            const bool disk=!directory.empty();
+            if (disk && sequence && sequence%128==0) co_await checkpoint();
+            const auto limit=grouped && disk?std::min<uint64_t>(32,128-sequence%128):1;
+            std::vector<changes> updates;
+            std::vector<allocation*> dirty;
+            string log;
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(1);
+            do {
+                auto* tx=waiting.front();
+                group.push_back(tx);
+                waiting.pop_front();
+                tx->wait.finish();
+                changes batch;
+                try {
+                    tx->prepare(batch);
+                } catch (const http_error&) {
+                    tx->error=std::current_exception();
+                    continue;
+                }
+                if (batch.empty()) continue;
+                if (disk) {
+                    string payload;
+                    for (auto& [key,row]:batch) {
+                        encode(payload,key,row?&*row:nullptr);
+                        if (row) for (auto& part:row->chunks)
+                            if (part.pin && part.pin->dirty) dirty.push_back(part.pin.get());
+                    }
+                    log+=frame(++sequence,std::move(payload));
+                }
+                updates.push_back(std::move(batch));
+                if (limit>1) exchange_rows(*this,updates.back());
+            } while (!waiting.empty() && group.size()<limit && log.size()<(1U<<20) &&
+                     std::chrono::steady_clock::now()<deadline);
+
+            if (limit>1) for (auto it=updates.rbegin();it!=updates.rend();++it) exchange_rows(*this,*it);
+            if (disk && !updates.empty()) {
+                // Each batch pins even intermediate payloads until sync. Only
+                // these allocations can be marked clean after this fsync.
+                if (!dirty.empty()) {
+                    failure_point("data-sync");
+                    metrics::timer elapsed(metrics::data_sync);
+#ifdef _WIN32
+                    checked_file(FlushFileBuffers(data));
+#else
+                    co_await fs::fsync(io,data);
+#endif
+                    elapsed.finish();
+                    for (auto pin:dirty) pin->dirty=false;
+                }
+#ifdef _WIN32
+                co_await save(journal,std::move(log),journal_offset,true);
+#else
+                co_await save(io,journal,std::move(log),true);
+#endif
+                if (metrics::enabled) metrics::transactions.calls+=updates.size();
+            }
+            for (auto& batch:updates) exchange_rows(*this,batch);
+        } catch (...) {
+            // Never append after an uncertain or partial transaction.
+            failed=true;
+            auto failure=std::current_exception();
+            for (auto tx:group) tx->done.reject(failure);
+            while (!waiting.empty()) {
+                auto tx=waiting.front();
+                waiting.pop_front();
+                tx->done.reject(failure);
+            }
+            break;
+        }
+        for (auto tx:group) {
+            if (tx->error) tx->done.reject(tx->error);
+            else tx->done.resolve();
+        }
+    }
+    running=false;
 }
 } // namespace fasrite

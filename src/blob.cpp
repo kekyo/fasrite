@@ -662,11 +662,12 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
     if (read && (comp=="blobs" || comp=="list")) {
         // Take the listing after earlier queued mutations have committed. Disk
         // synchronization can suspend a writer after it has accepted a request.
-        auto guard=std::move(co_await store.lock());
-        if ((comp=="blobs"?!container.empty():directory) && !store.rows.contains(container_key))
-            throw http_error{404,"ContainerNotFound"};
-        auto body=comp=="blobs"?find_tags(store,container,ctx.query):list(store,ctx,directory?container:string{});
-        guard.release();
+        string body;
+        co_await store.transact([&](changes&) {
+            if ((comp=="blobs"?!container.empty():directory) && !store.rows.contains(container_key))
+                throw http_error{404,"ContainerNotFound"};
+            body=comp=="blobs"?find_tags(store,container,ctx.query):list(store,ctx,directory?container:string{});
+        });
         co_await out.reply(200,body,ctx.common+"Content-Type: application/xml\r\n");
         co_return;
     }
@@ -703,288 +704,286 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
         co_return;
     }
 
-    auto guard=std::move(co_await store.lock());
-    // A concurrent writer can turn a create into an overwrite during upload.
-    if (ctx.query.contains("sig") && req.get("authorization").empty()) ctx.authenticate("blob",store);
-    if (!directory && (!store.rows.contains(container_key) ||
-        get(store.rows.at(container_key).fields,"@identity")!=original)) throw http_error{404,"ContainerNotFound"};
-    auto it=store.rows.find(key);
-    auto current=it==store.rows.end()?nullptr:&it->second;
-    if (current) {
-        refresh_lease(*current);
-        if (!tags_match(*current,req.get("x-ms-if-tags"))) throw http_error{412,"ConditionNotMet"};
-        if (comp!="lease") check_lease(req,*current,directory,!directory || req.method=="DELETE");
-    }
-    changes batch;
     int status=201;
     string extra;
-    if (req.method=="DELETE") {
-        if (!current) throw http_error{404,directory?"ContainerNotFound":"BlobNotFound"};
-        if (key==base && !version.empty()) throw http_error{403,"OperationNotAllowedOnRootBlob"};
-        conditions(req,current,false);
-        batch[key]=std::nullopt;
-        if (directory) {
-            for (string prefix: {"b/","s/","u/","v/"}) erase_prefix(store,batch,prefix+container+"/");
-        } else if (snapshot.empty() && version.empty()) {
-            auto mode=req.get("x-ms-delete-snapshots");
-            auto found=store.rows.lower_bound(snapshots);
-            if (mode.empty() && found!=store.rows.end() && found->first.starts_with(snapshots))
-                throw http_error{409,"SnapshotsPresent"};
-            if (mode=="only") batch.erase(key);
-            else erase_prefix(store,batch,block_prefix(ctx));
-            erase_prefix(store,batch,snapshots);
+    co_await store.transact([&](changes& batch) {
+        // A concurrent writer can turn a create into an overwrite during upload.
+        if (ctx.query.contains("sig") && req.get("authorization").empty()) ctx.authenticate("blob",store);
+        if (!directory && (!store.rows.contains(container_key) ||
+            get(store.rows.at(container_key).fields,"@identity")!=original)) throw http_error{404,"ContainerNotFound"};
+        auto it=store.rows.find(key);
+        auto current=it==store.rows.end()?nullptr:&it->second;
+        if (current) {
+            refresh_lease(*current);
+            if (!tags_match(*current,req.get("x-ms-if-tags"))) throw http_error{412,"ConditionNotMet"};
+            if (comp!="lease") check_lease(req,*current,directory,!directory || req.method=="DELETE");
         }
-        status=202;
-        if (!directory) extra="x-ms-delete-type-permanent: true\r\n";
-    } else if (req.method!="PUT") throw http_error{405,"UnsupportedHttpVerb"};
-    else if (comp=="tags" || comp=="tier") {
-        if (!current) throw http_error{404,"BlobNotFound"};
-        auto row=*current;
-        if (comp=="tags") {
-            set_tags(row,control);
-            status=204;
-        } else {
-            if (get(row.fields,"x-ms-blob-type")!="BlockBlob") throw http_error{409,"InvalidBlobType"};
-            row.fields["x-ms-access-tier"]=req.get("x-ms-access-tier");
-            row.fields["x-ms-access-tier-inferred"]="false";
-            row.fields["x-ms-access-tier-change-time"]=http_date();
+        if (req.method=="DELETE") {
+            if (!current) throw http_error{404,directory?"ContainerNotFound":"BlobNotFound"};
+            if (key==base && !version.empty()) throw http_error{403,"OperationNotAllowedOnRootBlob"};
+            conditions(req,current,false);
+            batch[key]=std::nullopt;
+            if (directory) {
+                for (string prefix: {"b/","s/","u/","v/"}) erase_prefix(store,batch,prefix+container+"/");
+            } else if (snapshot.empty() && version.empty()) {
+                auto mode=req.get("x-ms-delete-snapshots");
+                auto found=store.rows.lower_bound(snapshots);
+                if (mode.empty() && found!=store.rows.end() && found->first.starts_with(snapshots))
+                    throw http_error{409,"SnapshotsPresent"};
+                if (mode=="only") batch.erase(key);
+                else erase_prefix(store,batch,block_prefix(ctx));
+                erase_prefix(store,batch,snapshots);
+            }
+            status=202;
+            if (!directory) extra="x-ms-delete-type-permanent: true\r\n";
+        } else if (req.method!="PUT") throw http_error{405,"UnsupportedHttpVerb"};
+        else if (comp=="tags" || comp=="tier") {
+            if (!current) throw http_error{404,"BlobNotFound"};
+            auto row=*current;
+            if (comp=="tags") {
+                set_tags(row,control);
+                status=204;
+            } else {
+                if (get(row.fields,"x-ms-blob-type")!="BlockBlob") throw http_error{409,"InvalidBlobType"};
+                row.fields["x-ms-access-tier"]=req.get("x-ms-access-tier");
+                row.fields["x-ms-access-tier-inferred"]="false";
+                row.fields["x-ms-access-tier-change-time"]=http_date();
+                status=200;
+            }
+            batch[key]=std::move(row);
+        } else if (comp=="lease") {
+            if (!current) throw http_error{404,directory?"ContainerNotFound":"BlobNotFound"};
+            conditions(req,current,false);
+            auto row=*current;
+            extra=update_headers(row)+change_lease(req,row,status);
+            batch[key]=std::move(row);
+        } else if (comp=="seal") {
+            if (!current) throw http_error{404,"BlobNotFound"};
+            if (current->fields.at("x-ms-blob-type")!="AppendBlob") throw http_error{409,"InvalidBlobType"};
+            if (get(current->fields,"x-ms-blob-sealed")=="true") throw http_error{409,"BlobAlreadySealed"};
+            auto row=*current;
+            row.fields["x-ms-blob-sealed"]="true";
+            stamp(row);
+            extra=update_headers(row);
+            batch[key]=std::move(row);
             status=200;
         }
-        batch[key]=std::move(row);
-    } else if (comp=="lease") {
-        if (!current) throw http_error{404,directory?"ContainerNotFound":"BlobNotFound"};
-        conditions(req,current,false);
-        auto row=*current;
-        extra=update_headers(row)+change_lease(req,row,status);
-        batch[key]=std::move(row);
-    } else if (comp=="seal") {
-        if (!current) throw http_error{404,"BlobNotFound"};
-        if (current->fields.at("x-ms-blob-type")!="AppendBlob") throw http_error{409,"InvalidBlobType"};
-        if (get(current->fields,"x-ms-blob-sealed")=="true") throw http_error{409,"BlobAlreadySealed"};
-        auto row=*current;
-        row.fields["x-ms-blob-sealed"]="true";
-        stamp(row);
-        extra=update_headers(row);
-        batch[key]=std::move(row);
-        status=200;
-    }
-    else if (directory && comp=="acl") {
-        if (!current) throw http_error{404,"ContainerNotFound"};
-        conditions(req,current,false);
-        auto row=*current;
-        set_acl(row,control,"racwdxyltfmeiop");
-        auto access=req.get("x-ms-blob-public-access");
-        if (access.empty()) row.fields.erase("x-ms-blob-public-access");
-        else if (access=="blob" || access=="container") row.fields["x-ms-blob-public-access"]=access;
-        else throw http_error{400,"InvalidHeaderValue"};
-        stamp(row);
-        extra=update_headers(row);
-        batch[key]=std::move(row);
-        status=200;
-    }
-    else if (directory && comp.empty()) {
-        if (current) throw http_error{409,"ContainerAlreadyExists"};
-        if (container.size()<3 || container.size()>63) throw http_error{400,"OutOfRangeInput"};
-        if (container!="$root" && container!="$web" && (container.starts_with('-') || container.ends_with('-') ||
-            container.find("--")!=string::npos || container.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-")!=string::npos))
-            throw http_error{400,"InvalidResourceName"};
-        record row;
-        initialize(row);
-        row.fields["@identity"]=identifier();
-        set_properties(req,row);
-        auto access=req.get("x-ms-blob-public-access");
-        if (!access.empty()) row.fields["x-ms-blob-public-access"]=access;
-        extra=update_headers(row);
-        batch[key]=std::move(row);
-    } else if (comp=="metadata" || comp=="properties") {
-        if (!current) throw http_error{404,directory?"ContainerNotFound":"BlobNotFound"};
-        conditions(req,current,false);
-        auto row=*current;
-        if (comp=="metadata") set_metadata(req,row);
-        else {
-            auto action=req.get("x-ms-sequence-number-action");
-            if (!action.empty()) {
-                auto& value=row.fields.at("x-ms-blob-sequence-number");
-                auto n=numeric(value);
-                auto specified=req.get("x-ms-blob-sequence-number");
-                if (action=="increment") ++n;
-                else if (action=="max") n=std::max(n,numeric(specified));
-                else if (action=="update") n=numeric(specified);
-                else throw http_error{400,"InvalidHeaderValue"};
-                value=std::to_string(n);
-                extra+="x-ms-blob-sequence-number: "+value+"\r\n";
-            } else if (req.get("x-ms-blob-content-length").empty()) content_properties(req,row);
-            if (auto size=req.get("x-ms-blob-content-length"); !size.empty()) {
-                auto length=numeric(size);
-                if (length%512 || row.fields["x-ms-blob-type"]!="PageBlob") throw http_error{400,"InvalidHeaderValue"};
-                if (length>row.size) row.chunks.push_back({nullptr,extent::hole,length-row.size});
-                else {
-                    row.chunks=slice(row,0,length);
-                    replace_pages(row,length,row.size,true);
+        else if (directory && comp=="acl") {
+            if (!current) throw http_error{404,"ContainerNotFound"};
+            conditions(req,current,false);
+            auto row=*current;
+            set_acl(row,control,"racwdxyltfmeiop");
+            auto access=req.get("x-ms-blob-public-access");
+            if (access.empty()) row.fields.erase("x-ms-blob-public-access");
+            else if (access=="blob" || access=="container") row.fields["x-ms-blob-public-access"]=access;
+            else throw http_error{400,"InvalidHeaderValue"};
+            stamp(row);
+            extra=update_headers(row);
+            batch[key]=std::move(row);
+            status=200;
+        }
+        else if (directory && comp.empty()) {
+            if (current) throw http_error{409,"ContainerAlreadyExists"};
+            if (container.size()<3 || container.size()>63) throw http_error{400,"OutOfRangeInput"};
+            if (container!="$root" && container!="$web" && (container.starts_with('-') || container.ends_with('-') ||
+                container.find("--")!=string::npos || container.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-")!=string::npos))
+                throw http_error{400,"InvalidResourceName"};
+            record row;
+            initialize(row);
+            row.fields["@identity"]=identifier();
+            set_properties(req,row);
+            auto access=req.get("x-ms-blob-public-access");
+            if (!access.empty()) row.fields["x-ms-blob-public-access"]=access;
+            extra=update_headers(row);
+            batch[key]=std::move(row);
+        } else if (comp=="metadata" || comp=="properties") {
+            if (!current) throw http_error{404,directory?"ContainerNotFound":"BlobNotFound"};
+            conditions(req,current,false);
+            auto row=*current;
+            if (comp=="metadata") set_metadata(req,row);
+            else {
+                auto action=req.get("x-ms-sequence-number-action");
+                if (!action.empty()) {
+                    auto& value=row.fields.at("x-ms-blob-sequence-number");
+                    auto n=numeric(value);
+                    auto specified=req.get("x-ms-blob-sequence-number");
+                    if (action=="increment") ++n;
+                    else if (action=="max") n=std::max(n,numeric(specified));
+                    else if (action=="update") n=numeric(specified);
+                    else throw http_error{400,"InvalidHeaderValue"};
+                    value=std::to_string(n);
+                    extra+="x-ms-blob-sequence-number: "+value+"\r\n";
+                } else if (req.get("x-ms-blob-content-length").empty()) content_properties(req,row);
+                if (auto size=req.get("x-ms-blob-content-length"); !size.empty()) {
+                    auto length=numeric(size);
+                    if (length%512 || row.fields["x-ms-blob-type"]!="PageBlob") throw http_error{400,"InvalidHeaderValue"};
+                    if (length>row.size) row.chunks.push_back({nullptr,extent::hole,length-row.size});
+                    else {
+                        row.chunks=slice(row,0,length);
+                        replace_pages(row,length,row.size,true);
+                    }
+                    row.size=length;
                 }
-                row.size=length;
             }
-        }
-        stamp(row);
-        extra+=update_headers(row);
-        batch[key]=std::move(row);
-        status=200;
-    } else if (directory || slash==string::npos || !snapshot.empty()) throw http_error{400,"InvalidOperation"};
-    else if (comp=="snapshot") {
-        if (!current) throw http_error{404,"BlobNotFound"};
-        conditions(req,current,false);
-        auto time=iso_date();
-        auto copy=*current;
-        copy.fields["@snapshot"]=time;
-        if (versioning) batch[base]=*current;
-        if (std::any_of(req.fields.begin(),req.fields.end(),[](const auto& p){return lower(p.first).starts_with("x-ms-meta-");}))
-            set_metadata(req,copy);
-        batch[snapshots+time]=std::move(copy);
-        extra=update_headers(*current)+"x-ms-snapshot: "+time+"\r\n";
-    } else if (comp=="block") {
-        auto id=get(ctx.query,"blockid");
-        if (id.empty() || id.size()>88 || id.size()%4 || id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=")!=string::npos)
-            throw http_error{400,"InvalidBlockId"};
-        auto prefix=block_prefix(ctx);
-        auto first=store.rows.lower_bound(prefix);
-        if (first!=store.rows.end() && first->first.starts_with(prefix) &&
-            first->first.substr(prefix.size()).find_last_not_of('=')!=id.find_last_not_of('='))
-            throw http_error{400,"InvalidBlobOrBlock"};
-        extra=integrity_headers(req,payload);
-        batch[prefix+id]=std::move(payload);
-    } else if (comp=="appendblock" || comp=="page") {
-        if (!current) throw http_error{404,"BlobNotFound"};
-        conditions(req,current,false);
-        auto row=*current;
-        if (comp=="appendblock") {
-            if (row.fields["x-ms-blob-type"]!="AppendBlob") throw http_error{409,"InvalidBlobType"};
-            if (get(row.fields,"x-ms-blob-sealed")=="true") throw http_error{409,"BlobIsSealed"};
-            if (!payload.size) throw http_error{400,"InvalidHeaderValue"};
-            auto pos=req.get("x-ms-blob-condition-appendpos");
-            auto max=req.get("x-ms-blob-condition-maxsize");
-            if (!pos.empty() && numeric(pos)!=row.size) throw http_error{412,"AppendPositionConditionNotMet"};
-            if (!max.empty() && numeric(max)<row.size+payload.size) throw http_error{412,"MaxBlobSizeConditionNotMet"};
-            extra="x-ms-blob-append-offset: "+std::to_string(row.size)+"\r\n";
-            row.size+=payload.size;
-            row.chunks.insert(row.chunks.end(),payload.chunks.begin(),payload.chunks.end());
-            auto& count=row.fields["x-ms-blob-committed-block-count"];
-            count=std::to_string(numeric(count)+1);
-            extra+="x-ms-blob-committed-block-count: "+count+"\r\n";
-        } else {
-            if (row.fields["x-ms-blob-type"]!="PageBlob") throw http_error{409,"InvalidBlobType"};
-            auto seq=numeric(row.fields.at("x-ms-blob-sequence-number"));
-            for (auto op : {"eq","lt","le"}) {
-                auto value=req.get(string("x-ms-if-sequence-number-")+op);
-                if (value.empty()) continue;
-                auto n=numeric(value);
-                if (string_view(op)=="eq"?seq!=n:string_view(op)=="lt"?seq>=n:seq>n)
-                    throw http_error{412,"SequenceNumberConditionNotMet"};
-            }
-            update_pages(row,req,payload);
-            extra="x-ms-blob-sequence-number: "+std::to_string(seq)+"\r\n";
-        }
-        stamp(row);
-        extra+=update_headers(row)+integrity_headers(req,payload);
-        batch[key]=std::move(row);
-    } else if (comp.empty() || comp=="blocklist") {
-        if (current && req.get("if-none-match")=="*") throw http_error{409,"BlobAlreadyExists"};
-        conditions(req,current,false);
-        auto row=std::move(payload);
-        initialize(row);
-        if (!copying || req.get("x-ms-copy-source-tag-option")!="COPY") {
-            if (copying) std::erase_if(row.fields,[](const auto& field){return field.first.starts_with("@tag/");});
-            inline_tags(row,req.get("x-ms-tags"));
-        }
-        if (current) row.fields["x-ms-creation-time"]=current->fields.at("x-ms-creation-time");
-        if (current && get(current->fields,"x-ms-lease-status")=="locked")
-            for (auto name: {"@lease","@duration","@until","x-ms-lease-status","x-ms-lease-state","x-ms-lease-duration"})
-                if (current->fields.contains(name)) row.fields[name]=current->fields.at(name);
-        if (copying && std::any_of(req.fields.begin(),req.fields.end(),[](auto& h){return lower(h.first).starts_with("x-ms-meta-");}))
-            set_metadata(req,row);
-        else set_properties(req,row);
-        if (!copying || !type.empty()) {
-            content_properties(req,row,copying && req.get("x-ms-copy-source-blob-properties")!="false");
-            row.fields["x-ms-blob-type"]=type;
-        }
-        if (copying && !type.empty()) {
-            extra=integrity_headers(req,row);
-        } else if (copying) {
-            auto id=identifier();
-            row.fields["x-ms-copy-id"]=id;
-            row.fields["x-ms-copy-status"]="success";
-            row.fields["x-ms-copy-source"]=req.get("x-ms-copy-source");
-            row.fields["x-ms-copy-completion-time"]=http_date();
-            row.fields["x-ms-copy-progress"]=std::to_string(row.size)+"/"+std::to_string(row.size);
-            if (type.empty()) {
-                status=202;
-                extra="x-ms-copy-id: "+id+"\r\nx-ms-copy-status: success\r\n";
-                if (!req.get("x-ms-source-content-md5").empty()) extra+="Content-MD5: "+row.fields["Content-MD5"]+"\r\n";
-            }
-        } else if (comp=="blocklist") {
-            row.fields["x-ms-blob-type"]="BlockBlob";
-            assemble(store,ctx,current,control,row);
-        } else if (type=="PageBlob") {
-            auto n=numeric(req.get("x-ms-blob-content-length"));
-            if (n%512) throw http_error{400,"InvalidHeaderValue"};
-            if (n) row.chunks.push_back({nullptr,extent::hole,n});
-            row.size=n;
-            auto seq=req.get("x-ms-blob-sequence-number");
-            row.fields["x-ms-blob-sequence-number"]=seq.empty()?"0":std::to_string(numeric(seq));
-            extra="x-ms-blob-sequence-number: "+row.fields["x-ms-blob-sequence-number"]+"\r\n";
-        } else if (type=="AppendBlob") {
-            row.fields["x-ms-blob-committed-block-count"]="0";
-            row.fields["x-ms-blob-sealed"]="false";
-        }
-        else if (type=="BlockBlob") extra=integrity_headers(req,row);
-        else throw http_error{400,"InvalidBlobType"};
-        if (row.fields["x-ms-blob-type"]=="BlockBlob") {
-            auto tier=req.get("x-ms-access-tier");
-            row.fields["x-ms-access-tier"]=tier.empty()?"Hot":string(tier);
-            row.fields["x-ms-access-tier-inferred"]=tier.empty()?"true":"false";
-        }
-        if (versioning) {
-            auto old=store.rows.lower_bound(versions);
-            auto previous=current;
-            if (!previous && old!=store.rows.end() && old->first.starts_with(versions)) previous=&old->second;
-            if (previous && get(previous->fields,"x-ms-blob-type")!=row.fields.at("x-ms-blob-type"))
-                throw http_error{409,"InvalidBlobType"};
-        }
-        extra+=update_headers(row);
-        erase_prefix(store,batch,block_prefix(ctx));
-        batch[key]=std::move(row);
-    } else throw http_error{501,"NotImplemented"};
-    if (key==base && batch.contains(base) && version.empty() &&
-        (comp.empty() || comp=="blocklist" || comp=="metadata" || comp=="snapshot")) {
-        if (current && (versioning || current->fields.contains("x-ms-version-id"))) {
-            auto old=*current;
-            old.fields.erase("x-ms-is-current-version");
-            old.fields["x-ms-lease-state"]="available";
-            old.fields["x-ms-lease-status"]="unlocked";
-            auto id=get(old.fields,"x-ms-version-id");
-            if (id.empty()) old.fields["x-ms-version-id"]=id=iso_date();
-            batch[versions+id]=std::move(old);
-        }
-        if (batch[base] && versioning) {
+            stamp(row);
+            extra+=update_headers(row);
+            batch[key]=std::move(row);
+            status=200;
+        } else if (directory || slash==string::npos || !snapshot.empty()) throw http_error{400,"InvalidOperation"};
+        else if (comp=="snapshot") {
+            if (!current) throw http_error{404,"BlobNotFound"};
+            conditions(req,current,false);
             auto time=iso_date();
-            auto& fields=batch[base]->fields;
-            fields["x-ms-version-id"]=time;
-            fields["x-ms-is-current-version"]="true";
-            extra+="x-ms-version-id: "+time+"\r\n";
-        } else if (batch[base]) {
-            batch[base]->fields.erase("x-ms-version-id");
-            batch[base]->fields.erase("x-ms-is-current-version");
+            auto copy=*current;
+            copy.fields["@snapshot"]=time;
+            if (versioning) batch[base]=*current;
+            if (std::any_of(req.fields.begin(),req.fields.end(),[](const auto& p){return lower(p.first).starts_with("x-ms-meta-");}))
+                set_metadata(req,copy);
+            batch[snapshots+time]=std::move(copy);
+            extra=update_headers(*current)+"x-ms-snapshot: "+time+"\r\n";
+        } else if (comp=="block") {
+            auto id=get(ctx.query,"blockid");
+            if (id.empty() || id.size()>88 || id.size()%4 || id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=")!=string::npos)
+                throw http_error{400,"InvalidBlockId"};
+            auto prefix=block_prefix(ctx);
+            auto first=store.rows.lower_bound(prefix);
+            if (first!=store.rows.end() && first->first.starts_with(prefix) &&
+                first->first.substr(prefix.size()).find_last_not_of('=')!=id.find_last_not_of('='))
+                throw http_error{400,"InvalidBlobOrBlock"};
+            extra=integrity_headers(req,payload);
+            batch[prefix+id]=std::move(payload);
+        } else if (comp=="appendblock" || comp=="page") {
+            if (!current) throw http_error{404,"BlobNotFound"};
+            conditions(req,current,false);
+            auto row=*current;
+            if (comp=="appendblock") {
+                if (row.fields["x-ms-blob-type"]!="AppendBlob") throw http_error{409,"InvalidBlobType"};
+                if (get(row.fields,"x-ms-blob-sealed")=="true") throw http_error{409,"BlobIsSealed"};
+                if (!payload.size) throw http_error{400,"InvalidHeaderValue"};
+                auto pos=req.get("x-ms-blob-condition-appendpos");
+                auto max=req.get("x-ms-blob-condition-maxsize");
+                if (!pos.empty() && numeric(pos)!=row.size) throw http_error{412,"AppendPositionConditionNotMet"};
+                if (!max.empty() && numeric(max)<row.size+payload.size) throw http_error{412,"MaxBlobSizeConditionNotMet"};
+                extra="x-ms-blob-append-offset: "+std::to_string(row.size)+"\r\n";
+                row.size+=payload.size;
+                row.chunks.insert(row.chunks.end(),payload.chunks.begin(),payload.chunks.end());
+                auto& count=row.fields["x-ms-blob-committed-block-count"];
+                count=std::to_string(numeric(count)+1);
+                extra+="x-ms-blob-committed-block-count: "+count+"\r\n";
+            } else {
+                if (row.fields["x-ms-blob-type"]!="PageBlob") throw http_error{409,"InvalidBlobType"};
+                auto seq=numeric(row.fields.at("x-ms-blob-sequence-number"));
+                for (auto op : {"eq","lt","le"}) {
+                    auto value=req.get(string("x-ms-if-sequence-number-")+op);
+                    if (value.empty()) continue;
+                    auto n=numeric(value);
+                    if (string_view(op)=="eq"?seq!=n:string_view(op)=="lt"?seq>=n:seq>n)
+                        throw http_error{412,"SequenceNumberConditionNotMet"};
+                }
+                update_pages(row,req,payload);
+                extra="x-ms-blob-sequence-number: "+std::to_string(seq)+"\r\n";
+            }
+            stamp(row);
+            extra+=update_headers(row)+integrity_headers(req,payload);
+            batch[key]=std::move(row);
+        } else if (comp.empty() || comp=="blocklist") {
+            if (current && req.get("if-none-match")=="*") throw http_error{409,"BlobAlreadyExists"};
+            conditions(req,current,false);
+            auto row=std::move(payload);
+            initialize(row);
+            if (!copying || req.get("x-ms-copy-source-tag-option")!="COPY") {
+                if (copying) std::erase_if(row.fields,[](const auto& field){return field.first.starts_with("@tag/");});
+                inline_tags(row,req.get("x-ms-tags"));
+            }
+            if (current) row.fields["x-ms-creation-time"]=current->fields.at("x-ms-creation-time");
+            if (current && get(current->fields,"x-ms-lease-status")=="locked")
+                for (auto name: {"@lease","@duration","@until","x-ms-lease-status","x-ms-lease-state","x-ms-lease-duration"})
+                    if (current->fields.contains(name)) row.fields[name]=current->fields.at(name);
+            if (copying && std::any_of(req.fields.begin(),req.fields.end(),[](auto& h){return lower(h.first).starts_with("x-ms-meta-");}))
+                set_metadata(req,row);
+            else set_properties(req,row);
+            if (!copying || !type.empty()) {
+                content_properties(req,row,copying && req.get("x-ms-copy-source-blob-properties")!="false");
+                row.fields["x-ms-blob-type"]=type;
+            }
+            if (copying && !type.empty()) {
+                extra=integrity_headers(req,row);
+            } else if (copying) {
+                auto id=identifier();
+                row.fields["x-ms-copy-id"]=id;
+                row.fields["x-ms-copy-status"]="success";
+                row.fields["x-ms-copy-source"]=req.get("x-ms-copy-source");
+                row.fields["x-ms-copy-completion-time"]=http_date();
+                row.fields["x-ms-copy-progress"]=std::to_string(row.size)+"/"+std::to_string(row.size);
+                if (type.empty()) {
+                    status=202;
+                    extra="x-ms-copy-id: "+id+"\r\nx-ms-copy-status: success\r\n";
+                    if (!req.get("x-ms-source-content-md5").empty()) extra+="Content-MD5: "+row.fields["Content-MD5"]+"\r\n";
+                }
+            } else if (comp=="blocklist") {
+                row.fields["x-ms-blob-type"]="BlockBlob";
+                assemble(store,ctx,current,control,row);
+            } else if (type=="PageBlob") {
+                auto n=numeric(req.get("x-ms-blob-content-length"));
+                if (n%512) throw http_error{400,"InvalidHeaderValue"};
+                if (n) row.chunks.push_back({nullptr,extent::hole,n});
+                row.size=n;
+                auto seq=req.get("x-ms-blob-sequence-number");
+                row.fields["x-ms-blob-sequence-number"]=seq.empty()?"0":std::to_string(numeric(seq));
+                extra="x-ms-blob-sequence-number: "+row.fields["x-ms-blob-sequence-number"]+"\r\n";
+            } else if (type=="AppendBlob") {
+                row.fields["x-ms-blob-committed-block-count"]="0";
+                row.fields["x-ms-blob-sealed"]="false";
+            }
+            else if (type=="BlockBlob") extra=integrity_headers(req,row);
+            else throw http_error{400,"InvalidBlobType"};
+            if (row.fields["x-ms-blob-type"]=="BlockBlob") {
+                auto tier=req.get("x-ms-access-tier");
+                row.fields["x-ms-access-tier"]=tier.empty()?"Hot":string(tier);
+                row.fields["x-ms-access-tier-inferred"]=tier.empty()?"true":"false";
+            }
+            if (versioning) {
+                auto old=store.rows.lower_bound(versions);
+                auto previous=current;
+                if (!previous && old!=store.rows.end() && old->first.starts_with(versions)) previous=&old->second;
+                if (previous && get(previous->fields,"x-ms-blob-type")!=row.fields.at("x-ms-blob-type"))
+                    throw http_error{409,"InvalidBlobType"};
+            }
+            extra+=update_headers(row);
+            erase_prefix(store,batch,block_prefix(ctx));
+            batch[key]=std::move(row);
+        } else throw http_error{501,"NotImplemented"};
+        if (key==base && batch.contains(base) && version.empty() &&
+            (comp.empty() || comp=="blocklist" || comp=="metadata" || comp=="snapshot")) {
+            if (current && (versioning || current->fields.contains("x-ms-version-id"))) {
+                auto old=*current;
+                old.fields.erase("x-ms-is-current-version");
+                old.fields["x-ms-lease-state"]="available";
+                old.fields["x-ms-lease-status"]="unlocked";
+                auto id=get(old.fields,"x-ms-version-id");
+                if (id.empty()) old.fields["x-ms-version-id"]=id=iso_date();
+                batch[versions+id]=std::move(old);
+            }
+            if (batch[base] && versioning) {
+                auto time=iso_date();
+                auto& fields=batch[base]->fields;
+                fields["x-ms-version-id"]=time;
+                fields["x-ms-is-current-version"]="true";
+                extra+="x-ms-version-id: "+time+"\r\n";
+            } else if (batch[base]) {
+                batch[base]->fields.erase("x-ms-version-id");
+                batch[base]->fields.erase("x-ms-is-current-version");
+            }
         }
-    }
-    if (comp!="lease" && batch.contains(key) && batch[key]) {
-        auto& properties=batch[key]->fields;
-        if (get(properties,"x-ms-lease-status")=="unlocked") {
-            properties.erase("@lease");
-            properties.erase("@duration");
-            properties["x-ms-lease-state"]="available";
+        if (comp!="lease" && batch.contains(key) && batch[key]) {
+            auto& properties=batch[key]->fields;
+            if (get(properties,"x-ms-lease-status")=="unlocked") {
+                properties.erase("@lease");
+                properties.erase("@duration");
+                properties["x-ms-lease-state"]="available";
+            }
         }
-    }
-    co_await store.commit(std::move(batch));
-    guard.release();
+    });
     co_await out.reply(status,{},ctx.common+extra);
 }
 

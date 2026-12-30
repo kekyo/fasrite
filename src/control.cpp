@@ -147,11 +147,9 @@ promise<bool> handle_control(storage& store,context& ctx,body_reader& in,respons
                 "<RetentionPolicy><Enabled>false</Enabled></RetentionPolicy></Logging><Cors/></StorageServiceProperties>":found->second.fields.at("xml");
             co_await out.reply(200,body,ctx.common+"Content-Type: application/xml\r\n");
         } else if (req.method=="PUT") {
-            changes batch;
-            batch["@service"]=service_config(std::move(text));
-            auto lock=std::move(co_await store.lock());
-            co_await store.commit(std::move(batch));
-            lock.release();
+            co_await store.transact([&](changes& batch) {
+                batch["@service"]=service_config(std::move(text));
+            });
             co_await out.reply(202,{},ctx.common);
         } else throw http_error{405,"UnsupportedHttpVerb"};
         co_return true;

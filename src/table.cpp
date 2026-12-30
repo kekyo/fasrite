@@ -389,12 +389,11 @@ static table_reply transaction(const storage& store,const context& ctx,const str
 
 static promise<void> serve_table(storage& store,const context& ctx,body_reader& in,response_writer& out) {
     auto body=co_await read_text(in);
-    auto lock=std::move(co_await store.lock());
-    changes batch;
-    auto reply=ctx.path=="$batch" && ctx.req.method=="POST"?
-        transaction(store,ctx,body,batch):operate(store,ctx,body,batch);
-    if (!batch.empty()) co_await store.commit(std::move(batch));
-    lock.release();
+    table_reply reply;
+    co_await store.transact([&](changes& batch) {
+        reply=ctx.path=="$batch" && ctx.req.method=="POST"?
+            transaction(store,ctx,body,batch):operate(store,ctx,body,batch);
+    });
     co_await out.reply(reply.status,reply.body,ctx.common+reply.headers);
 }
 

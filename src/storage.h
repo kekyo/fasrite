@@ -1,5 +1,6 @@
 #pragma once
 #include "http.h"
+#include <deque>
 #include <map>
 #include <memory>
 #include <optional>
@@ -50,13 +51,17 @@ class storage {
     uint64_t tail = 0, sequence = 0;
     std::shared_ptr<free_ranges> available = std::make_shared<free_ranges>();
     void restore_ranges();
-    bool failed = false;
+    struct transaction;
+    std::deque<transaction*> waiting;
+    bool grouped=false, running=false, failed=false;
+    promise<void> drain();
     promise<void> checkpoint();
     void replay(string_view bytes, bool snapshot);
 public:
     /// Create an empty store.
     /// @param queue Shared dispatcher ring.
-    explicit storage(io_engine& queue) : io(queue) {}
+    /// @param group Allow pending updates to share durable synchronization.
+    explicit storage(io_engine& queue,bool group=false) : io(queue),grouped(group) {}
     storage(const storage&) = delete;
     storage& operator=(const storage&) = delete;
     ~storage();
@@ -65,11 +70,7 @@ public:
     string owner; ///< Account owning the metadata and extents.
     const registry* peers=nullptr; ///< Service-local accounts available for authorized copies.
     std::map<string, record, std::less<>> rows; ///< Ordered record index.
-    cardio::primitives::mutex writer; ///< Hold from validation through commit, never across network I/O.
 
-    /// Enter the writer critical section.
-    /// @return Guard for validation and publication.
-    promise<cardio::primitives::lock_handle> lock();
 
     /// Restore a service directory before accepting requests.
     /// @param root Local storage root, or empty for memory mode.
@@ -90,10 +91,10 @@ public:
     /// @param out HTTP output stream.
     /// @return Transfer completion.
     promise<void> send(const record& row, response_writer& out);
-    /// Publish a transaction while holding the writer mutex.
-    /// @param batch Staged changes.
-    /// @return Completion after journal sync and publication.
-    promise<void> commit(changes batch);
+    /// Serialize preparation and publish one atomic update after durable synchronization.
+    /// @param prepare Synchronous validation and staging callback, in arrival order.
+    /// @return Completion once published, or the error from validation or storage.
+    promise<void> transact(std::function<void(changes&)> prepare);
 };
 
 struct context;
