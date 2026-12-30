@@ -1,9 +1,16 @@
+/* fasrite - Faster native Azurite implementation
+ * Copyright (c) Kouji Matsui. (@kekyo@mi.kekyo.net)
+ * Under MIT.
+ * https://github.com/kekyo/fasrite/
+ */
+
 #pragma once
 #include "http.h"
 #include <deque>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 
 namespace fasrite {
 /// Metadata and query-string values indexed by name.
@@ -19,12 +26,74 @@ struct extent {
     uint64_t offset; ///< First byte within the backing store.
     uint64_t size;   ///< Number of referenced bytes.
     std::shared_ptr<allocation> pin{}; ///< Keep the original disk allocation alive across slices.
+    uint64_t logical=0; ///< Relative start within its immutable leaf.
+};
+
+/// Copy-on-write payload index. Logical offsets are relative to each leaf,
+/// so a splice can reuse untouched leaves at a different logical position.
+class extent_list {
+    struct leaf {
+        uint64_t bytes=0,inline_bytes=0;
+        std::vector<extent> items;
+    };
+    struct segment {
+        uint64_t offset;
+        size_t first;
+        std::shared_ptr<leaf> data;
+    };
+    struct layout {
+        std::vector<segment> segments;
+        size_t count=0;
+        uint64_t bytes=0,inline_bytes=0;
+    };
+    std::shared_ptr<layout> root;
+    layout& edit();
+    void link(const std::shared_ptr<leaf>& data);
+    size_t locate(size_t index) const;
+    extent& writable(size_t index);
+    friend class storage;
+public:
+    /// @return Number of extents, including holes.
+    size_t size() const { return root?root->count:0; }
+    /// @return True for an empty payload.
+    bool empty() const { return !size(); }
+    /// @return Byte count stored directly in metadata in file mode.
+    uint64_t inline_size() const { return root?root->inline_bytes:0; }
+    /// @param index Valid zero-based extent index.
+    /// @return Borrowed extent until the next mutation.
+    const extent& operator[](size_t index) const;
+    /// @return Whether appending can safely grow the final allocation.
+    bool private_tail() const { return root && root.unique() && root->segments.back().data.unique(); }
+    /// @return First extent of a nonempty list.
+    const extent& front() const { return (*this)[0]; }
+    /// @return Last extent of a nonempty list.
+    const extent& back() const { return root->segments.back().data->items.back(); }
+    /// Append an immutable slice.
+    /// @param part New slice to pin.
+    void push_back(extent part);
+    /// Extend the last unpublished contiguous extent.
+    /// @param bytes Additional bytes.
+    void extend(uint64_t bytes);
+    /// Append a disjoint list in logical order.
+    /// @param other Pinned source, distinct from this list.
+    void append(const extent_list& other);
+    /// Select an immutable subrange, sharing whole leaves.
+    /// @param start Logical start byte.
+    /// @param length Number of bytes requested.
+    /// @return Pinned slices up to the end of the payload.
+    extent_list range(uint64_t start,uint64_t length) const;
+    /// @param index Extent index or size() for the end.
+    /// @return Logical offset.
+    uint64_t offset(size_t index) const;
+    /// @param other Previous contents.
+    /// @return Number of leading extents sharing the same leaves.
+    size_t shared_prefix(const extent_list& other) const;
 };
 
 /// A storage record. Copies pin their payloads across asynchronous reads.
 struct record {
     properties fields; ///< Persisted service properties.
-    std::vector<extent> chunks; ///< Payload in logical order.
+    extent_list chunks; ///< Payload in logical order.
     uint64_t size = 0; ///< Logical byte length.
     uint64_t encoded_size = 0; ///< Framed payload contribution, including this key.
     std::shared_ptr<const table_value> decoded{}; ///< Typed Table data, rebuilt from the journal on restart.
@@ -38,6 +107,14 @@ using changes = std::map<string, std::optional<record>>;
 /// @param previous Finalized value for preceding chunks.
 /// @return Finalized CRC64.
 uint64_t crc64(string_view input, uint64_t previous = 0);
+
+/// CPU capacity shared by Blob accounts. Only the I/O dispatcher reserves slots.
+struct digest_pool {
+    cardio::dispatcher& primary; ///< All I/O and publication stay here.
+    cardio::dispatcher& workers; ///< Independent checksum continuations.
+    size_t limit; ///< Maximum running and queued chunks combined.
+    size_t active=0; ///< Reserved on the I/O thread until the worker returns.
+};
 
 /// Service-local index with optional journal and immutable file extents.
 class storage {
@@ -70,12 +147,22 @@ class storage {
     struct checkpoint_view {
         std::optional<string> cursor;
         changes originals;
+        std::set<string> keys;
+        bool delta=false;
     };
     uint64_t index_bytes=0;
     std::optional<checkpoint_view> freezing;
     bool encode_piece(string& block);
     promise<void> checkpoint(bool rotating);
-    void replay(string_view bytes, bool snapshot);
+    void replay(string_view bytes,bool snapshot,bool delta=false);
+    static constexpr unsigned max_deltas=3;
+    std::set<string> changed_keys;
+    uint64_t saved_sequence=0,delta_bytes=0;
+    unsigned generations=0;
+    promise<void> publish(const string& name);
+    promise<void> publish_head(uint64_t seq,unsigned count);
+    promise<void> restore_deltas();
+    promise<void> retire(unsigned count);
 public:
     /// Create an empty store.
     /// @param queue Shared dispatcher ring.
@@ -88,9 +175,13 @@ public:
 
     using registry=std::map<string,storage*,std::less<>>;
     string owner; ///< Account owning the metadata and extents.
+    digest_pool* digests=nullptr; ///< Optional process-wide checksum workers.
     const registry* peers=nullptr; ///< Service-local accounts available for authorized copies.
     std::map<string, record, std::less<>> rows; ///< Ordered record index.
 
+
+    /// Current Blob keys grouped by tag name and value, in listing order.
+    std::map<std::pair<string,string>,std::set<string>> tag_keys;
 
     /// Limit logical in-memory payloads, including all categories in this store.
     /// @param bytes New ceiling in bytes.
@@ -121,13 +212,16 @@ public:
     /// @param bytes Payload, consumed only on success.
     /// @return Whether a separate extent write can be omitted.
     bool embed(record& row,string& bytes) const;
+    /// A synchronous observer can return an empty optional. A suspended one
+    /// must complete before the reader reuses or transfers its buffer.
+    using observer=std::function<std::optional<promise<void>>(string_view)>;
     /// Receive a body into a private record, preserving byte order.
     /// @param row Unpublished destination.
     /// @param in Bounded HTTP input.
     /// @param allow_inline Consider embedding the entire body in the journal.
-    /// @param consume Synchronous checksum callback before ownership transfer.
+    /// @param consume Checksum callback before ownership transfer.
     /// @return Completion of all payload writes.
-    promise<void> upload(record& row,body_reader& in,bool allow_inline,const std::function<void(string_view)>& consume);
+    promise<void> upload(record& row,body_reader& in,bool allow_inline,const observer& consume);
     /// Stream the logical contents of a pinned record.
     /// @param row Stable copy of the record.
     /// @param out HTTP output stream.

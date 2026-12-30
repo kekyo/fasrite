@@ -1,18 +1,26 @@
+/* fasrite - Faster native Azurite implementation
+ * Copyright (c) Kouji Matsui. (@kekyo@mi.kekyo.net)
+ * Under MIT.
+ * https://github.com/kekyo/fasrite/
+ */
+
 #pragma once
 #include "azure.h"
 #include <variant>
 
 namespace fasrite {
-/// Written page intervals indexed by offset with exclusive ends.
-using page_intervals=std::map<uint64_t,uint64_t>;
+/// Encode a page's starting offset in numeric order in a property map.
+/// @param start Logical byte position.
+/// @return Private metadata key.
+string page_key(uint64_t start);
 
 /// Select overlapping entries from disjoint ordered page ranges.
-/// @param ranges Written pages, keyed by start offset.
+/// @param ranges Properties containing page starts and exclusive ends.
 /// @param start First byte to update.
 /// @param limit Exclusive end of the update.
 /// @return Half-open iterator range, empty at the insertion point in a gap.
-std::pair<page_intervals::const_iterator,page_intervals::const_iterator>
-affected_pages(const page_intervals& ranges,uint64_t start,uint64_t limit);
+std::pair<properties::const_iterator,properties::const_iterator>
+affected_pages(const properties& ranges,uint64_t start,uint64_t limit);
 
 /// Validate the body length of a Create Append Blob or Append Block request.
 /// @param length Request body size.
@@ -25,7 +33,7 @@ void validate_append_length(uint64_t length,bool create,bool loose);
 /// @param start Logical offset.
 /// @param size Byte count.
 /// @return Pinned slices in logical order.
-std::vector<extent> slice(const record& row,uint64_t start,uint64_t size);
+extent_list slice(const record& row,uint64_t start,uint64_t size);
 
 /// Check whether a string has no non-whitespace characters.
 /// @param value Header or parameter text.

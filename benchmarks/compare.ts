@@ -1,3 +1,9 @@
+// fasrite - Faster native Azurite implementation
+// Copyright (c) Kouji Matsui. (@kekyo@mi.kekyo.net)
+// Under MIT.
+// https://github.com/kekyo/fasrite/
+//
+
 import { spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { release, arch } from 'node:os';
@@ -7,6 +13,7 @@ type Measurement = {
   bytes: number;
   count: number;
   errors: number;
+  warmupErrors: number;
   concurrency: number;
   rps: number;
   p50ms: number;
@@ -43,8 +50,11 @@ const settings = Object.fromEntries(
     'FASRITE_WINE',
     'METRICS',
     'BUFFERS',
+    'HASH_WORKERS',
     'DURABILITY',
     'CHECKSUMS',
+    'WARMUP',
+    'TRACE_HTTP',
   ]
     .filter((k) => process.env[k] !== undefined)
     .map((k) => [k, process.env[k]])
@@ -103,6 +113,7 @@ for (const mode of modes) {
       ['benchmarks/' + service + '.ts'],
       {
         encoding: 'utf8',
+        maxBuffer: 128 << 20,
         env: { ...process.env, MODE: mode },
         stdio: ['ignore', 'pipe', 'inherit'],
       }
@@ -118,8 +129,8 @@ for (const mode of modes) {
       .split('\n')
       .filter(Boolean)
       .map((line) => JSON.parse(line));
-    const data = rows.filter((r) => r.label);
-    const stats = rows.filter((r) => r.op);
+    const data = rows.filter((r) => r.label && r.count);
+    const stats = rows.filter((r) => r.op && r.name);
     const half = data.length / 2;
     if (!half || !Number.isInteger(half) || data.length !== stats.length)
       throw new Error('Incomplete run');
@@ -148,11 +159,12 @@ for (const mode of modes) {
           line.p99ms,
           info.serverCpuSeconds,
           info.serverPeakKiB,
-          line.errors,
+          line.errors + line.warmupErrors,
           rows.find((r) => r.recoveryMs && r.name === info.name)?.recoveryMs,
         ];
       };
-      const valid = a.errors === 0 && b.errors === 0;
+      const valid =
+        !a.errors && !b.errors && !a.warmupErrors && !b.warmupErrors;
       const ratio = valid ? (b.rps / a.rps).toFixed(3) : '';
       const reduction = valid ? ((1 - b.p99ms / a.p99ms) * 100).toFixed(2) : '';
       table.push(

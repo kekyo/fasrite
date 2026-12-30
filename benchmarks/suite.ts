@@ -1,3 +1,9 @@
+// fasrite - Faster native Azurite implementation
+// Copyright (c) Kouji Matsui. (@kekyo@mi.kekyo.net)
+// Under MIT.
+// https://github.com/kekyo/fasrite/
+//
+
 import { statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { readFile, mkdtemp, rm } from 'node:fs/promises';
@@ -6,6 +12,13 @@ import { startReference } from '../tests/differential/reference.ts';
 import { startServer } from '../tests/server.ts';
 import { measure } from './measure.ts';
 
+/** Optional CPU workers for the native Blob server only. */
+export const hashWorkers = process.env.HASH_WORKERS;
+if (
+  hashWorkers !== undefined &&
+  !['0', '1', '2', '4', '8'].includes(hashWorkers)
+)
+  throw new Error('Invalid HASH_WORKERS');
 const mode = process.env.MODE ?? 'memory';
 if (mode !== 'memory' && mode !== 'file') throw new Error('Invalid MODE');
 /** Operating system CPU timer frequency. */
@@ -48,6 +61,9 @@ export const compare = async (
       reference
         ? startReference(path, fileMode, service)
         : startServer(
+            ...(service === 'blob' && hashWorkers
+              ? ['--hash-workers', hashWorkers]
+              : []),
             ...(metrics ? ['--metrics'] : []),
             ...(process.env.BUFFERS ? ['--buffers', process.env.BUFFERS] : []),
             ...(fileMode && process.env.DURABILITY
@@ -79,6 +95,8 @@ export const compare = async (
           service,
           mode,
           rev,
+          hashWorkers:
+            !reference && service === 'blob' ? hashWorkers : undefined,
           node: process.version,
           platform:
             !reference && process.env.FASRITE_WINE === '1'
@@ -100,7 +118,11 @@ export const compare = async (
       const probe = await scenario(server.port, async (op, bytes, work) => {
         let before: Awaited<ReturnType<typeof sample>> | undefined;
         const result = await measure(name + ' ' + op, bytes, work, async () => {
-          if (metrics) await counters();
+          if (metrics) {
+            const warmupCounters = await counters();
+            if (process.env.TRACE_HTTP === '1')
+              console.log(JSON.stringify({ op, warmupCounters }));
+          }
           before = await sample(pid);
         });
         const after = await sample(pid);
@@ -159,7 +181,12 @@ export const compare = async (
   const native = await run('fasrite');
   for (const [i, r] of native.entries()) {
     const baseline = reference[i];
-    if (!r.errors && !baseline.errors)
+    if (
+      !r.errors &&
+      !baseline.errors &&
+      !r.warmupErrors &&
+      !baseline.warmupErrors
+    )
       console.log(
         JSON.stringify({
           operation: r.label,

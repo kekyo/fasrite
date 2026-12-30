@@ -1,3 +1,9 @@
+/* fasrite - Faster native Azurite implementation
+ * Copyright (c) Kouji Matsui. (@kekyo@mi.kekyo.net)
+ * Under MIT.
+ * https://github.com/kekyo/fasrite/
+ */
+
 #include <libxml/parser.h>
 #include "blob.h"
 #include "conditions.h"
@@ -65,27 +71,68 @@ class checksums {
     std::unique_ptr<EVP_MD_CTX,decltype(&EVP_MD_CTX_free)> md;
     bool compute_crc;
     uint64_t crc=0;
+    string verified_md5,verified_crc;
 public:
     checksums(bool need_md5,bool need_crc)
         : md(need_md5?EVP_MD_CTX_new():nullptr,EVP_MD_CTX_free), compute_crc(need_crc) {
         if (need_md5 && (!md || !EVP_DigestInit_ex2(md.get(),EVP_md5(),nullptr))) throw std::runtime_error("MD5 unavailable");
     }
-    void add(string_view bytes) {
-        metrics::timer elapsed(metrics::hash);
+    // Only digests computed from the immutable full body can replace a read.
+    // Content-MD5 is a writable Blob property and may have any value.
+    void reuse(const record& source) {
+        if (get(source.fields,"x-ms-blob-type")!="BlockBlob") return;
+        if (md && !(verified_md5=get(source.fields,"@body-md5")).empty()) md.reset();
+        if (compute_crc && !(verified_crc=get(source.fields,"@body-crc")).empty()) compute_crc=false;
+    }
+    bool required() const { return md || compute_crc; }
+    struct timing { metrics::counter hash,md5,crc; };
+    void add(string_view bytes,timing* local=nullptr) {
+        metrics::timer elapsed(local?local->hash:metrics::hash);
         if (md) {
-            metrics::timer digest(metrics::md5);
+            metrics::timer digest(local?local->md5:metrics::md5);
             if (!EVP_DigestUpdate(md.get(),bytes.data(),bytes.size())) throw std::runtime_error("MD5 update failed");
             digest.finish(bytes.size());
         }
         if (compute_crc) {
-            metrics::timer checksum(metrics::crc);
+            metrics::timer checksum(local?local->crc:metrics::crc);
             crc=crc64(bytes,crc);
             checksum.finish(bytes.size());
         }
         elapsed.finish(bytes.size());
     }
+    std::optional<promise<void>> submit(string_view bytes,digest_pool* pool) {
+        // At most one chunk per upload is outstanding. The reader holds it
+        // until completion, preserving the update order of both digests.
+        if (pool && bytes.size()>=65536 && bytes.size()<=131072) {
+            if (pool->active<pool->limit) return dispatch(bytes,*pool);
+            if (metrics::enabled) ++metrics::hash_fallback;
+        }
+        add(bytes);
+        return {};
+    }
+    promise<void> dispatch(string_view bytes,digest_pool& pool) {
+        ++pool.active;
+        if (metrics::enabled) metrics::hash_peak=std::max(metrics::hash_peak,++metrics::hash_active);
+        std::exception_ptr failure;
+        timing local;
+        metrics::timer elapsed(metrics::hash_handoff);
+        co_await cardio::switch_to(pool.workers);
+        try { add(bytes,&local); }
+        catch (...) { failure=std::current_exception(); }
+        co_await cardio::switch_to(pool.primary);
+        --pool.active;
+        if (metrics::enabled) {
+            --metrics::hash_active;
+            elapsed.finish(bytes.size(),local.hash.ns);
+            metrics::hash.merge(local.hash);
+            metrics::md5.merge(local.md5);
+            metrics::crc.merge(local.crc);
+        }
+        if (failure) std::rethrow_exception(failure);
+    }
     std::pair<string,string> finish(const expected_checksums& expected) {
-        string hash,encoded_crc;
+        auto hash=std::move(verified_md5);
+        auto encoded_crc=std::move(verified_crc);
         if (md) {
             unsigned char digest[EVP_MAX_MD_SIZE];
             unsigned int size=0;
@@ -110,10 +157,13 @@ std::pair<string,string> blob_checksums(const http_request& req,const std::vecto
     return hash.finish(expected);
 }
 
+static promise<record> local_copy(storage& destination,const context& ctx,checksums* hash);
+
 // A digest may be needed for validation even when it must not be echoed.
 // Keep transactional headers separate from the persisted Blob properties.
-static promise<string> transfer(storage& store,const http_request& req,body_reader& in,
+static promise<string> transfer(storage& store,const context& ctx,body_reader& in,
                                 record& row,string_view comp,bool copy,const expected_checksums& expected) {
+    const auto& req=ctx.req;
     bool supplied_md5=!expected.md5.empty();
     bool clear=comp=="page" && req.get("x-ms-page-write")=="clear";
     auto version=req.get("x-ms-version");
@@ -123,15 +173,20 @@ static promise<string> transfer(storage& store,const http_request& req,body_read
         comp=="block" ? !supplied_md5 : !clear;
     checksums hash(echo_md5 || supplied_md5,echo_crc || !expected.crc.empty());
     if (copy) {
-        response_writer consumer{{},[&](string_view bytes)->promise<void>{hash.add(bytes);co_return;}};
-        co_await store.send(row,consumer);
+        row=co_await local_copy(store,ctx,&hash);
     } else {
         metrics::timer uploading(metrics::upload);
-        co_await store.upload(row,in,comp.empty(),[&](string_view part) { hash.add(part); });
+        co_await store.upload(row,in,comp.empty(),[&](string_view part) { return hash.submit(part,store.digests); });
         uploading.finish(row.size);
     }
     auto [md5,crc]=hash.finish(expected);
-    if (comp.empty()) row.fields["Content-MD5"]=md5;
+    if (comp.empty()) {
+        row.fields["Content-MD5"]=md5;
+        if (req.get("x-ms-blob-type")=="BlockBlob") {
+            row.fields["@body-md5"]=md5;
+            if (!crc.empty()) row.fields["@body-crc"]=crc;
+        }
+    }
     string result;
     if (echo_md5) result="Content-MD5: "+md5+"\r\n";
     if (echo_crc) result+="x-ms-content-crc64: "+crc+"\r\n";
@@ -157,22 +212,9 @@ static std::optional<std::pair<uint64_t,uint64_t>> range_of(const http_request& 
     return std::pair(start,end);
 }
 
-std::vector<extent> slice(const record& row, uint64_t start, uint64_t size) {
-    std::vector<extent> result;
-    for (auto& part : row.chunks) {
-        if (!size) break;
-        if (start >= part.size) {
-            start -= part.size;
-            continue;
-        }
-        auto n = std::min(size,part.size - start);
-        result.push_back({part.memory,part.offset == extent::hole ? extent::hole : part.offset + start,n,part.pin});
-        size -= n;
-        start = 0;
-    }
-    return result;
+extent_list slice(const record& row, uint64_t start, uint64_t size) {
+    return row.chunks.range(start,size);
 }
-
 
 static uint64_t numeric(string_view input) {
     uint64_t n;
@@ -186,6 +228,25 @@ static void erase_prefix(const storage& store, changes& batch, const string& pre
 }
 
 
+// Each category is sorted by blob name, then by its NUL-separated suffix.
+// A bounded merge avoids materializing every matching name for each page.
+struct listing_source {
+    string root,match;
+    decltype(storage::rows)::const_iterator it;
+    const record* staged;
+    std::pair<string_view,string_view> key() const {
+        auto tail=string_view(it->first).substr(root.size());
+        auto cut=tail.find('\0');
+        return {tail.substr(0,cut),cut==string_view::npos || staged?"~":tail.substr(cut+1)};
+    }
+};
+
+static string after_prefix(string text) {
+    while (!text.empty() && static_cast<unsigned char>(text.back())==255) text.pop_back();
+    if (!text.empty()) ++text.back();
+    return text;
+}
+
 static string list(const storage& store, const context& ctx, const string& container) {
     const auto& q = ctx.query;
     auto prefix = get(q,"prefix"), marker = get(q,"marker"), delimiter = get(q,"delimiter");
@@ -198,50 +259,57 @@ static string list(const storage& store, const context& ctx, const string& conta
         "</Prefix><Marker>" + xml(marker) + "</Marker><MaxResults>" + std::to_string(limit) +
         "</MaxResults><Delimiter>" + xml(delimiter) + "</Delimiter>";
     result += containers ? "<Containers>" : "<Blobs>";
-    string next, last, directory;
-    std::map<std::pair<string,string>,const record*> items;
+    string next, last;
     auto include=lower(get(q,"include"));
     bool compound=!containers && (include.find("snapshots")!=string::npos || include.find("versions")!=string::npos);
-    auto start=get(q,"startfrom");
-    for (string category : {"b/","s/","v/"}) {
-        if (category=="s/" && include.find("snapshots")==string::npos) continue;
-        if (category=="v/" && (","+include+",").find(",versions,")==string::npos) continue;
-        auto root=containers?base:category+container+"/";
-        auto begin=root+prefix;
-        for (auto it=store.rows.lower_bound(begin);it!=store.rows.end() && it->first.starts_with(begin);++it) {
-            auto name=it->first.substr(root.size());
-            auto sep=name.find('\0');
-            string suffix;
-            if (sep!=string::npos) {
-                suffix=name.substr(sep+1);
-                name.resize(sep);
-            } else suffix="~";
-            items[{name,suffix}]=&it->second;
+    auto start=std::max(prefix,get(q,"startfrom"));
+    const bool encoded=compound && marker.starts_with("f:");
+    if (encoded) {
+        try {
+            auto position=unbase64(marker.substr(2));
+            start=std::max(start,position.substr(0,position.rfind('\x01')));
+        } catch (const http_error&) {
+            // Preserve the existing no-match behavior for opaque markers.
         }
-        if (containers) break;
-    }
+    } else if (!marker.empty()) start=std::max(start,marker);
     record staged;
     staged.fields["x-ms-blob-type"]="BlockBlob";
     staged.fields["Content-Type"]="application/octet-stream";
-    if (!containers && include.find("uncommittedblobs")!=string::npos) {
-        auto root="u/"+container+"/";
-        auto begin=root+prefix;
-        for (auto it=store.rows.lower_bound(begin);it!=store.rows.end() && it->first.starts_with(begin);++it) {
-            auto name=it->first.substr(root.size());
-            name.resize(name.find('\0'));
-            items.try_emplace(std::pair(name,string("~")),&staged);
+    std::vector<listing_source> sources;
+    auto add=[&](const string& root,const record* pending=nullptr) {
+        auto key=root+start;
+        auto it=!encoded && !marker.empty() && start==marker?
+            store.rows.upper_bound(key):store.rows.lower_bound(key);
+        sources.push_back({root,root+prefix,it,pending});
+    };
+    if (!containers && include.find("uncommittedblobs")!=string::npos) add("u/"+container+"/",&staged);
+    add(base);
+    if (!containers && include.find("snapshots")!=string::npos) add("s/"+container+"/");
+    if (!containers && (","+include+",").find(",versions,")!=string::npos) add("v/"+container+"/");
+    for (;;) {
+        listing_source* chosen=nullptr;
+        for (auto& source:sources) {
+            if (source.it==store.rows.end() || !source.it->first.starts_with(source.match)) continue;
+            if (!chosen || source.key()<=chosen->key()) chosen=&source;
         }
-    }
-    for (auto& [tuple,item] : items) {
-        auto name=tuple.first;
-        if (name<start) continue;
+        if (!chosen) break;
+        if (metrics::enabled) ++metrics::blob_scan.calls;
+        auto tuple=chosen->key();
+        string name(tuple.first);
+        const auto* item=chosen->staged?chosen->staged:&chosen->it->second;
         auto pos = delimiter.empty() ? string::npos : name.find(delimiter,prefix.size());
-        if (pos != string::npos) {
+        if (pos!=string::npos) {
             name.resize(pos+delimiter.size());
-            if (name == directory) continue;
-            directory = name;
+            const auto after=after_prefix(name);
+            for (auto& source:sources) source.it=after.empty()?store.rows.end():store.rows.lower_bound(source.root+after);
+        } else {
+            for (auto& source:sources) {
+                if (source.it==store.rows.end() || !source.it->first.starts_with(source.match) || source.key()!=tuple) continue;
+                if (source.staged) source.it=store.rows.lower_bound(source.root+name+'\x01');
+                else ++source.it;
+            }
         }
-        auto cursor=name+"\x01"+tuple.second;
+        auto cursor=compound?name+"\x01"+string(tuple.second):string{};
         if (compound && marker.starts_with("f:")) {
             if ("f:"+base64(cursor)==marker) marker.clear();
             continue;
@@ -356,12 +424,12 @@ static void assemble(const storage& store, const context& ctx, const record* pre
         uint64_t size;
         if (kind != "Committed" && it != store.rows.end()) {
             auto& block = it->second;
-            row.chunks.insert(row.chunks.end(),block.chunks.begin(),block.chunks.end());
+            row.chunks.append(block.chunks);
             size = block.size;
         } else if (kind != "Uncommitted" && previous && committed.contains(id)) {
             auto [start,n] = committed.at(id);
             auto parts = slice(*previous,start,n);
-            row.chunks.insert(row.chunks.end(),parts.begin(),parts.end());
+            row.chunks.append(parts);
             size = n;
         } else throw http_error{400,"InvalidBlockList"};
         row.size += size;
@@ -389,11 +457,9 @@ static void content_properties(const http_request& req, record& row,bool preserv
 
 // Protocol ranges track individual writes. Adjacent uploads must stay
 // distinguishable even if the allocator happened to place them together.
-static std::map<uint64_t,uint64_t> written_pages(const record& row) {
-    std::map<uint64_t,uint64_t> pages;
-    for (const auto& [key,end]:row.fields)
-        if (key.starts_with("@page/")) pages.emplace(numeric(key.substr(6)),numeric(end));
-    return pages;
+string page_key(uint64_t start) {
+    auto text=std::to_string(start);
+    return "@page/"+string(20-text.size(),'0')+text;
 }
 
 void validate_append_length(uint64_t length,bool create,bool loose) {
@@ -405,20 +471,20 @@ void validate_append_length(uint64_t length,bool create,bool loose) {
     }
 }
 
-std::pair<page_intervals::const_iterator,page_intervals::const_iterator>
-affected_pages(const page_intervals& ranges,uint64_t start,uint64_t limit) {
-    auto first=ranges.lower_bound(start);
-    if (first!=ranges.begin() && std::prev(first)->second>start) --first;
-    return {first,ranges.lower_bound(limit)};
+std::pair<properties::const_iterator,properties::const_iterator>
+affected_pages(const properties& ranges,uint64_t start,uint64_t limit) {
+    auto first=ranges.lower_bound(page_key(start));
+    if (first!=ranges.begin() && std::prev(first)->first.starts_with("@page/") &&
+        numeric(std::prev(first)->second)>start) --first;
+    return {first,ranges.lower_bound(page_key(limit))};
 }
 
 static void replace_pages(record& row,uint64_t start,uint64_t limit,bool clear) {
-    auto previous=written_pages(row);
-    auto save=[&](uint64_t a,uint64_t b){row.fields["@page/"+std::to_string(a)]=std::to_string(b);};
-    auto [first,end]=affected_pages(previous,start,limit);
-    for (;first!=end;++first) {
-        auto [a,b]=*first;
-        row.fields.erase("@page/"+std::to_string(a));
+    auto save=[&](uint64_t a,uint64_t b){row.fields[page_key(a)]=std::to_string(b);};
+    auto [first,end]=affected_pages(row.fields,start,limit);
+    while (first!=end) {
+        auto a=numeric(first->first.substr(6)),b=numeric(first->second);
+        first=row.fields.erase(first);
         if (a<start) save(a,start);
         if (b>limit) save(limit,b);
     }
@@ -435,9 +501,9 @@ static void update_pages(record& row, const http_request& req, const record& pay
     if (payload.size != (clear ? 0 : size)) throw http_error{400,"InvalidPageRange"};
     auto result = slice(row,0,start);
     if (clear) result.push_back({nullptr,extent::hole,size});
-    else result.insert(result.end(),payload.chunks.begin(),payload.chunks.end());
+    else result.append(payload.chunks);
     auto after = slice(row,end+1,row.size-end-1);
-    result.insert(result.end(),after.begin(),after.end());
+    result.append(after);
     row.chunks = std::move(result);
     replace_pages(row,start,end+1,clear);
 }
@@ -451,8 +517,9 @@ static string page_ranges(const record& row,const http_request& req) {
         if (start>=row.size) throw http_error{416,"InvalidRange"};
         if (selection->second<limit) limit=selection->second+1;
     }
-    for (auto [a,b]:written_pages(row)) {
-        if (a>=limit || b<=start) continue;
+    auto [first,end]=affected_pages(row.fields,start,limit);
+    for (;first!=end;++first) {
+        auto a=numeric(first->first.substr(6)),b=numeric(first->second);
         result+="<PageRange><Start>"+std::to_string(std::max(a,start))+
             "</Start><End>"+std::to_string(std::min(b,limit)-1)+"</End></PageRange>";
     }
@@ -496,7 +563,14 @@ static string update_headers(const record& row) {
 }
 
 
-static promise<void> download(storage& store, const context& ctx, record row, response_writer& out) {
+static promise<void> download(storage& store, const context& ctx, const record& source, response_writer& out) {
+    // Pin before the first suspension. Private block IDs and page ranges
+    // are not HTTP fields, and can dwarf the requested range.
+    record row;
+    row.size=source.size;
+    row.chunks=source.chunks;
+    row.fields.insert(source.fields.begin(),source.fields.lower_bound("@"));
+    row.fields.insert(source.fields.lower_bound("A"),source.fields.end());
     if (ctx.query.contains("sig") && ctx.req.get("authorization").empty()) {
         for (auto [query,header]:std::initializer_list<std::pair<string_view,string_view>>{
             {"rscc","cache-control"},{"rscd","content-disposition"},{"rsce","content-encoding"},
@@ -539,11 +613,18 @@ static promise<void> download(storage& store, const context& ctx, record row, re
                 if (!EVP_Digest(payload.data(),payload.size(),digest,&length,EVP_md5(),nullptr))
                     throw std::runtime_error("MD5 failed");
                 row.fields["Content-MD5"]=base64({reinterpret_cast<char*>(digest),length});
-                row.chunks={{std::make_shared<string>(std::move(payload)),0,row.size}};
+                row.chunks={};
+                row.chunks.push_back({std::make_shared<string>(std::move(payload)),0,row.size});
             }
         }
     }
-    co_await out.begin(status,row.size,ctx.common+fields(row)+"Accept-Ranges: bytes\r\n");
+    auto headers=ctx.common+fields(row)+"Accept-Ranges: bytes\r\n";
+    if (out.complete && ctx.req.method=="GET" && row.size<=65536 && row.chunks.size()==1 && row.chunks.front().memory) {
+        const auto& part=row.chunks.front();
+        co_await out.reply(status,string_view(*part.memory).substr(part.offset,part.size),headers);
+        co_return;
+    }
+    co_await out.begin(status,row.size,headers);
     if (ctx.req.method=="GET") co_await store.send(row,out);
 }
 
@@ -574,7 +655,7 @@ bool valid_version(const string& version) {
 
 // Pin a local source. Never fetch a URL supplied by the request or resolve
 // its host on the network.
-static promise<record> local_copy(storage& destination,const context& ctx) {
+static promise<record> local_copy(storage& destination,const context& ctx,checksums* hash) {
     auto source=ctx.req.get("x-ms-copy-source");
     auto scheme=source.find("://");
     if (scheme==string_view::npos) throw http_error{400,"InvalidHeaderValue"};
@@ -649,19 +730,39 @@ static promise<record> local_copy(storage& destination,const context& ctx) {
         result.chunks=slice(result,start,n);
         result.size=n;
         result.fields.erase("Content-MD5");
+        result.fields.erase("@body-md5");
+        result.fields.erase("@body-crc");
     }
     for (auto name: {"@lease","@duration","@until","@snapshot","x-ms-lease-duration","x-ms-version-id","x-ms-is-current-version"})
         result.fields.erase(name);
+    if (hash) hash->reuse(result);
+    const bool compute=hash && hash->required();
     if (cross_account) {
         // Extent offsets belong to one account. Stream pinned bytes into the
         // destination's private allocations before any metadata is published.
         record copied;
         copied.fields=std::move(result.fields);
-        response_writer consumer{{},[&](string_view bytes){return destination.append(copied,bytes);}};
+        response_writer consumer{{},[&](string_view bytes){
+            if (compute) hash->add(bytes);
+            return destination.append(copied,bytes);
+        }};
         co_await store.send(result,consumer);
         co_return copied;
     }
+    if (compute) {
+        response_writer consumer{{},[&](string_view bytes)->promise<void>{hash->add(bytes);co_return;}};
+        co_await store.send(result,consumer);
+    }
     co_return result;
+}
+
+// Expiry is a projection at request time. Mutating the published record
+// would also change the patch base and any checkpoint currently reading it.
+static const record* lease_view(const record* current,std::optional<record>& detached) {
+    if (!current || !current->fields.contains("@until")) return current;
+    detached=*current;
+    refresh_lease(*detached);
+    return &*detached;
 }
 
 static promise<void> serve_blob(storage& store, bool versioning, const context& ctx, body_reader& in, response_writer& out,const version_policy& policy) {
@@ -699,12 +800,12 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
             throw http_error{400,"BothUserTagsAndSourceTagsCopyPresentException"};
         if (!(co_await in.next()).empty()) throw http_error{400,"InvalidHeaderValue"};
         expected_checksums expected(req,true,comp);
-        payload=co_await local_copy(store,ctx);
         if (writing || !req.get("x-ms-source-content-md5").empty() || !req.get("x-ms-source-content-crc64").empty())
-            integrity=co_await transfer(store,req,in,payload,comp,true,expected);
+            integrity=co_await transfer(store,ctx,in,payload,comp,true,expected);
+        else payload=co_await local_copy(store,ctx,nullptr);
     } else if (writing) {
         expected_checksums expected(req,false,comp);
-        integrity=co_await transfer(store,req,in,payload,comp,false,expected);
+        integrity=co_await transfer(store,ctx,in,payload,comp,false,expected);
     } else control=co_await read_text(in);
 
     if (comp=="batch" && req.method=="POST") {
@@ -759,9 +860,9 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
     if (read) {
         if (!store.rows.contains(container_key)) throw http_error{404,"ContainerNotFound"};
         auto it=store.rows.find(key);
-        record* current=it==store.rows.end()?nullptr:&it->second;
+        std::optional<record> detached;
+        auto current=lease_view(it==store.rows.end()?nullptr:&it->second,detached);
         if (current) {
-            refresh_lease(*current);
             check_lease(req,*current,directory,false);
             if (!tags_match(*current,req.get("x-ms-if-tags"))) throw http_error{412,"ConditionNotMet"};
         }
@@ -797,9 +898,9 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
         if (!directory && (!store.rows.contains(container_key) ||
             get(store.rows.at(container_key).fields,"@identity")!=original)) throw http_error{404,"ContainerNotFound"};
         auto it=store.rows.find(key);
-        auto current=it==store.rows.end()?nullptr:&it->second;
+        std::optional<record> detached;
+        auto current=lease_view(it==store.rows.end()?nullptr:&it->second,detached);
         if (current) {
-            refresh_lease(*current);
             if (!tags_match(*current,req.get("x-ms-if-tags"))) throw http_error{412,"ConditionNotMet"};
             if (comp!="lease") check_lease(req,*current,directory,!directory || req.method=="DELETE");
         }
@@ -951,7 +1052,7 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
                 if (!max.empty() && numeric(max)<row.size+payload.size) throw http_error{412,"MaxBlobSizeConditionNotMet"};
                 extra="x-ms-blob-append-offset: "+std::to_string(row.size)+"\r\n";
                 row.size+=payload.size;
-                row.chunks.insert(row.chunks.end(),payload.chunks.begin(),payload.chunks.end());
+                row.chunks.append(payload.chunks);
                 auto& count=row.fields["x-ms-blob-committed-block-count"];
                 count=std::to_string(numeric(count)+1);
                 extra+="x-ms-blob-committed-block-count: "+count+"\r\n";
@@ -990,6 +1091,10 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
             if (!copying || !type.empty()) {
                 content_properties(req,row,copying && req.get("x-ms-copy-source-blob-properties")!="false");
                 row.fields["x-ms-blob-type"]=type;
+                if (type!="BlockBlob") {
+                    row.fields.erase("@body-md5");
+                    row.fields.erase("@body-crc");
+                }
             }
             if (copying && !type.empty()) {
                 extra=integrity;

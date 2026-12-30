@@ -1,3 +1,9 @@
+/* fasrite - Faster native Azurite implementation
+ * Copyright (c) Kouji Matsui. (@kekyo@mi.kekyo.net)
+ * Under MIT.
+ * https://github.com/kekyo/fasrite/
+ */
+
 #include "conditions.h"
 #include "blob.h"
 #include "multipart.h"
@@ -105,8 +111,10 @@ static promise<json> extent_operation(storage& store,const string& op,const json
                 result=nullptr;
                 if (auto it=store.rows.find(key);it!=store.rows.end()) {
                     auto data=json::array();
-                    for (auto& part:it->second.chunks)
+                    for (size_t n=0;n<it->second.chunks.size();++n) {
+                        const auto& part=it->second.chunks[n];
                         data.push_back(base64(string_view(*part.memory).substr(part.offset,part.size)));
+                    }
                     result={{"id",step.at("id")},{"count",it->second.size},{"chunks",data}};
                 }
             } else {
@@ -152,7 +160,7 @@ static promise<json> extent_operation(storage& store,const string& op,const json
             co_return string_view{};
         }};
         try {
-            co_await store.upload(row,in,false,[](string_view){});
+            co_await store.upload(row,in,false,[](string_view){return std::nullopt;});
         } catch (const http_error& e) {
             if (e.code!="InputInterrupted") throw;
             co_return json{{"interrupted",e.code}};
@@ -167,7 +175,7 @@ static promise<json> extent_operation(storage& store,const string& op,const json
         record combined;
         for (auto& id:args.at("ids")) {
             auto& row=store.rows.at(id.get<string>());
-            combined.chunks.insert(combined.chunks.end(),row.chunks.begin(),row.chunks.end());
+            combined.chunks.append(row.chunks);
         }
         combined.chunks=slice(combined,args.at("start"),args.at("count"));
         string content;
@@ -191,8 +199,9 @@ static json invoke(const string& op,const json& args) {
         return nullptr;
     }
     if (op=="pageRanges") {
-        page_intervals ranges;
-        for (auto& r:args.at("ranges")) ranges.emplace(r.at("start").get<uint64_t>(),r.at("end").get<uint64_t>()+1);
+        properties ranges;
+        for (auto& r:args.at("ranges"))
+            ranges.emplace(page_key(r.at("start").get<uint64_t>()),std::to_string(r.at("end").get<uint64_t>()+1));
         auto [first,end]=affected_pages(ranges,args.at("start"),args.at("end").get<uint64_t>()+1);
         return json::array({first==ranges.cend()?json(nullptr):json(std::distance(ranges.cbegin(),first)),
             std::distance(ranges.cbegin(),end)-1});

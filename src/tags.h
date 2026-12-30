@@ -1,3 +1,9 @@
+/* fasrite - Faster native Azurite implementation
+ * Copyright (c) Kouji Matsui. (@kekyo@mi.kekyo.net)
+ * Under MIT.
+ * https://github.com/kekyo/fasrite/
+ */
+
 #pragma once
 #include "storage.h"
 
@@ -22,6 +28,13 @@ string tags_xml(const record& row);
 /// @param condition Azure tag predicate.
 /// @return True if the tags satisfy the condition.
 bool tags_match(const record& row,string_view condition);
+
+/// Reflect an insertion or removal in the current-blob tag index.
+/// @param store Owning Blob service.
+/// @param key Full storage key.
+/// @param row Record added or removed.
+/// @param insert True when adding this record.
+void index_tags(storage& store,const string& key,const record& row,bool insert);
 
 /// Find current blobs matching a tag query and apply the continuation marker.
 /// @param store Service store.

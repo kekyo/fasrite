@@ -1,7 +1,40 @@
+/* fasrite - Faster native Azurite implementation
+ * Copyright (c) Kouji Matsui. (@kekyo@mi.kekyo.net)
+ * Under MIT.
+ * https://github.com/kekyo/fasrite/
+ */
+
 #include "metrics.h"
 #include <utility>
 
 namespace fasrite::metrics {
+static std::string groups,idles;
+static counter dropped;
+
+static void record(std::string& events,const std::string& event) {
+    // A long-lived server may have no sampler attached.
+    if (events.size()>=(4U<<20)) { ++dropped.calls; return; }
+    if (!events.empty()) events+=',';
+    events+=event;
+}
+
+void group(size_t queued,size_t updates,size_t bytes,uint64_t ns,bool empty,bool count,bool volume,bool deadline) {
+    std::string reasons;
+    for (auto [hit,name]:{std::pair{empty,"empty"},{count,"count"},{volume,"bytes"},{deadline,"time"}}) {
+        if (!hit) continue;
+        if (!reasons.empty()) reasons+=',';
+        reasons+='"';
+        reasons+=name;
+        reasons+='"';
+    }
+    record(groups,"{\"waiting\":"+std::to_string(queued)+",\"updates\":"+std::to_string(updates)+
+        ",\"bytes\":"+std::to_string(bytes)+",\"buildNs\":"+std::to_string(ns)+",\"reasons\":["+reasons+"]}");
+}
+
+void idle(uint64_t id,uint64_t ms) {
+    record(idles,"{\"connection\":"+std::to_string(id)+",\"idleMs\":"+std::to_string(ms)+"}");
+}
+
 std::string sample() {
     std::string result="{";
     auto emit=[&](const char* name,counter& current) {
@@ -13,6 +46,10 @@ std::string sample() {
             ",\"ns\":"+std::to_string(c.ns)+",\"maxNs\":"+std::to_string(c.peak_ns)+"}";
     };
     emit("hash",hash);
+    emit("hashHandoff",hash_handoff);
+    result+=",\"hashJobs\":{\"active\":"+std::to_string(hash_active)+",\"peak\":"+
+        std::to_string(std::exchange(hash_peak,hash_active))+",\"fallback\":"+
+        std::to_string(std::exchange(hash_fallback,0))+"}";
     emit("upload",upload);
     emit("md5",md5);
     emit("crc64",crc);
@@ -29,7 +66,19 @@ std::string sample() {
     emit("lock",lock_wait);
     emit("dataSync",data_sync);
     emit("journalSync",journal_sync);
+    emit("extentScan",extent_scan);
+    emit("extentCopy",extent_copy);
+    emit("journalCrc",journal_crc);
+    emit("journalDelta",journal_delta);
+    emit("blobScan",blob_scan);
+    emit("tableScan",table_scan);
+    emit("tagScan",tag_scan);
+    emit("tagIndex",tag_index);
+    emit("tableParse",table_parse);
+    emit("tableRows",table_rows);
     emit("transactions",transactions);
+    emit("checkpointDelta",snapshot_delta);
+    emit("checkpointMerge",snapshot_merge);
     emit("checkpointStart",snapshot_start);
     emit("checkpointEncode",snapshot_encode);
     emit("checkpointCrc",snapshot_crc);
@@ -37,6 +86,10 @@ std::string sample() {
     emit("checkpointSync",snapshot_sync);
     emit("checkpointPublish",snapshot_publish);
     emit("checkpoint",snapshot);
-    return result+"}";
+    emit("droppedEvents",dropped);
+    result+=",\"groups\":["+groups+"],\"idleTimeouts\":["+idles+"]}";
+    groups.clear();
+    idles.clear();
+    return result;
 }
 } // namespace fasrite::metrics

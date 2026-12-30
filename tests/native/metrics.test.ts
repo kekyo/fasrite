@@ -1,3 +1,9 @@
+// fasrite - Faster native Azurite implementation
+// Copyright (c) Kouji Matsui. (@kekyo@mi.kekyo.net)
+// Under MIT.
+// https://github.com/kekyo/fasrite/
+//
+
 import { expect, test } from 'vitest';
 import { startServer } from '../server.ts';
 import { blobSdk, connectionString } from '../compatibility/adapter/account.ts';
@@ -50,3 +56,32 @@ test('benchmark counters isolate one upload between samples', async () => {
     await server.stop();
   }
 });
+
+test.skipIf(process.env.FASRITE_WINE === '1')(
+  'one plain HTTP send carries a small Blob response without affecting HEAD',
+  async () => {
+    const s = await startServer('--metrics');
+    try {
+      const sample = async () =>
+        (
+          await fetch('http://127.0.0.1:' + s.port + '/__fasrite/metrics')
+        ).json();
+      const c = blobSdk.BlobServiceClient.fromConnectionString(
+        connectionString(s.port)
+      ).getContainerClient('gather');
+      await c.create();
+      const blob = c.getBlockBlobClient('payload');
+      await blob.upload('small', 5);
+      await sample();
+      const response = await blob.download();
+      let body = '';
+      for await (const part of response.readableStreamBody!) body += part;
+      expect(body).toEqual('small');
+      expect((await sample()).send.calls).toBe(1);
+      expect((await blob.getProperties()).contentLength).toBe(5);
+      expect((await sample()).send.calls).toBe(1);
+    } finally {
+      await s.stop();
+    }
+  }
+);

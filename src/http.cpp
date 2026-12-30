@@ -1,3 +1,9 @@
+/* fasrite - Faster native Azurite implementation
+ * Copyright (c) Kouji Matsui. (@kekyo@mi.kekyo.net)
+ * Under MIT.
+ * https://github.com/kekyo/fasrite/
+ */
+
 #include "http.h"
 #include "metrics.h"
 #include <llhttp.h>
@@ -24,12 +30,19 @@ string lower(string_view value) {
 
 string_view http_request::get(string_view name) const {
     for (const auto& [key, value] : fields) {
-        if (key.size() == name.size() && lower(key) == name) return value;
+        if (key.size()!=name.size()) continue;
+        if (std::equal(key.begin(),key.end(),name.begin(),[](char a,char b) {
+            return a==b || (a>='A' && a<='Z' && a+('a'-'A')==b);
+        })) return value;
     }
     return {};
 }
 
 promise<void> response_writer::reply(int status, string_view body, string_view fields) const {
+    if (complete && !body.empty() && status!=204 && status!=304) {
+        co_await complete(status,body,fields);
+        co_return;
+    }
     co_await begin(status, body.size(), fields);
     if (!body.empty()) co_await write(body);
 }
@@ -97,6 +110,7 @@ struct activity {
     socket_id fd;
     std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
     bool idle = false;
+    uint64_t id=0;
 };
 
 // Shutdown wakes the outstanding recv/send. The coroutine still owns its buffer
@@ -111,6 +125,7 @@ static promise<void> watch(std::weak_ptr<activity> weak) {
             std::chrono::steady_clock::now() - active->last).count();
         const int timeout=active->idle?5000:60000;
         if (elapsed >= timeout) {
+            if (metrics::enabled && active->idle) metrics::idle(active->id,elapsed);
 #ifdef _WIN32
             ::shutdown(active->fd, SD_BOTH);
 #else
@@ -137,7 +152,8 @@ class connection {
     bool oauth;
     bool sampling=false;
     std::shared_ptr<activity> active;
-    static constexpr size_t capacity=65536;
+    static constexpr size_t header_limit=65536;
+    size_t capacity=header_limit;
     string buffer=string(capacity,'\0');
     string_view decoded;
     // Large memory uploads retain whole pages. Fill successive unused ranges
@@ -310,7 +326,7 @@ class connection {
                 }
             }
         }
-        batch.finish(total);
+        if (!sampling) batch.finish(total);
     }
 #endif
 
@@ -356,6 +372,13 @@ class connection {
     }
 
     promise<void> receive() {
+#ifndef _WIN32
+        // Pay for a larger receive window only on sustained plain uploads.
+        if (!tls && headers_done && capacity==header_limit && (retaining || offset==capacity)) {
+            capacity=128*1024;
+        }
+#endif
+        if (!retaining && buffer.size()!=capacity) buffer.resize(capacity);
         if (retaining) {
             if (!page || cursor+offset+capacity>page->size()) {
                 if (metrics::enabled) ++metrics::allocations.calls;
@@ -424,7 +447,7 @@ class connection {
         co_return decoded;
     }
 
-    promise<void> begin(int status, uint64_t size, string_view fields) {
+    string header(int status, uint64_t size, string_view fields) {
         if (started) throw std::logic_error("Response already started");
         started = true;
         omit_body = req.method == "HEAD" || status == 204 || status == 304;
@@ -435,9 +458,23 @@ class connection {
         string head = "HTTP/1.1 " + std::to_string(status) + " " + reason(status) + "\r\n";
         if (status != 204 && status != 304) head += "Content-Length: " + std::to_string(size) + "\r\n";
         head += fields;
+        if (metrics::enabled) head+="X-Fasrite-Connection: "+std::to_string(active->id)+"\r\n";
         head += keep ? "Connection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\n" : "Connection: close\r\n\r\n";
+        return head;
+    }
+
+    promise<void> begin(int status,uint64_t size,string_view fields) {
+        auto head=header(status,size,fields);
         co_await send(head);
     }
+
+#ifndef _WIN32
+    promise<void> complete(int status,string_view payload,string_view fields) {
+        auto head=header(status,payload.size(),fields);
+        const std::array<string_view,2> parts{head,payload};
+        co_await send_many(parts);
+    }
+#endif
 
     promise<void> run(const handler& handle) {
         static const auto callbacks = settings();
@@ -453,7 +490,7 @@ class connection {
                 if (!available) co_await receive();
                 active->idle=false;
                 bytes += parse();
-                if (bytes > buffer.size()) throw http_error{431, "RequestHeaderTooLarge"};
+                if (bytes > header_limit) throw http_error{431, "RequestHeaderTooLarge"};
             }
             if (llhttp_get_upgrade(&parser)) throw http_error{400, "UnsupportedUpgrade"};
             if (auto field = req.get("expect"); !field.empty()) {
@@ -467,6 +504,9 @@ class connection {
                 [this](string_view data) { return send(omit_body ? string_view{} : data); }
             };
 #ifndef _WIN32
+            if (!tls && req.method!="HEAD") out.complete=[this](int status,string_view payload,string_view fields) {
+                return complete(status,payload,fields);
+            };
             if (!tls) out.gather=[this](std::span<const string_view> parts) { return send_many(parts); };
 #endif
             sampling=metrics::enabled && req.method=="GET" && req.target=="/__fasrite/metrics";
@@ -482,6 +522,8 @@ class connection {
 
     connection(io_engine& queue, socket_id fd, SSL_CTX* context, bool basic)
         : io(queue), socket(fd), oauth(basic), active(std::make_shared<activity>(activity{fd})) {
+        static uint64_t next_id=0;
+        if (metrics::enabled) active->id=++next_id;
         if (context) {
             tls.reset(SSL_new(context));
             if (!tls) throw std::runtime_error("TLS initialization failed");

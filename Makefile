@@ -167,3 +167,7 @@ bench-get: build/get build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.t
 .PHONY: bench-mixed
 bench-mixed: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	node benchmarks/mixed.ts
+
+.PHONY: bench-fragments
+bench-fragments: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
+	node benchmarks/fragments.ts

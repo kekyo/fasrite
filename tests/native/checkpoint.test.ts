@@ -1,5 +1,18 @@
+// fasrite - Faster native Azurite implementation
+// Copyright (c) Kouji Matsui. (@kekyo@mi.kekyo.net)
+// Under MIT.
+// https://github.com/kekyo/fasrite/
+//
+
 import { test, expect } from 'vitest';
-import { mkdtemp, rm, mkdir, copyFile } from 'node:fs/promises';
+import {
+  mkdtemp,
+  rm,
+  mkdir,
+  copyFile,
+  rename,
+  readdir,
+} from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
@@ -142,3 +155,90 @@ test.skipIf(process.env.FASRITE_WINE === '1')(
   },
   20000
 );
+
+for (const point of [
+  'delta-ready',
+  'delta-installed',
+  'delta-published',
+  'delta-retired',
+  'merge-ready',
+  'merge-published',
+  'merge-retired',
+]) {
+  test.skipIf(process.env.FASRITE_WINE === '1')(
+    'recovers the committed generation after ' + point,
+    async () => {
+      const root = await mkdtemp('build/generation-');
+      const args = ['--service', 'table', '--location', root];
+      const child = spawn('build/fasrite-test', [...args, '--port', '0'], {
+        env: { ...process.env, FASRITE_CUT_AT: point },
+        stdio: ['ignore', 'pipe', 'inherit'],
+      });
+      const exited = once(child, 'exit');
+      const stop = setTimeout(() => child.kill(), 8000);
+      try {
+        const [line] = await once(
+          createInterface({ input: child.stdout }),
+          'line'
+        );
+        const table = tableClient(Number(line.split(':').pop()), 'Rolling');
+        const item = (key: number, Value: number) => ({
+          partitionKey: 'p',
+          rowKey: String(key),
+          Value,
+        });
+        await table.createTable();
+        await table.submitTransaction(
+          Array.from({ length: 48 }, (_, i) => ['create', item(i, i)])
+        );
+        await table.updateEntity(item(0, 0), 'Replace');
+        const generations = point.startsWith('merge') ? 4 : 1;
+        for (let generation = 1; generation <= generations; generation++) {
+          await table.updateEntity(item(0, generation), 'Replace');
+          await table.deleteEntity('p', '1');
+          try {
+            await table.submitTransaction([
+              ['create', item(1, generation)],
+              ['delete', item(generation + 1, 0)],
+            ]);
+          } catch (error) {
+            if (generation !== generations) throw error;
+          }
+        }
+        expect((await exited)[0]).toBe(71);
+        if (point === 'delta-retired') {
+          const file = root + '/table/metadata.delta.1';
+          await rename(file, file + '.held');
+          await expect(startServer(...args)).rejects.toThrow(
+            'Server startup failed'
+          );
+          await rename(file + '.held', file);
+        }
+        const s = await startServer(...args);
+        try {
+          expect(
+            (await readdir(root + '/table')).filter((name) =>
+              name.startsWith('metadata.delta.')
+            )
+          ).toEqual([]);
+          const restored = tableClient(s.port, 'Rolling');
+          expect((await restored.getEntity('p', '0')).Value).toBe(generations);
+          expect((await restored.getEntity('p', '1')).Value).toBe(generations);
+          for (let i = 2; i < generations + 2; i++)
+            await expect(
+              restored.getEntity('p', String(i))
+            ).rejects.toMatchObject({ statusCode: 404 });
+          expect((await restored.getEntity('p', '47')).Value).toBe(47);
+        } finally {
+          await s.stop();
+        }
+      } finally {
+        clearTimeout(stop);
+        child.kill();
+        await exited;
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+    15000
+  );
+}

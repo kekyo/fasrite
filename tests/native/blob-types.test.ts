@@ -1,5 +1,11 @@
+// fasrite - Faster native Azurite implementation
+// Copyright (c) Kouji Matsui. (@kekyo@mi.kekyo.net)
+// Under MIT.
+// https://github.com/kekyo/fasrite/
+//
+
 import { test, expect } from 'vitest';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { appendFile, mkdtemp, rm } from 'node:fs/promises';
 import { startServer } from '../server.ts';
 import { blobSdk, connectionString } from '../compatibility/adapter/account.ts';
 
@@ -151,5 +157,59 @@ test('strict append creation rejects a nonempty body without publishing it', asy
     expect(await b.exists()).toBe(false);
   } finally {
     await server.stop();
+  }
+});
+
+test('replays append and sparse page patches after an interrupted last frame', async () => {
+  const path = await mkdtemp('build/patch-');
+  const start = async () => startServer('--location', path, '--metrics');
+  let s = await start();
+  try {
+    const container = () =>
+      blobSdk.BlobServiceClient.fromConnectionString(connectionString(s.port), {
+        retryOptions: { maxTries: 1 },
+      }).getContainerClient('replay');
+    await container().create();
+    const a = container().getAppendBlobClient('append');
+    const p = container().getPageBlobClient('page');
+    await a.create();
+    await p.create(8192);
+    const expected = Buffer.alloc(8192);
+    for (let k = 0; k < 8; k++) {
+      const part = Buffer.alloc(512, k + 1);
+      await a.appendBlock(part, 512, {
+        conditions: { appendPosition: 512 * k },
+      });
+      await p.uploadPages(part, k * 1024, 512);
+      part.copy(expected, k * 1024);
+    }
+    await p.clearPages(2048, 512);
+    expected.fill(0, 2048, 2560);
+    await p.uploadPages(Buffer.alloc(1024, 34), 3584, 1024);
+    expected.fill(34, 3584, 4608);
+    const stats = await (
+      await fetch('http://127.0.0.1:' + s.port + '/__fasrite/metrics')
+    ).json();
+    expect(stats.journalDelta.calls).toBeGreaterThanOrEqual(16);
+    await s.stop();
+    await appendFile(path + '/blob/metadata.journal', Buffer.alloc(7));
+    s = await start();
+    const recovered = container().getAppendBlobClient('append');
+    const data = await recovered.downloadToBuffer();
+    for (let k = 0; k < 8; k++)
+      expect(
+        data.subarray(k * 512, (k + 1) * 512).equals(Buffer.alloc(512, k + 1))
+      ).toBe(true);
+    await recovered.appendBlock('!', 1, {
+      conditions: { appendPosition: 4096 },
+    });
+    expect(
+      (await container().getPageBlobClient('page').downloadToBuffer()).equals(
+        expected
+      )
+    ).toBe(true);
+  } finally {
+    await s.stop();
+    await rm(path, { recursive: true });
   }
 });

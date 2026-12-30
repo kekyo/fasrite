@@ -1,4 +1,11 @@
+/* fasrite - Faster native Azurite implementation
+ * Copyright (c) Kouji Matsui. (@kekyo@mi.kekyo.net)
+ * Under MIT.
+ * https://github.com/kekyo/fasrite/
+ */
+
 #include "storage.h"
+#include "tags.h"
 #include "metrics.h"
 #include <algorithm>
 #include <array>
@@ -55,8 +62,10 @@ struct allocation {
 void storage::restore_ranges() {
     std::vector<extent*> used;
     for (auto& [key,row]:rows)
-        for (auto& chunk:row.chunks)
+        for (size_t i=0;i<row.chunks.size();++i) {
+            auto& chunk=row.chunks.writable(i);
             if (!chunk.memory && chunk.offset!=extent::hole) used.push_back(&chunk);
+        }
     std::sort(used.begin(),used.end(),[](auto a,auto b){return a->offset<b->offset;});
     uint64_t cursor=0;
     std::shared_ptr<allocation> group;
@@ -99,6 +108,20 @@ static string read_field(string_view& src) {
 static constexpr uint64_t embedded=extent::hole-1;
 static constexpr size_t inline_limit=1024;
 
+static void encode_extent(string& payload,const extent& chunk) {
+    number(payload,chunk.memory?embedded:chunk.offset);
+    number(payload,chunk.size);
+    if (chunk.memory) payload.append(*chunk.memory,chunk.offset,chunk.size);
+}
+
+// Snapshot size includes the complete record even for a short WAL patch.
+static uint64_t full_size(string_view key,const record& row) {
+    uint64_t bytes=40+key.size()+16*row.chunks.size();
+    for (const auto& [name,value]:row.fields) bytes+=16+name.size()+value.size();
+    bytes+=row.chunks.inline_size();
+    return bytes;
+}
+
 static void encode(string& payload, string_view key, const record* row) {
     field(payload, key);
     number(payload, row != nullptr);
@@ -110,11 +133,66 @@ static void encode(string& payload, string_view key, const record* row) {
         field(payload,value);
     }
     number(payload,row->chunks.size());
-    for (auto& chunk : row->chunks) {
-        number(payload,chunk.memory?embedded:chunk.offset);
-        number(payload,chunk.size);
-        if (chunk.memory) payload.append(*chunk.memory,chunk.offset,chunk.size);
+    for (size_t i=0;i<row->chunks.size();++i) encode_extent(payload,row->chunks[i]);
+}
+
+static bool same_extent(const extent& a,const extent& b) {
+    return a.memory==b.memory && a.offset==b.offset && a.size==b.size;
+}
+
+// Operation 2 updates named properties and replaces a contiguous extent
+// interval. References are to the immediately preceding committed state.
+static void encode_update(string& payload,const string& key,record& row,const record* old) {
+    const auto start=payload.size();
+    if (old && !key.starts_with("e/") && !key.starts_with("t/")) {
+        const size_t common=std::min(old->chunks.size(),row.chunks.size());
+        size_t first=row.chunks.shared_prefix(old->chunks),last=0;
+        while (first<common && same_extent(old->chunks[first],row.chunks[first])) ++first;
+        while (first+last<common && same_extent(old->chunks[old->chunks.size()-1-last],
+                row.chunks[row.chunks.size()-1-last])) ++last;
+        if (first || last || !common || row.fields.contains("x-ms-blob-sequence-number")) {
+            field(payload,key);
+            number(payload,2);
+            number(payload,old->size);
+            number(payload,old->chunks.size());
+            number(payload,row.size);
+            // Separate lists distinguish a removed property from an empty value.
+            auto count_at=payload.size();
+            number(payload,0);
+            uint64_t removed=0;
+            for (const auto& [name,value]:old->fields) if (!row.fields.contains(name)) {
+                ++removed;
+                field(payload,name);
+            }
+            for (unsigned i=0;i<8;++i) payload[count_at+i]=static_cast<char>(removed>>(i*8));
+            count_at=payload.size();
+            number(payload,0);
+            uint64_t changed=0;
+            for (const auto& [name,value]:row.fields) {
+                auto it=old->fields.find(name);
+                if (it!=old->fields.end() && it->second==value) continue;
+                ++changed;
+                field(payload,name);
+                field(payload,value);
+            }
+            for (unsigned i=0;i<8;++i) payload[count_at+i]=static_cast<char>(changed>>(i*8));
+            number(payload,first);
+            number(payload,last);
+            number(payload,row.chunks.size()-first-last);
+            for (size_t i=first;i<row.chunks.size()-last;++i) encode_extent(payload,row.chunks[i]);
+            row.encoded_size=full_size(key,row);
+            if (payload.size()-start<row.encoded_size) {
+                if (metrics::enabled) {
+                    ++metrics::journal_delta.calls;
+                    metrics::journal_delta.bytes+=row.encoded_size-(payload.size()-start);
+                }
+                return;
+            }
+            payload.resize(start);
+        }
     }
+    encode(payload,key,&row);
+    row.encoded_size=payload.size()-start;
 }
 
 // A complemented length distinguishes an interrupted tail from a corrupt header.
@@ -124,11 +202,15 @@ static string frame(uint64_t seq, string payload) {
     number(result,~uint64_t(payload.size()));
     number(result,seq);
     result += payload;
-    number(result,crc64(result));
+    metrics::timer elapsed(metrics::journal_crc);
+    const auto crc=crc64(result);
+    elapsed.finish(result.size());
+    number(result,crc);
     return result;
 }
 
-void storage::replay(string_view bytes, bool snapshot) {
+void storage::replay(string_view bytes,bool snapshot,bool delta) {
+    if (delta && bytes.empty()) throw std::runtime_error("Missing checkpoint generation");
     while (!bytes.empty()) {
         auto start = bytes;
         if (bytes.size() < 16 && !snapshot) return;
@@ -143,21 +225,47 @@ void storage::replay(string_view bytes, bool snapshot) {
         if (snapshot && !bytes.empty()) throw std::runtime_error("Invalid checkpoint length");
         if (!snapshot && seq <= sequence) continue; // Crash between checkpoint and journal replacement.
         if (!snapshot && seq != sequence + 1) throw std::runtime_error("Missing transaction");
+        if (delta && (seq<=sequence || read_number(payload)!=sequence))
+            throw std::runtime_error("Discontinuous checkpoint chain");
         sequence = seq;
         while (!payload.empty()) {
             const auto before=payload.size();
             auto key = read_field(payload);
-            if (!read_number(payload)) {
+            const auto op=read_number(payload);
+            if (!op) {
                 rows.erase(key);
                 continue;
             }
             record row;
-            row.size = read_number(payload);
+            if (op==2 && !snapshot) {
+                auto old=rows.find(key);
+                if (old==rows.end() || read_number(payload)!=old->second.size ||
+                    read_number(payload)!=old->second.chunks.size())
+                    throw std::runtime_error("Missing journal patch base");
+                row=std::move(old->second);
+                row.size=read_number(payload);
+                for (auto count=read_number(payload);count;--count)
+                    if (!row.fields.erase(read_field(payload))) throw std::runtime_error("Missing journal property");
+            } else if (op==1) row.size=read_number(payload);
+            else throw std::runtime_error("Unknown metadata operation");
             for (auto count = read_number(payload); count; --count) {
                 auto name = read_field(payload);
-                row.fields.emplace(std::move(name),read_field(payload));
+                row.fields.insert_or_assign(std::move(name),read_field(payload));
             }
             uint64_t remaining = row.size;
+            extent_list suffix;
+            if (op==2) {
+                auto first=read_number(payload),last=read_number(payload);
+                if (first>row.chunks.size() || last>row.chunks.size()-first)
+                    throw std::runtime_error("Invalid journal extent range");
+                const auto end=row.chunks.offset(first);
+                const auto tail_start=row.chunks.offset(row.chunks.size()-last);
+                const auto tail_bytes=row.chunks.offset(row.chunks.size())-tail_start;
+                if (end>remaining || tail_bytes>remaining-end) throw std::runtime_error("Invalid retained extent");
+                remaining-=end+tail_bytes;
+                suffix=row.chunks.range(tail_start,tail_bytes);
+                row.chunks=row.chunks.range(0,end);
+            }
             for (auto count = read_number(payload); count; --count) {
                 auto offset = read_number(payload);
                 auto size = read_number(payload);
@@ -175,7 +283,8 @@ void storage::replay(string_view bytes, bool snapshot) {
                 }
             }
             if (remaining) throw std::runtime_error("Incomplete payload");
-            row.encoded_size=before-payload.size();
+            row.chunks.append(suffix);
+            row.encoded_size=op==2?full_size(key,row):before-payload.size();
             rows.insert_or_assign(std::move(key), std::move(row));
         }
     }
@@ -350,6 +459,7 @@ promise<void> storage::restore(string root, string service) {
     auto other=co_await load(io,directory+"metadata.journal.1");
 #endif
     replay(snapshot, true);
+    co_await restore_deltas();
     // Either journal can be newer. An incomplete first frame contributes
     // no transactions. replay checks sequence continuity and frame CRCs.
     auto first=[](string_view bytes) {
@@ -362,6 +472,8 @@ promise<void> storage::restore(string root, string service) {
     replay(other, false);
     for (const auto& [key,row]:rows) index_bytes+=row.encoded_size;
     restore_ranges();
+    if (service=="blob") for (const auto& [key,row]:rows)
+        if (key.starts_with("b/")) index_tags(*this,key,row,true);
     failure_point("startup");
     co_await checkpoint(false);
     alternate=true;
@@ -372,6 +484,91 @@ promise<void> storage::restore(string root, string service) {
 #ifndef _WIN32
     co_await fs::fsync(io,folder);
 #endif
+}
+
+static string generation_name(unsigned n) {
+    return "metadata.delta."+std::to_string(n);
+}
+
+// The head is replaced only after its entire chain is durable. A newer
+// full snapshot supersedes a stale head left by interrupted reclamation.
+promise<void> storage::restore_deltas() {
+#ifdef _WIN32
+    auto head=co_await load(directory+"metadata.head",32);
+#else
+    auto head=co_await load(io,directory+"metadata.head",32);
+#endif
+    if (head.empty()) co_return;
+    string_view cursor=head;
+    auto count=read_number(cursor);
+    if (!count || count>max_deltas || read_number(cursor)!=~count)
+        throw std::runtime_error("Invalid checkpoint generation count");
+    auto last=read_number(cursor);
+    if (read_number(cursor)!=crc64(string_view(head).substr(0,24)))
+        throw std::runtime_error("Damaged checkpoint head");
+    generations=static_cast<unsigned>(count);
+    if (sequence>=last) co_return;
+    for (unsigned n=1;n<=generations;++n) {
+#ifdef _WIN32
+        auto bytes=co_await load(directory+generation_name(n));
+#else
+        auto bytes=co_await load(io,directory+generation_name(n));
+#endif
+        replay(bytes,true,true);
+    }
+    if (sequence!=last) throw std::runtime_error("Incomplete checkpoint chain");
+}
+
+promise<void> storage::publish(const string& name) {
+    const auto next=directory+"metadata.next";
+#ifdef _WIN32
+    checked_file(MoveFileExW(std::filesystem::path(next).c_str(),std::filesystem::path(directory+name).c_str(),
+        MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH));
+    co_return;
+#else
+    co_await fs::rename(io,next,directory+name);
+    co_await fs::fsync(io,folder);
+#endif
+}
+
+promise<void> storage::publish_head(uint64_t seq,unsigned count) {
+    string head;
+    number(head,count);
+    number(head,~uint64_t(count));
+    number(head,seq);
+    number(head,crc64(head));
+    const auto next=directory+"metadata.next";
+#ifdef _WIN32
+    {
+        local_file file(open_file(next,CREATE_ALWAYS));
+        uint64_t offset=0;
+        co_await save(file.handle,std::move(head),offset);
+    }
+#else
+    int fd=co_await fs::open(io,next,O_CREAT|O_TRUNC|O_WRONLY|O_CLOEXEC,0600);
+    try { co_await save(io,fd,std::move(head)); }
+    catch (...) { ::close(fd); throw; }
+    co_await fs::close(io,fd);
+#endif
+    co_await publish("metadata.head");
+}
+
+promise<void> storage::retire(unsigned count) {
+    for (unsigned n=0;n<=count;++n) {
+        auto path=directory+(n?generation_name(n):"metadata.head");
+#ifdef _WIN32
+        std::filesystem::remove(path);
+#else
+        try { co_await fs::unlink(io,path); }
+        catch (const std::system_error& error) {
+            if (error.code().value()!=ENOENT) throw;
+        }
+#endif
+    }
+#ifndef _WIN32
+    co_await fs::fsync(io,folder);
+#endif
+    co_return;
 }
 
 promise<void> storage::reset_spare() {
@@ -397,6 +594,7 @@ promise<void> storage::rotate() {
         journal_offset=0;
 #endif
         cut_power("switch");
+        const auto previous=generations;
         co_await checkpoint(true);
         cut_power("published");
         co_await reset_spare();
@@ -404,6 +602,8 @@ promise<void> storage::rotate() {
         if (auto phase=std::getenv("FASRITE_TRACE_STREAM"); phase && string_view(phase)=="slice")
             std::cout<<"retired"<<std::endl;
 #endif
+        if (generations) cut_power("delta-retired");
+        else if (previous) cut_power("merge-retired");
         cut_power("retired");
     } catch (...) {
         failed=true;
@@ -414,7 +614,21 @@ promise<void> storage::rotate() {
 // Resume from a key, never from an iterator across a suspension. A missing
 // original marks a later insert. Replacements and deletions retain old pins.
 bool storage::encode_piece(string& block) {
-    auto& [cursor,originals]=*freezing;
+    auto& [cursor,originals,keys,delta]=*freezing;
+    if (delta) {
+        while (!keys.empty() && block.size()<256*1024) {
+            auto key=keys.extract(keys.begin());
+            cursor=std::move(key.value());
+            if (auto old=originals.find(*cursor);old!=originals.end()) {
+                encode(block,*cursor,old->second?&*old->second:nullptr);
+                originals.erase(old);
+            } else {
+                auto live=rows.find(*cursor);
+                encode(block,*cursor,live==rows.end()?nullptr:&live->second);
+            }
+        }
+        return keys.empty();
+    }
     auto live=cursor?rows.upper_bound(*cursor):rows.begin();
     while (live!=rows.end() || !originals.empty()) {
         auto old=originals.begin();
@@ -442,12 +656,30 @@ promise<void> storage::checkpoint(bool rotating) {
     if (metrics::enabled) ++metrics::snapshot_start.calls;
     // The size maintained at commit time lets us stream the original single
     // frame, including the checksum, without copying a second full snapshot.
-    const auto size=index_bytes+32;
+    const auto seq=sequence;
+    const auto previous=generations;
+    // Include the predecessor sequence in the checksummed delta payload.
+    // Avoid walking the changed set for high-churn full replacements.
+    uint64_t bytes=index_bytes;
+    if (rotating && saved_sequence && generations<max_deltas && changed_keys.size()*4<rows.size()*3) {
+        uint64_t estimate=8;
+        for (const auto& key:changed_keys) {
+            auto row=rows.find(key);
+            estimate+=row==rows.end()?16+key.size():row->second.encoded_size;
+        }
+        if (estimate+delta_bytes<index_bytes) bytes=estimate;
+    }
+    const bool delta=bytes<index_bytes;
+    const auto size=bytes+32;
     freezing.emplace();
+    freezing->delta=delta;
+    if (delta) changed_keys.swap(freezing->keys);
+    else changed_keys.clear();
     string block;
-    number(block,index_bytes);
-    number(block,~index_bytes);
-    number(block,sequence);
+    number(block,bytes);
+    number(block,~bytes);
+    number(block,seq);
+    if (delta) number(block,saved_sequence);
     uint64_t crc=0,written=0;
     const auto next=directory+"metadata.next";
 #ifdef _WIN32
@@ -494,13 +726,34 @@ promise<void> storage::checkpoint(bool rotating) {
     if (written!=size) throw std::runtime_error("Inconsistent checkpoint length");
     if (rotating) cut_power("snapshot-ready");
     metrics::timer publication(metrics::snapshot_publish);
-#ifdef _WIN32
-    checked_file(MoveFileExW(std::filesystem::path(next).c_str(),std::filesystem::path(directory+"metadata.snapshot").c_str(),
-        MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH));
-#else
-    co_await fs::rename(io,next,directory+"metadata.snapshot");
-    co_await fs::fsync(io,folder);
-#endif
+    if (delta) {
+        cut_power("delta-ready");
+        co_await publish(generation_name(previous+1));
+        cut_power("delta-installed");
+        co_await publish_head(seq,previous+1);
+        cut_power("delta-published");
+        ++generations;
+        delta_bytes+=size;
+        if (metrics::enabled) {
+            ++metrics::snapshot_delta.calls;
+            metrics::snapshot_delta.bytes+=size;
+        }
+    } else {
+        if (rotating && previous) cut_power("merge-ready");
+        co_await publish("metadata.snapshot");
+        if (previous || (!rotating && seq)) {
+            if (rotating) cut_power("merge-published");
+            // Startup can also see a synced delta not yet named by the head.
+            co_await retire(rotating?previous:max_deltas);
+            if (metrics::enabled && previous) {
+                ++metrics::snapshot_merge.calls;
+                metrics::snapshot_merge.bytes+=size;
+            }
+        }
+        generations=0;
+        delta_bytes=0;
+    }
+    saved_sequence=seq;
     publication.finish();
     elapsed.finish(size);
 }
@@ -533,9 +786,9 @@ promise<void> storage::append(record& row, string_view bytes,const bool* cancel)
             block.key()+=length;
             if (block.key()<block.mapped()) available->insert(std::move(block));
         } else tail+=length;
-        if (!row.chunks.empty() && row.chunks.back().pin && row.chunks.back().pin.unique()
+        if (row.chunks.private_tail() && row.chunks.back().pin && row.chunks.back().pin.unique()
             && row.chunks.back().pin->end==pos && row.chunks.back().offset+row.chunks.back().size==pos) {
-            row.chunks.back().size+=length;
+            row.chunks.extend(length);
             row.chunks.back().pin->end+=length;
         } else row.chunks.push_back({nullptr,pos,length,std::make_shared<allocation>(available,pos,pos+length)});
         row.chunks.back().pin->dirty=true;
@@ -549,7 +802,7 @@ promise<void> storage::append(record& row, string_view bytes,const bool* cancel)
             if (!n) throw std::runtime_error("Short extent write");
 #else
             auto n = co_await io.submit<size_t>([this,bytes,pos,length](io_uring_sqe* sqe) {
-                io_uring_prep_write(sqe, data, bytes.data(), std::min<uint64_t>(65536,length), pos);
+                io_uring_prep_write(sqe, data, bytes.data(), std::min<uint64_t>(128*1024,length), pos);
             }, transferred);
 #endif
             elapsed.finish(n);
@@ -584,20 +837,21 @@ static promise<void> drain_slots(std::vector<transfer_slot>& slots) {
 
 static void join(record& row,record& piece) {
     row.size+=piece.size;
-    for (auto& part:piece.chunks) {
+    for (size_t i=0;i<piece.chunks.size();++i) {
+        const auto& part=piece.chunks[i];
         if (!row.chunks.empty()) {
             auto& back=row.chunks.back();
-            if (back.pin && back.pin.unique() && part.pin && part.pin.unique() &&
+            if (row.chunks.private_tail() && back.pin && back.pin.unique() && part.pin && part.pin.unique() &&
                 back.pin->end==part.pin->first && back.offset+back.size==part.offset) {
                 back.pin->end=part.pin->end;
-                back.size+=part.size;
+                row.chunks.extend(part.size);
                 part.pin->pool.reset(); // Ownership moved into the preceding allocation.
                 continue;
             }
         }
-        row.chunks.push_back(std::move(part));
+        row.chunks.push_back(part);
     }
-    piece.chunks.clear();
+    piece.chunks={};
     piece.size=0;
 }
 
@@ -608,7 +862,7 @@ bool storage::embed(record& row,string& bytes) const {
     return true;
 }
 
-promise<void> storage::upload(record& row,body_reader& in,bool allow_inline,const std::function<void(string_view)>& consume) {
+promise<void> storage::upload(record& row,body_reader& in,bool allow_inline,const observer& consume) {
     string_view first;
     if (allow_inline && !directory.empty()) {
         string prefix;
@@ -619,7 +873,7 @@ promise<void> storage::upload(record& row,body_reader& in,bool allow_inline,cons
                 co_return;
             }
             if (first.size()>inline_limit-prefix.size()) break;
-            consume(first);
+            if (auto pending=consume(first)) co_await *pending;
             prefix.append(first);
         }
         // The reader owns first until the next read. Flush only a split prefix.
@@ -630,12 +884,12 @@ promise<void> storage::upload(record& row,body_reader& in,bool allow_inline,cons
             auto part=std::exchange(first,{});
             if (part.empty()) part=co_await in.next();
             if (part.empty()) co_return;
-            consume(part);
+            if (auto pending=consume(part)) co_await *pending;
             if (directory.empty() && in.retain) {
                 if (auto page=in.retain()) {
                     const auto offset=static_cast<size_t>(part.data()-page->data());
                     if (!row.chunks.empty() && row.chunks.back().memory==page &&
-                        row.chunks.back().offset+row.chunks.back().size==offset) row.chunks.back().size+=part.size();
+                        row.chunks.back().offset+row.chunks.back().size==offset) row.chunks.extend(part.size());
                     else row.chunks.push_back({std::move(page),offset,part.size()});
                     row.size+=part.size();
                     continue;
@@ -653,7 +907,9 @@ promise<void> storage::upload(record& row,body_reader& in,bool allow_inline,cons
         for (;;) {
             auto part=std::exchange(first,{});
             if (part.empty()) part=co_await in.next();
-            if (!part.empty()) consume(part);
+            if (!part.empty()) {
+                if (auto pending=consume(part)) co_await *pending;
+            }
             if (count==slots.size() || part.empty()) {
                 do {
                     if (!count) break;
@@ -785,6 +1041,10 @@ promise<void> storage::send(const record& row,response_writer& out) {
 static void exchange_rows(storage& store,changes& batch) {
     for (auto& [key,value]:batch) {
         auto it=store.rows.find(key);
+        if (key.starts_with("b/")) {
+            if (it!=store.rows.end()) index_tags(store,key,it->second,false);
+            if (value) index_tags(store,key,*value,true);
+        }
         if (it==store.rows.end()) {
             if (value) store.rows.emplace(key,std::move(*value));
             value.reset();
@@ -840,6 +1100,9 @@ promise<void> storage::drain() {
     // The first arrival starts I/O immediately. Only requests already queued
     // behind that I/O can share the next sync; no timer delays lone requests.
     std::vector<transaction*> group;
+    using clock=std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    auto sync_time=clock::duration::zero();
     while (!waiting.empty()) {
         try {
             group.clear();
@@ -850,7 +1113,18 @@ promise<void> storage::drain() {
             std::vector<changes> updates;
             std::vector<allocation*> dirty;
             string log;
-            const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(1);
+            const auto queued=waiting.size();
+            const auto start=clock::now();
+            // Spend at most a third of the previous write/sync under load.
+            // Never wait for arrivals or postpone a lone transaction.
+            const auto budget=limit>1 && queued>=16?
+                std::clamp<clock::duration>(sync_time/3,1ms,4ms):1ms;
+            const auto deadline=start+budget;
+            bool expired=false;
+            auto more=[&] {
+                if (limit>1 || metrics::enabled) expired=clock::now()>=deadline;
+                return !waiting.empty() && group.size()<limit && log.size()<(1U<<20) && !expired;
+            };
             do {
                 auto* tx=waiting.front();
                 group.push_back(tx);
@@ -868,26 +1142,33 @@ promise<void> storage::drain() {
                 if (disk) {
                     string payload;
                     for (auto& [key,row]:batch) {
-                        if (auto old=rows.find(key);old!=rows.end()) index_bytes-=old->second.encoded_size;
-                        const auto before=payload.size();
-                        encode(payload,key,row?&*row:nullptr);
-                        if (row) {
-                            row->encoded_size=payload.size()-before;
-                            index_bytes+=row->encoded_size;
+                        auto old=rows.find(key);
+                        if (old!=rows.end()) index_bytes-=old->second.encoded_size;
+                        if (!row) {
+                            encode(payload,key,nullptr);
+                            continue;
                         }
-                        if (row) for (auto& part:row->chunks)
+                        encode_update(payload,key,*row,old==rows.end()?nullptr:&old->second);
+                        index_bytes+=row->encoded_size;
+                        // Shared leading leaves were pinned by the previous transaction.
+                        auto start=old==rows.end()?0:row->chunks.shared_prefix(old->second.chunks);
+                        for (size_t i=start;i<row->chunks.size();++i) {
+                            const auto& part=row->chunks[i];
                             if (part.pin && part.pin->dirty) dirty.push_back(part.pin.get());
+                        }
                     }
                     log+=frame(++sequence,std::move(payload));
                 }
                 updates.push_back(std::move(batch));
                 if (limit>1) exchange_rows(*this,updates.back());
-            } while (!waiting.empty() && group.size()<limit && log.size()<(1U<<20) &&
-                     std::chrono::steady_clock::now()<deadline);
+            } while (more());
 
             if (limit>1) for (auto it=updates.rbegin();it!=updates.rend();++it) exchange_rows(*this,*it);
             if (disk && !updates.empty()) {
                 build.finish(log.size());
+                if (metrics::enabled) metrics::group(queued,updates.size(),log.size(),
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count(),
+                    waiting.empty(),group.size()>=limit,log.size()>=(1U<<20),expired);
                 // Each batch pins even intermediate payloads until sync. Only
                 // these allocations can be marked clean after this fsync.
                 if (!dirty.empty()) {
@@ -903,19 +1184,22 @@ promise<void> storage::drain() {
                 }
                 journal_count+=updates.size();
                 journal_bytes+=log.size();
+                const auto before_sync=clock::now();
 #ifdef _WIN32
                 co_await save(journal,std::move(log),journal_offset,true);
 #else
                 co_await save(io,journal,std::move(log),true);
 #endif
+                sync_time=clock::now()-before_sync;
                 if (metrics::enabled) metrics::transactions.calls+=updates.size();
             }
             for (auto& batch:updates) {
                 exchange_rows(*this,batch);
-                if (freezing) {
-                    for (auto& [key,old]:batch)
-                        if (!freezing->cursor || key>*freezing->cursor)
-                            freezing->originals.try_emplace(key,std::move(old));
+                if (disk) for (auto& [key,old]:batch) {
+                    changed_keys.insert(key);
+                    if (freezing && (!freezing->cursor || key>*freezing->cursor) &&
+                        (!freezing->delta || freezing->keys.contains(key)))
+                        freezing->originals.try_emplace(key,std::move(old));
                 }
             }
             uint64_t threshold=512;
