@@ -174,8 +174,10 @@ class connection {
     }
 
     std::shared_ptr<const string> retain() {
-        retaining=!done && decoded.size()>=capacity/2;
-        if (!page || !body.empty() || decoded.size()<capacity/2) return {};
+        // Partial socket reads (especially TLS and IOCP) still belong to the
+        // same large upload. Don't allocate a new extent for every short read.
+        retaining=!done && (page || decoded.size()>=capacity/2 || req.get("content-length").size()>=6);
+        if (!page || !body.empty()) return {};
         return page;
     }
     size_t offset = 0, available = 0;
@@ -299,14 +301,14 @@ class connection {
     }
 
     promise<void> receive() {
-        offset=0;
         if (retaining) {
-            if (!page || cursor+capacity>=page->size()) {
+            if (!page || cursor+offset+capacity>page->size()) {
                 if (metrics::enabled) ++metrics::allocations.calls;
                 page=std::make_shared<string>(4*capacity,'\0');
                 cursor=0;
-            } else cursor+=capacity;
+            } else cursor+=offset;
         } else page.reset();
+        offset=0;
         retaining=false;
         auto bytes=destination();
         if (!tls) {
