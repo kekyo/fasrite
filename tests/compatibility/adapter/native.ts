@@ -384,3 +384,76 @@ if (
     return [first ?? Infinity, last];
   };
 }
+
+const nativeSuite = process.env.FASRITE_NATIVE_SUITE;
+if (nativeSuite?.endsWith('TokenAuthenticator.unit')) {
+  const [service, , file] = nativeSuite.split('/');
+  const m = load(
+    './dist/src/' + service + '/authentication/' + file.split('.')[0] + '.js'
+  );
+  m.default = new Proxy(m.default, {
+    construct: (_target, [, level, logger]) => ({
+      validate: async () => {
+        const result = invoke('oauthLevel', { level });
+        if (!result.warning)
+          throw Error('Expected a rejected OAuth configuration');
+        logger.warn(result.warning);
+        return undefined;
+      },
+    }),
+  });
+}
+
+if (nativeSuite === 'blob/unit/blobSASSignatureValues.unit') {
+  const m = load('./dist/src/blob/authentication/IBlobSASSignatureValues.js');
+  const sign =
+    (op: string) =>
+    (
+      values: Record<string, string | Date | { start: string; end?: string }>,
+      sr: string,
+      account: string,
+      key: Buffer
+    ) => {
+      const fields: Record<string, string> = { sr };
+      const names: Record<string, string> = {
+        version: 'sv',
+        permissions: 'sp',
+        startTime: 'st',
+        expiryTime: 'se',
+        identifier: 'si',
+        signedObjectId: 'skoid',
+        signedTenantId: 'sktid',
+        signedStartsOn: 'skt',
+        signedExpiresOn: 'ske',
+        signedService: 'sks',
+        signedVersion: 'skv',
+        delegatedUserTenantId: 'skdutid',
+        delegatedUserObjectId: 'sduoid',
+        ipRange: 'sip',
+        protocol: 'spr',
+        encryptionScope: 'ses',
+        cacheControl: 'rscc',
+        contentDisposition: 'rscd',
+        contentEncoding: 'rsce',
+        contentLanguage: 'rscl',
+        contentType: 'rsct',
+        snapshotTime: 'snapshot',
+      };
+      for (const [key, name] of Object.entries(names)) {
+        const v = values[key];
+        if (v !== undefined)
+          fields[name] =
+            v instanceof Date
+              ? v.toISOString().replace(/\.\d{3}Z$/, 'Z')
+              : typeof v === 'string'
+                ? v
+                : [v.start, v.end].filter(Boolean).join('-');
+      }
+      const path = [values.containerName, values.blobName]
+        .filter(Boolean)
+        .join('/');
+      return invoke(op, { fields, path, account, key: key.toString('base64') });
+    };
+  m.generateBlobSASSignature = sign('serviceSas');
+  m.generateBlobSASSignatureWithUDK = sign('delegationSas');
+}

@@ -73,6 +73,10 @@ for (const suite of inventory) {
     [
       'blob/handlers/AppendBlobHandler',
       'blob/handlers/PageBlobRangesManager',
+      'blob/unit/blobSASSignatureValues.unit',
+      'blob/unit/BlobTokenAuthenticator.unit',
+      'queue/unit/QueueTokenAuthenticator.unit',
+      'table/unit/TableTokenAuthenticator.unit',
       'blob/conditions',
       'blob/utils',
       'blob/memoryStore.unit',

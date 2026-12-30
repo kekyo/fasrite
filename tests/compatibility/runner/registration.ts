@@ -24,6 +24,10 @@ export const verifiedTarget = (
     return calls.includes(line < 161 ? 'createAppend' : 'appendBlock');
   if (suite === 'blob/handlers/PageBlobRangesManager')
     return calls.includes('pageRanges');
+  if (suite === 'blob/unit/blobSASSignatureValues.unit')
+    return calls.includes(line === 24 ? 'serviceSas' : 'delegationSas');
+  if (suite.endsWith('TokenAuthenticator.unit'))
+    return calls.includes('oauthLevel');
   if (suite === 'blob/memoryStore.unit')
     return line < 204
       ? calls.includes('chunks')

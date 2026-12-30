@@ -195,6 +195,15 @@ static json invoke(const string& op,const json& args) {
         return json::array({first==ranges.cend()?json(nullptr):json(std::distance(ranges.cbegin(),first)),
             std::distance(ranges.cbegin(),end)-1});
     }
+    if (op=="oauthLevel") {
+        try {return json{{"basic",basic_oauth(args.at("level").get<string>())}};}
+        catch (const std::invalid_argument& e) {return json{{"warning",e.what()}};}
+    }
+    if (op=="serviceSas" || op=="delegationSas") {
+        auto q=args.at("fields").get<properties>();
+        auto message=blob_sas_message(args.at("account").get<string>(),args.at("path").get<string>(),q,op=="delegationSas");
+        return json::array({signature(message,unbase64(args.at("key").get<string>())),message});
+    }
     if (op=="headers") {
         auto result=json::object();
         for (auto name:{"ifMatch","ifNoneMatch"}) {
@@ -288,7 +297,7 @@ int main(int argc,char** argv) {
                 } else reply["result"]=invoke(op,request.at("args"));
             } catch (const http_error& e) {
                 reply["error"]={{"statusCode",e.status},{"storageErrorCode",e.code},
-                    {"storageErrorMessage",condition_message(e.code)}};
+                    {"storageErrorMessage",e.detail.empty()?condition_message(e.code):e.detail}};
             }
             std::cout<<reply.dump()<<std::endl;
         }
