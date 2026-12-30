@@ -1,0 +1,71 @@
+#pragma once
+
+#include <cardio.h>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace fasrite {
+using cardio::promise;
+using std::string;
+using std::string_view;
+
+/// Ordered fields retaining their original casing and duplicates.
+using headers = std::vector<std::pair<string, string>>;
+
+/// Convert an ASCII identifier to lowercase without changing non-ASCII bytes.
+/// @param value Identifier to convert.
+/// @return Converted identifier.
+string lower(string_view value);
+
+/// Parsed HTTP message head, valid for the duration of the handler.
+struct http_request {
+    string method;  ///< HTTP verb.
+    string target;  ///< Original, escaped request target.
+    headers fields; ///< Ordered header fields.
+
+    /// Look up the first field ignoring ASCII case.
+    /// @param name Lowercase header name.
+    /// @return Value or an empty view for a missing field.
+    string_view get(string_view name) const;
+};
+
+/// A rejected request. The connection is closed if input is still pending.
+struct http_error {
+    int status;  ///< HTTP error status.
+    string code; ///< Service error code.
+};
+
+/// Bounded request stream. Read until the empty view marking end of input.
+struct body_reader {
+    /// Read decoded bytes valid until the next call. Sends 100 Continue on demand.
+    std::function<promise<string_view>()> next;
+};
+
+/// Streaming HTTP response, with connection lifetime managed by the server.
+struct response_writer {
+    /// Start a response with the given status, content length and extra headers.
+    std::function<promise<void>(int, uint64_t, string_view)> begin;
+    /// Write bytes. The caller must keep the data alive until completion.
+    std::function<promise<void>(string_view)> write;
+    /// Write a complete response.
+    /// @param status HTTP status.
+    /// @param body Optional response content.
+    /// @param fields CRLF-terminated header lines.
+    /// @return Completion of all writes.
+    promise<void> reply(int status, string_view body = {}, string_view fields = {}) const;
+};
+
+/// Handler invoked once per request on the dispatcher thread.
+using handler = std::function<promise<void>(const http_request&, body_reader&, response_writer&)>;
+
+/// Serve HTTP/1.1 on loopback.
+/// @param io Dispatcher-owned shared ring.
+/// @param port Requested TCP port or zero for an ephemeral port.
+/// @param handle Handler retained for all accepted connections.
+/// @return A root promise which runs for the lifetime of the server.
+promise<void> listen_http(cardio::io_uring& io, uint16_t port, handler handle);
+} // namespace fasrite

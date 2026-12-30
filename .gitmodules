@@ -1,0 +1,6 @@
+[submodule "deps/cardio"]
+	path = deps/cardio
+	url = https://github.com/kekyo/cardio.git
+[submodule "deps/llhttp"]
+	path = deps/llhttp
+	url = https://github.com/nodejs/llhttp.git
