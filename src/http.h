@@ -75,6 +75,8 @@ struct response_writer {
     static constexpr size_t batch_size=4; ///< Maximum number of pinned slices per send.
     /// Optional gather write. The caller retains all slices until completion.
     std::function<promise<void>(std::span<const string_view>)> gather{};
+    /// Optional combined header/body send for a ready-to-send payload.
+    std::function<promise<void>(int,string_view,string_view)> complete{};
     /// Write a complete response.
     /// @param status HTTP status.
     /// @param body Optional response content.

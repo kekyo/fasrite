@@ -569,7 +569,13 @@ static promise<void> download(storage& store, const context& ctx, record row, re
             }
         }
     }
-    co_await out.begin(status,row.size,ctx.common+fields(row)+"Accept-Ranges: bytes\r\n");
+    auto headers=ctx.common+fields(row)+"Accept-Ranges: bytes\r\n";
+    if (out.complete && ctx.req.method=="GET" && row.size<=65536 && row.chunks.size()==1 && row.chunks.front().memory) {
+        const auto& part=row.chunks.front();
+        co_await out.reply(status,string_view(*part.memory).substr(part.offset,part.size),headers);
+        co_return;
+    }
+    co_await out.begin(status,row.size,headers);
     if (ctx.req.method=="GET") co_await store.send(row,out);
 }
 

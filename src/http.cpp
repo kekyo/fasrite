@@ -24,12 +24,19 @@ string lower(string_view value) {
 
 string_view http_request::get(string_view name) const {
     for (const auto& [key, value] : fields) {
-        if (key.size() == name.size() && lower(key) == name) return value;
+        if (key.size()!=name.size()) continue;
+        if (std::equal(key.begin(),key.end(),name.begin(),[](char a,char b) {
+            return a==b || (a>='A' && a<='Z' && a+('a'-'A')==b);
+        })) return value;
     }
     return {};
 }
 
 promise<void> response_writer::reply(int status, string_view body, string_view fields) const {
+    if (complete && !body.empty() && status!=204 && status!=304) {
+        co_await complete(status,body,fields);
+        co_return;
+    }
     co_await begin(status, body.size(), fields);
     if (!body.empty()) co_await write(body);
 }
@@ -312,7 +319,7 @@ class connection {
                 }
             }
         }
-        batch.finish(total);
+        if (!sampling) batch.finish(total);
     }
 #endif
 
@@ -426,7 +433,7 @@ class connection {
         co_return decoded;
     }
 
-    promise<void> begin(int status, uint64_t size, string_view fields) {
+    string header(int status, uint64_t size, string_view fields) {
         if (started) throw std::logic_error("Response already started");
         started = true;
         omit_body = req.method == "HEAD" || status == 204 || status == 304;
@@ -439,8 +446,21 @@ class connection {
         head += fields;
         if (metrics::enabled) head+="X-Fasrite-Connection: "+std::to_string(active->id)+"\r\n";
         head += keep ? "Connection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\n" : "Connection: close\r\n\r\n";
+        return head;
+    }
+
+    promise<void> begin(int status,uint64_t size,string_view fields) {
+        auto head=header(status,size,fields);
         co_await send(head);
     }
+
+#ifndef _WIN32
+    promise<void> complete(int status,string_view payload,string_view fields) {
+        auto head=header(status,payload.size(),fields);
+        const std::array<string_view,2> parts{head,payload};
+        co_await send_many(parts);
+    }
+#endif
 
     promise<void> run(const handler& handle) {
         static const auto callbacks = settings();
@@ -456,7 +476,7 @@ class connection {
                 if (!available) co_await receive();
                 active->idle=false;
                 bytes += parse();
-                if (bytes > buffer.size()) throw http_error{431, "RequestHeaderTooLarge"};
+                if (bytes > 65536) throw http_error{431, "RequestHeaderTooLarge"};
             }
             if (llhttp_get_upgrade(&parser)) throw http_error{400, "UnsupportedUpgrade"};
             if (auto field = req.get("expect"); !field.empty()) {
@@ -470,6 +490,9 @@ class connection {
                 [this](string_view data) { return send(omit_body ? string_view{} : data); }
             };
 #ifndef _WIN32
+            if (!tls && req.method!="HEAD") out.complete=[this](int status,string_view payload,string_view fields) {
+                return complete(status,payload,fields);
+            };
             if (!tls) out.gather=[this](std::span<const string_view> parts) { return send_many(parts); };
 #endif
             sampling=metrics::enabled && req.method=="GET" && req.target=="/__fasrite/metrics";
