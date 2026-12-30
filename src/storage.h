@@ -87,4 +87,8 @@ handler blob_service(storage& store,bool versioning);
 /// @param store Queue service store.
 /// @return Request handler.
 handler queue_service(storage& store);
+/// Create the Table service handler.
+/// @param store Table service store.
+/// @return Request handler.
+handler table_service(storage& store);
 } // namespace fasrite

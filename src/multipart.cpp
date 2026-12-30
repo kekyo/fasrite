@@ -29,6 +29,7 @@ static headers parse_headers(string_view& body) {
 }
 
 static std::vector<part> parse_parts(const http_request& outer,string_view text,bool nested) {
+    while (text.starts_with("\r\n")) text.remove_prefix(2);
     auto type=outer.get("content-type");
     if (lower(trim(take(type,";")))!="multipart/mixed") throw http_error{400,"InvalidHeaderValue"};
     string boundary;

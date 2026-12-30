@@ -32,6 +32,18 @@ string iso_date(std::chrono::system_clock::time_point instant = std::chrono::sys
 /// @return Standard padded Base64.
 string base64(string_view bytes);
 
+/// Decode a Base64 continuation header.
+/// @param text Encoded bytes.
+/// @return Raw bytes.
+string unbase64(const string& text);
+
+/// Serialize an OData error.
+/// @param error Service failure.
+/// @param id Request identifier.
+/// @param prefix Optional batch operation index.
+/// @return JSON response body.
+string table_error(const http_error& error,const string& id,const string& prefix={});
+
 /// Generate a request or message identifier.
 /// @return Unique UUID string.
 string identifier();

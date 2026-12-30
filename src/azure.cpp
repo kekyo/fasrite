@@ -62,6 +62,18 @@ string base64(string_view bytes) {
     return result;
 }
 
+string unbase64(const string& text) {
+    if (text.empty()) return {};
+    if (text.size()%4 || text.size()>INT_MAX) throw http_error{400,"InvalidInput"};
+    string value(text.size(),'\0');
+    int size=EVP_DecodeBlock(reinterpret_cast<unsigned char*>(value.data()),
+        reinterpret_cast<const unsigned char*>(text.data()),text.size());
+    if (size<0) throw http_error{400,"InvalidInput"};
+    value.resize(size-(text.ends_with("==")?2:text.ends_with("=")?1:0));
+    if (base64(value)!=text) throw http_error{400,"InvalidInput"};
+    return value;
+}
+
 string identifier() {
     unsigned char bytes[16];
     if (RAND_bytes(bytes, sizeof(bytes)) != 1) throw std::runtime_error("Random number generation failed");
@@ -330,6 +342,15 @@ void context::authenticate(string_view service) const {
         throw http_error{403, "AuthenticationFailed"};
 
     string text = req.method + "\n";
+    if (service=="table") {
+        bool lite=actual.starts_with("SharedKeyLite ");
+        if (lite) text.clear();
+        else text+=string(req.get("content-md5"))+"\n"+string(req.get("content-type"))+"\n";
+        text+=timestamp+"\n/"+string(account)+raw_path;
+        if (query.contains("comp")) text+="?comp="+query.at("comp");
+        verify(actual,(lite?"SharedKeyLite ":"SharedKey ")+string(account)+":"+sign(text));
+        return;
+    }
     for (string_view name : {"content-encoding","content-language","content-length","content-md5",
         "content-type","date","if-modified-since","if-match","if-none-match","if-unmodified-since","range"}) {
         auto field = req.get(name);
@@ -348,6 +369,14 @@ void context::authenticate(string_view service) const {
     text += "/" + string(account) + raw_path;
     for (auto& [name,value] : query) text += "\n" + name + ":" + value;
     const string expected = "SharedKey " + string(account) + ":" + sign(text);
+    if (secondary && !lower(req.get("host")).starts_with(string(account)+"-secondary.")) {
+        auto original=text;
+        auto pos=original.rfind("\n/"+string(account)+raw_path);
+        if (pos!=string::npos) {
+            original.insert(pos+3+2*account.size(),"-secondary");
+            if (actual=="SharedKey "+string(account)+":"+sign(original)) return;
+        }
+    }
     verify(actual,expected);
 }
 
@@ -365,6 +394,10 @@ handler azure_service(storage& store,std::function<promise<void>(const context&,
             co_return;
         } catch (const http_error& error) {
             failure = error;
+        }
+        if (service=="table") {
+            co_await out.reply(failure.status,table_error(failure,ctx.id),ctx.common+"Content-Type: application/json;odata=minimalmetadata;charset=utf-8\r\nx-ms-error-code: "+failure.code+"\r\n");
+            co_return;
         }
         auto message=failure.code;
         if (failure.code=="OutOfRangeQueryParameterValue") message="One of the query parameters specified in the request URI is outside the permissible range.";

@@ -36,18 +36,18 @@ int main(int argc, char** argv) {
                 auto end = arg.data() + arg.size();
                 auto result = std::from_chars(arg.data(), end, port);
                 if (result.ec != std::errc{} || result.ptr != end) throw std::invalid_argument("Invalid port");
-            } else throw std::invalid_argument("Usage: fasrite [--echo] [--service blob|queue] [--port PORT] [--location DIR] [--versioning] [--cert PEM --key PEM [--oauth basic]]");
+            } else throw std::invalid_argument("Usage: fasrite [--echo] [--service blob|queue|table] [--port PORT] [--location DIR] [--versioning] [--cert PEM --key PEM [--oauth basic]]");
         }
         if (options.cert.empty()!=options.key.empty() || (options.oauth && options.cert.empty()))
             throw std::invalid_argument("TLS requires --cert and --key. Basic OAuth requires TLS.");
         cardio::dispatcher_host dispatcher;
         cardio::io_uring io(1024);
         storage store(io);
-        if (service!="blob" && service!="queue") throw std::invalid_argument("Unknown service");
+        if (service!="blob" && service!="queue" && service!="table") throw std::invalid_argument("Unknown service");
         auto recovery = store.restore(location, service);
         dispatcher.park();
         if (!recovery.try_result()) throw std::runtime_error("Incomplete recovery");
-        auto server = listen_http(io, port, benchmark ? handler(echo) : service=="queue" ? queue_service(store) : blob_service(store,versioning), options);
+        auto server = listen_http(io, port, benchmark ? handler(echo) : service=="table" ? table_service(store) : service=="queue" ? queue_service(store) : blob_service(store,versioning), options);
         dispatcher.park();
         (void)server.try_result();
     } catch (const std::exception& error) {

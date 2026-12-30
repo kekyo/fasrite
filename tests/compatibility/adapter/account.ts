@@ -40,3 +40,19 @@ export const queues = (port: number) =>
     new queueSdk.StorageSharedKeyCredential(account, key),
     { retryOptions: { maxTries: 1 } }
   );
+
+/** Table SDK used by the reference suite. */
+export const tableSdk: typeof import('../../../deps/azurite/node_modules/@azure/data-tables/dist/commonjs/index.js') =
+  requireAzurite('@azure/data-tables');
+/** Create a Table client for a local test instance.
+ * @param port Listening port.
+ * @param name Test table.
+ * @returns Client with retries disabled.
+ */
+export const tableClient = (port: number, name: string) =>
+  new tableSdk.TableClient(
+    'http://127.0.0.1:' + port + '/' + account,
+    name,
+    new tableSdk.AzureNamedKeyCredential(account, key),
+    { allowInsecureConnection: true, retryOptions: { maxRetries: 0 } }
+  );

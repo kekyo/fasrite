@@ -7,6 +7,7 @@ import {
   blobSdk,
   connectionString,
   queues,
+  tableClient,
 } from '../compatibility/adapter/account.ts';
 
 const compare = async (
@@ -87,5 +88,35 @@ test('Queue peek, receive and stale receipt match the reference', async () => {
       failure,
       (await queue.getProperties()).approximateMessagesCount,
     ];
+  });
+});
+
+test('Table query, typed values and failed change sets match the reference', async () => {
+  await compare('table', async (port) => {
+    const table = tableClient(port, 'Differential');
+    await table.createTable();
+    const row = {
+      partitionKey: 'abc',
+      rowKey: 'def',
+      Amount: 40,
+      valid: true,
+      Name: '日本語',
+    };
+    await table.createEntity(row);
+    const failure = await table
+      .submitTransaction([
+        ['create', { ...row, rowKey: 'a' }],
+        ['create', row],
+      ])
+      .then(
+        () => false,
+        () => true
+      );
+    const data = [];
+    for await (const item of table.listEntities({
+      queryOptions: { filter: "PartitionKey eq 'abc' and Amount gt 10" },
+    }))
+      data.push([item.rowKey, item.Amount, item.valid, item.Name]);
+    return [failure, data];
   });
 });

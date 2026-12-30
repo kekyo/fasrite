@@ -1,0 +1,351 @@
+#include "query.h"
+#include "multipart.h"
+#include <algorithm>
+#include <charconv>
+#include <set>
+
+namespace fasrite {
+static const string json_content="Content-Type: application/json;odata=minimalmetadata;charset=utf-8\r\n";
+
+string table_error(const http_error& error,const string& id,const string& prefix) {
+    static const properties messages={
+        {"ResourceNotFound","The specified resource does not exist."},
+        {"TableNotFound","The table specified does not exist."},
+        {"TableAlreadyExists","The table specified already exists."},
+        {"EntityAlreadyExists","The specified entity already exists."},
+        {"UpdateConditionNotSatisfied","The update condition specified in the request was not satisfied."},
+        {"InvalidInput","One of the request inputs is not valid."},
+        {"InvalidResourceName","The specified resource name contains invalid characters."},
+        {"OutOfRangeInput","One of the request inputs is out of range."},
+        {"AuthenticationFailed","Server failed to authenticate the request."},
+        {"InvalidDuplicateRow","The batch request contains multiple changes with same row key."}
+    };
+    auto msg=get(messages,error.code);
+    if (msg.empty()) msg=error.code;
+    entity e;
+    e["odata.error"]["code"]=error.code;
+    e["odata.error"]["message"]={{"lang","en-US"},{"value",prefix+msg+"\nRequestId:"+id+"\nTime:"+iso_date()}};
+    return e.dump();
+}
+
+struct table_reply {
+    int status=204;
+    string headers="DataServiceVersion: 3.0;\r\n";
+    string body;
+
+    void json(const context& ctx,int code,const entity& value) {
+        status=code;
+        string type="minimalmetadata";
+        auto accept=ctx.req.get("accept");
+        if (accept.find("nometadata")!=string_view::npos) type="nometadata";
+        if (accept.find("fullmetadata")!=string_view::npos) type="fullmetadata";
+        headers+="Content-Type: application/json;odata="+type+";charset=utf-8\r\n";
+        body=value.dump();
+    }
+};
+
+static entity parse_object(const string& body) {
+    if (body.size()>1024*1024) throw http_error{413,"RequestBodyTooLarge"};
+    auto data=entity::parse(body,nullptr,false);
+    if (!data.is_object()) throw http_error{400,"InvalidInput"};
+    return data;
+}
+
+static string property_string(const entity& data,const string& name) {
+    if (!data.contains(name) || !data.at(name).is_string()) throw http_error{400,"InvalidInput"};
+    return data.at(name).get<string>();
+}
+
+static void validate_name(const string& name) {
+    if (name.size()<3 || name.size()>63) throw http_error{400,"OutOfRangeInput"};
+    if (!std::isalpha(static_cast<unsigned char>(name.front())) ||
+        !std::all_of(name.begin(),name.end(),[](unsigned char c){return std::isalnum(c);}))
+        throw http_error{400,"InvalidResourceName"};
+}
+
+static string check_key(const string& key) {
+    if (key.find_first_of("/\\#?")!=string::npos ||
+        std::any_of(key.begin(),key.end(),[](unsigned char ch){return ch<32 || ch==127;}))
+        throw http_error{400,"InvalidInput"};
+    auto result=ordinal(key);
+    if (result.size()>4096) throw http_error{400,"KeyValueTooLarge"};
+    return result;
+}
+
+static string escape_key(string_view text) {
+    string value;
+    for (unsigned char c:text) {
+        if (c=='\'') value+="''";
+        else if (std::isalnum(c) || c=='-' || c=='_' || c=='.' || c=='~') value+=c;
+        else {
+            value+='%';
+            value+="0123456789ABCDEF"[c>>4];
+            value+="0123456789ABCDEF"[c&15];
+        }
+    }
+    return value;
+}
+
+static string endpoint(const context& ctx) {
+    return (ctx.req.encrypted?"https://":"http://")+string(ctx.req.get("host"))+"/"+string(account)+"/";
+}
+
+static bool minimal(const context& ctx) {
+    return ctx.req.get("accept").find("nometadata")==string_view::npos;
+}
+
+static string path_of(const string& name,const entity& e) {
+    if (name=="Tables") return "Tables('"+property_string(e,"TableName")+"')";
+    return name+"(PartitionKey='"+escape_key(property_string(e,"PartitionKey"))+
+        "',RowKey='"+escape_key(property_string(e,"RowKey"))+"')";
+}
+
+static entity present(const context& ctx,const string& name,const entity& data,const string& etag,bool list) {
+    entity output=entity::object();
+    auto select=get(ctx.query,"$select");
+    auto cols=","+select+",";
+    for (auto& [key,v]:data.items()) {
+        auto column=key.substr(0,key.find("@odata.type"));
+        if (!select.empty() && cols.find(","+column+",")==string::npos) continue;
+        if (!minimal(ctx) && key.ends_with("@odata.type")) continue;
+        output[key]=v;
+    }
+    if (minimal(ctx)) {
+        if (!list) output["odata.metadata"]=endpoint(ctx)+"$metadata#"+name+"/@Element";
+        if (!etag.empty()) output["odata.etag"]=etag;
+        if (ctx.req.get("accept").find("fullmetadata")!=string_view::npos) {
+            auto path=path_of(name,data);
+            output["odata.id"]=endpoint(ctx)+path;
+            output["odata.type"]=string(account)+"."+name;
+            output["odata.editLink"]=path;
+        }
+    }
+    return output;
+}
+
+static table_reply query(const storage& store,const context& ctx,const string& name) {
+    bool tables=name=="Tables";
+    auto filter=compile_filter(get(ctx.query,"$filter"));
+    auto root=tables?string("t/"):"e/"+lower(name)+"/";
+    auto prefix=root;
+    if (!tables && filter.partition) prefix+=*filter.partition+"/";
+    auto start=prefix;
+    if (tables) start+=lower(get(ctx.query,"nexttablename"));
+    else if (ctx.query.contains("nextpartitionkey")) {
+        auto next=root+ordinal(unbase64(ctx.query.at("nextpartitionkey")))+"/"+ordinal(unbase64(get(ctx.query,"nextrowkey")));
+        start=std::max(start,next);
+    }
+    size_t limit=1000;
+    if (ctx.query.contains("$top")) {
+        auto& text=ctx.query.at("$top");
+        auto [ptr,ec]=std::from_chars(text.data(),text.data()+text.size(),limit);
+        if (ptr!=text.data()+text.size() || ec!=std::errc{}) throw http_error{400,"InvalidInput"};
+        limit=std::min<size_t>(limit,1000);
+    }
+    table_reply reply;
+    entity result;
+    if (minimal(ctx)) result["odata.metadata"]=endpoint(ctx)+"$metadata#"+name;
+    auto& array=result["value"];
+    array=entity::array();
+    for (auto it=store.rows.lower_bound(start);it!=store.rows.end() && it->first.starts_with(prefix);++it) {
+        const auto& f=it->second.fields;
+        auto data=entity::parse(f.at("json"));
+        if (!filter.matches(data)) continue;
+        if (array.size()==limit) {
+            if (tables) reply.headers+="x-ms-continuation-NextTableName: "+property_string(data,"TableName")+"\r\n";
+            else reply.headers+="x-ms-continuation-NextPartitionKey: "+base64(property_string(data,"PartitionKey"))+
+                "\r\nx-ms-continuation-NextRowKey: "+base64(property_string(data,"RowKey"))+"\r\n";
+            break;
+        }
+        array.push_back(present(ctx,name,data,get(f,"etag"),true));
+    }
+    reply.json(ctx,200,result);
+    return reply;
+}
+
+static std::pair<string,string> parse_keys(string_view args) {
+    properties keys;
+    while (!args.empty()) {
+        while (args.starts_with(' ')) args.remove_prefix(1);
+        auto eq=args.find('=');
+        if (eq==string_view::npos) throw http_error{400,"InvalidInput"};
+        auto name=lower(args.substr(0,eq));
+        args.remove_prefix(eq+1);
+        if (keys.contains(name)) throw http_error{400,"InvalidInput"};
+        keys[name]=quoted_value(args);
+        if (args.empty()) break;
+        if (!args.starts_with(',')) throw http_error{400,"InvalidInput"};
+        args.remove_prefix(1);
+    }
+    if (keys.size()!=2 || !keys.contains("partitionkey") || !keys.contains("rowkey")) throw http_error{400,"InvalidInput"};
+    return {keys.at("partitionkey"),keys.at("rowkey")};
+}
+
+static table_reply tables(const storage& store,const context& ctx,const string& body,string_view args,changes& batch) {
+    auto& method=ctx.req.method;
+    if (method=="GET" && args.empty()) return query(store,ctx,"Tables");
+    table_reply reply;
+    auto name=method=="POST"?property_string(parse_object(body),"TableName"):quoted_value(args);
+    if (!args.empty()) throw http_error{400,"InvalidInput"};
+    validate_name(name);
+    auto key="t/"+lower(name);
+    auto it=store.rows.find(key);
+    if (method=="POST") {
+        if (it!=store.rows.end()) throw http_error{409,"TableAlreadyExists"};
+        record row;
+        entity data={{"TableName",name}};
+        row.fields["json"]=data.dump();
+        batch[key]=std::move(row);
+        reply.headers+="Location: "+endpoint(ctx)+path_of("Tables",data)+"\r\n";
+        if (ctx.req.get("prefer")!="return-no-content") reply.json(ctx,201,present(ctx,"Tables",data,{},false));
+    } else {
+        if (it==store.rows.end()) throw http_error{404,"ResourceNotFound"};
+        if (method=="GET") reply.json(ctx,200,present(ctx,"Tables",entity::parse(it->second.fields.at("json")),{},false));
+        else if (method=="DELETE") {
+            auto root="e/"+lower(name)+"/";
+            for (auto pos=store.rows.lower_bound(root);pos!=store.rows.end() && pos->first.starts_with(root);++pos)
+                batch[pos->first]=std::nullopt;
+            batch[key]=std::nullopt;
+        } else throw http_error{405,"MethodNotAllowed"};
+    }
+    return reply;
+}
+
+static table_reply operate(const storage& store,const context& ctx,const string& body,changes& batch,string* group=nullptr) {
+    auto& req=ctx.req;
+    string method=req.method;
+    auto override=req.get("x-http-method");
+    if (!override.empty()) {
+        if (method!="POST" || (override!="MERGE" && override!="PUT" && override!="DELETE" && override!="PATCH"))
+            throw http_error{400,"InvalidInput"};
+        method=override;
+    }
+    string_view path=ctx.path;
+    if (path.ends_with('/')) path.remove_suffix(1);
+    auto open=path.find('(');
+    string name(path.substr(0,open));
+    string_view args;
+    if (open!=string_view::npos) {
+        if (!path.ends_with(')')) throw http_error{400,"InvalidInput"};
+        args=path.substr(open+1,path.size()-open-2);
+    }
+    if (name=="Tables") {
+        if (group) throw http_error{400,"InvalidInput"};
+        return tables(store,ctx,body,args,batch);
+    }
+    validate_name(name);
+    auto tab=store.rows.find("t/"+lower(name));
+    if (tab==store.rows.end()) throw http_error{404,"TableNotFound"};
+    if (method=="GET" && group) throw http_error{400,"InvalidInput"};
+    if (method=="GET" && args.empty()) return query(store,ctx,name);
+    bool inserting=method=="POST";
+    bool merge=method=="MERGE" || method=="PATCH";
+    bool write=inserting || merge || method=="PUT";
+    auto data=write?parse_object(body):entity::object();
+    auto [pk,rk]=inserting?std::pair(property_string(data,"PartitionKey"),property_string(data,"RowKey")):parse_keys(args);
+    auto partition="e/"+lower(name)+"/"+check_key(pk)+"/";
+    auto key=partition+check_key(rk);
+    if (group) {
+        if (group->empty()) *group=partition;
+        if (*group!=partition) throw http_error{400,"InvalidInput"};
+        if (batch.contains(key)) throw http_error{400,"InvalidDuplicateRow"};
+    }
+    table_reply reply;
+    auto it=store.rows.find(key);
+    bool exists=it!=store.rows.end();
+    auto check=req.get("if-match");
+    if (inserting && exists) throw http_error{409,"EntityAlreadyExists"};
+    if (!exists && (!write || !check.empty())) throw http_error{404,"ResourceNotFound"};
+    if (exists && !check.empty() && check!="*" && check!=it->second.fields.at("etag"))
+        throw http_error{412,"UpdateConditionNotSatisfied"};
+    if (method=="GET") {
+        auto& fields=it->second.fields;
+        const auto& etag=fields.at("etag");
+        reply.headers+="ETag: "+etag+"\r\n";
+        reply.json(ctx,200,present(ctx,name,entity::parse(fields.at("json")),etag,false));
+        return reply;
+    }
+    if (method=="DELETE") {
+        if (check.empty()) throw http_error{400,"InvalidInput"};
+        batch[key]=std::nullopt;
+        return reply;
+    }
+    if (!write) throw http_error{405,"MethodNotAllowed"};
+    auto row=merge && exists?entity::parse(it->second.fields.at("json")):entity::object();
+    for (auto& [field,value]:data.items()) {
+        if (field.starts_with("odata.") || field.ends_with("@odata.type") || field=="Timestamp" || value.is_null()) continue;
+        if (field.empty() || field.size()>255 || field.find_first_of("-/\\#?")!=string::npos)
+            throw http_error{400,"PropertyNameInvalid"};
+        string type=field+"@odata.type";
+        if (data.contains(type) && !data.at(type).is_string()) throw http_error{400,"InvalidInput"};
+        validate_property(data,field);
+        row[field]=value;
+        if (data.contains(type)) row[type]=data.at(type);
+        else row.erase(type);
+    }
+    row["PartitionKey"]=pk;
+    row["RowKey"]=rk;
+    auto timestamp=iso_date();
+    row["Timestamp"]=timestamp;
+    row["Timestamp@odata.type"]="Edm.DateTime";
+    size_t properties=0;
+    for (auto& [field,value]:row.items()) if (!field.ends_with("@odata.type")) ++properties;
+    if (properties>255) throw http_error{400,"TooManyProperties"};
+    auto etag="W/\"datetime'"+escape_key(timestamp)+"'\"";
+    record saved;
+    saved.fields["json"]=row.dump();
+    if (saved.fields.at("json").size()>1024*1024) throw http_error{400,"EntityTooLarge"};
+    saved.fields["etag"]=etag;
+    batch[key]=std::move(saved);
+    reply.headers+="ETag: "+etag+"\r\n";
+    if (inserting) {
+        reply.headers+="Location: "+endpoint(ctx)+path_of(name,row)+"\r\n";
+        if (req.get("prefer")!="return-no-content") reply.json(ctx,201,present(ctx,name,row,etag,false));
+    }
+    return reply;
+}
+
+static table_reply transaction(const storage& store,const context& ctx,const string& body,changes& batch) {
+    auto parts=parse_batch(ctx.req,body);
+    if (parts.size()>100) throw http_error{400,"InvalidInput"};
+    string outer="batchresponse_"+identifier(),inner="changesetresponse_"+identifier();
+    string group,payload;
+    for (size_t i=0;i<parts.size();++i) {
+        auto& part=parts[i];
+        auto id=part.id.empty()?std::to_string(i+1):part.id;
+        try {
+            context nested(part.request);
+            auto reply=operate(store,nested,part.body,batch,&group);
+            payload+=response_part(inner,id,reply.status,reply.headers,reply.body);
+        } catch (const http_error& failure) {
+            batch.clear();
+            payload=response_part(inner,id,failure.status,json_content,
+                table_error(failure,ctx.id,std::to_string(i)+":"));
+            break;
+        }
+    }
+    table_reply reply;
+    reply.status=202;
+    reply.headers+="Content-Type: multipart/mixed; boundary="+outer+"\r\n";
+    reply.body="--"+outer+"\r\nContent-Type: multipart/mixed; boundary="+inner+"\r\n\r\n"+
+        payload+"--"+inner+"--\r\n--"+outer+"--\r\n";
+    return reply;
+}
+
+static promise<void> serve_table(storage& store,const context& ctx,body_reader& in,response_writer& out) {
+    auto body=co_await read_text(in);
+    auto lock=std::move(co_await store.writer.lock());
+    changes batch;
+    auto reply=ctx.path=="$batch" && ctx.req.method=="POST"?
+        transaction(store,ctx,body,batch):operate(store,ctx,body,batch);
+    if (!batch.empty()) co_await store.commit(std::move(batch));
+    lock.release();
+    co_await out.reply(reply.status,reply.body,ctx.common+reply.headers);
+}
+
+handler table_service(storage& store) {
+    return azure_service(store,[&store](const context& ctx,body_reader& in,response_writer& out) {
+        return serve_table(store,ctx,in,out);
+    },"table");
+}
+} // namespace fasrite
