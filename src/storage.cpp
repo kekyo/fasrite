@@ -680,6 +680,26 @@ static void exchange_rows(storage& store,changes& batch) {
     }
 }
 
+bool storage::set_limit(uint64_t bytes) {
+    if (!directory.empty() || bytes<memory_size) return false;
+    memory_limit=bytes;
+    return true;
+}
+
+void storage::account_payload(const changes& batch) {
+    // First release all replaced lengths. This makes the result independent
+    // of key ordering and lets one transaction move a payload at capacity.
+    auto next=memory_size;
+    for (auto& [key,value]:batch)
+        if (auto old=rows.find(key);old!=rows.end()) next-=old->second.size;
+    for (auto& [key,value]:batch) {
+        if (!value) continue;
+        if (value->size>memory_limit-next) throw http_error{413,"MemoryLimitExceeded"};
+        next+=value->size;
+    }
+    memory_size=next;
+}
+
 struct storage::transaction {
     std::function<void(changes&)> prepare;
     metrics::timer wait{metrics::lock_wait};
@@ -721,6 +741,7 @@ promise<void> storage::drain() {
                 changes batch;
                 try {
                     tx->prepare(batch);
+                    if (!disk) account_payload(batch);
                 } catch (const http_error&) {
                     tx->error=std::current_exception();
                     continue;

@@ -3,6 +3,13 @@
 #include <variant>
 
 namespace fasrite {
+/// Select a range of immutable extents without copying the content.
+/// @param row Source record.
+/// @param start Logical offset.
+/// @param size Byte count.
+/// @return Pinned slices in logical order.
+std::vector<extent> slice(const record& row,uint64_t start,uint64_t size);
+
 /// Check whether a string has no non-whitespace characters.
 /// @param value Header or parameter text.
 /// @return True for an absent or blank value.

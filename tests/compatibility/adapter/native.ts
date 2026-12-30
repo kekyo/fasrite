@@ -1,4 +1,6 @@
-import { spawnSync } from 'node:child_process';
+import { Readable } from 'node:stream';
+import { createInterface } from 'node:readline';
+import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 
 const load = createRequire(
@@ -6,9 +8,14 @@ const load = createRequire(
 );
 let sequence = 0;
 const calls: string[] = [];
+const closeDrivers = new Set<() => void>();
 
 /** Return the operations observed since the previous case and reset the trace. */
-export const takeCalls = () => calls.splice(0);
+export const takeCalls = () => {
+  for (const close of closeDrivers) close();
+  closeDrivers.clear();
+  return calls.splice(0);
+};
 
 /** Encode a single request or reply for the native drivers.
  * @param message Object to send.
@@ -20,11 +27,15 @@ export const packet = (message: object) => JSON.stringify(message) + '\n';
 // keeps the Node ABI out of the server and the official call sites unchanged.
 const invoke = (op: string, args: object) => {
   const id = ++sequence;
-  const child = spawnSync(process.env.FASRITE_NATIVE_DRIVER!, [], {
-    input: packet({ id, op, args }),
-    encoding: 'utf8',
-    timeout: 10000,
-  });
+  const child = spawnSync(
+    process.env.FASRITE_NATIVE_DRIVER!,
+    op === 'chunks' ? ['--extents'] : [],
+    {
+      input: packet({ id, op, args }),
+      encoding: 'utf8',
+      timeout: 10000,
+    }
+  );
   if (child.error) throw child.error;
   if (child.status !== 0)
     throw Error('Native operation failed: ' + child.stderr);
@@ -40,6 +51,133 @@ const invoke = (op: string, args: object) => {
     );
   return reply.result;
 };
+
+type Chunk = { id: string; count: number; chunks: Buffer[] };
+type Extent = { id: string; count: number; offset: number };
+
+const chunkStore = (limit: number) => {
+  // Replay the small synchronous histories inside a single native store.
+  // The adapter never computes usage, replacement or admission decisions.
+  const history: object[] = [];
+  const run = (action: string, args: object = {}) => {
+    history.push({ action, ...args });
+    return invoke('chunks', { limit, history });
+  };
+  const trySet = (category: string, chunk: Chunk) =>
+    run('set', {
+      category,
+      id: chunk.id,
+      count: chunk.count,
+      chunks: chunk.chunks.map((b) => b.toString('base64')),
+    });
+  return {
+    trySet,
+    set: (category: string, chunk: Chunk) => {
+      if (!trySet(category, chunk))
+        throw Error(
+          'Cannot add an extent chunk to the in-memory store. Size limit of ' +
+            run('sizeLimit') +
+            ' bytes will be exceeded.'
+        );
+    },
+    totalSize: () => run('totalSize'),
+    sizeLimit: () => run('sizeLimit'),
+    setSizeLimit: (value: number) => run('setSizeLimit', { value }),
+    get: (category: string, id: string) => {
+      const result = run('get', { category, id });
+      return result
+        ? {
+            ...result,
+            chunks: result.chunks.map((b: string) => Buffer.from(b, 'base64')),
+          }
+        : undefined;
+    },
+    delete: (category: string, id: string) => run('delete', { category, id }),
+    clear: (category: string) => run('clear', { category }),
+  };
+};
+
+const extentStore = (disk: boolean) => {
+  const child = spawn(
+    process.env.FASRITE_NATIVE_DRIVER!,
+    ['--extents', ...(disk ? ['store-' + ++sequence] : [])],
+    { stdio: ['pipe', 'pipe', 'inherit'] }
+  );
+  closeDrivers.add(() => child.stdin.end());
+  const pending = new Map<
+    number,
+    {
+      op: string;
+      resolve: (value: unknown) => void;
+      reject: (e: Error) => void;
+    }
+  >();
+  const fail = (error: Error) => {
+    for (const call of pending.values()) call.reject(error);
+    pending.clear();
+  };
+  child.once('error', fail);
+  child.stdin.on('error', fail);
+  child.once('close', () => fail(Error('Extent driver exited')));
+  createInterface({ input: child.stdout }).on('line', (line) => {
+    const reply = JSON.parse(line);
+    const job = pending.get(reply.id);
+    if (!job || job.op !== reply.op)
+      return fail(Error('Mismatched extent reply'));
+    pending.delete(reply.id);
+    calls.push(job.op);
+    if (reply.error) job.reject(Error(reply.error.storageErrorCode));
+    else job.resolve(reply.result);
+  });
+  const call = async <T>(op: string, args: object): Promise<T> =>
+    await new Promise((resolve, reject) => {
+      if (child.exitCode !== null || !child.stdin.writable)
+        return reject(Error('Extent driver unavailable'));
+      const id = ++sequence;
+      pending.set(id, { op, resolve: (value) => resolve(value as T), reject });
+      child.stdin.write(packet({ id, op, args }));
+    });
+  const readExtents = async (
+    extents: Extent[],
+    start: number,
+    count: number
+  ) => {
+    const content = await call<string>('range', {
+      ids: extents.map((e) => e.id),
+      start,
+      count,
+    });
+    return Readable.from([Buffer.from(content, 'base64')]);
+  };
+  return {
+    init: async () => await call('init', {}),
+    appendExtent: async (input: Buffer | Readable) => {
+      const chunks: string[] = [];
+      try {
+        if (Buffer.isBuffer(input)) chunks.push(input.toString('base64'));
+        else
+          for await (const chunk of input)
+            chunks.push(Buffer.from(chunk).toString('base64'));
+      } catch {
+        return await call<Extent>('abort', { chunks });
+      }
+      return await call<Extent>('append', { chunks });
+    },
+    readExtent: async (e: Extent) => await readExtents([e], 0, e.count),
+    readExtents,
+  };
+};
+if (process.env.FASRITE_NATIVE_SUITE === 'blob/memoryStore.unit') {
+  const m = load('./dist/src/common/persistence/MemoryExtentStore.js');
+  m.MemoryExtentChunkStore = new Proxy(m.MemoryExtentChunkStore, {
+    construct: (_target, [limit]) => chunkStore(limit),
+  });
+  m.default = new Proxy(m.default, { construct: () => extentStore(false) });
+}
+if (process.env.FASRITE_NATIVE_SUITE === 'blob/fsStore') {
+  const m = load('./dist/src/common/persistence/FSExtentStore.js');
+  m.default = new Proxy(m.default, { construct: () => extentStore(true) });
+}
 
 type Headers = { ifModifiedSince?: Date; ifUnmodifiedSince?: Date };
 type Resource = { exist: boolean; lastModified?: Date };

@@ -73,6 +73,8 @@ for (const suite of inventory) {
     [
       'blob/conditions',
       'blob/utils',
+      'blob/memoryStore.unit',
+      'blob/fsStore',
       'table/unit/serialization.unit',
       'table/unit/deserialization.unit',
     ].includes(name) && process.env.FASRITE_WINE !== '1';

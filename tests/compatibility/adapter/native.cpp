@@ -87,6 +87,95 @@ static json table_request(const string& op,const json& args) {
     return result;
 }
 
+static promise<json> extent_operation(storage& store,const string& op,const json& args) {
+    if (op=="init") co_return store.total_size();
+    if (op=="chunks") {
+        store.set_limit(args.at("limit"));
+        json result;
+        for (auto& step:args.at("history")) {
+            const auto action=step.at("action").get<string>();
+            const auto prefix=step.value("category","")+"/";
+            const auto key=prefix+step.value("id","");
+            if (action=="sizeLimit") result=store.size_limit();
+            else if (action=="totalSize") result=store.total_size();
+            else if (action=="setSizeLimit") result=store.set_limit(step.at("value"));
+            else if (action=="get") {
+                result=nullptr;
+                if (auto it=store.rows.find(key);it!=store.rows.end()) {
+                    auto data=json::array();
+                    for (auto& part:it->second.chunks)
+                        data.push_back(base64(string_view(*part.memory).substr(part.offset,part.size)));
+                    result={{"id",step.at("id")},{"count",it->second.size},{"chunks",data}};
+                }
+            } else {
+                record row;
+                if (action=="set") {
+                    for (auto& chunk:step.at("chunks")) {
+                        auto bytes=unbase64(chunk.get<string>());
+                        co_await store.append(row,bytes);
+                    }
+                    // The supplied count is the logical length; the final
+                    // backing buffer may contain unused capacity.
+                    row.size=step.at("count");
+                }
+                try {
+                    co_await store.transact([&](changes& batch) {
+                        if (action=="set") batch[key]=std::move(row);
+                        else if (action=="delete") batch[key]=std::nullopt;
+                        else if (action=="clear") {
+                            for (auto& [name,item]:store.rows)
+                                if (name.starts_with(prefix)) batch[name]=std::nullopt;
+                        } else throw std::runtime_error("Invalid memory operation");
+                    });
+                    result=true;
+                } catch (const http_error& e) {
+                    if (e.code!="MemoryLimitExceeded") throw;
+                    result=false;
+                }
+            }
+        }
+        co_return result;
+    }
+    if (op=="append" || op=="abort") {
+        record row;
+        size_t index=0;
+        string bytes;
+        auto& chunks=args.at("chunks");
+        body_reader in{[&]()->promise<string_view>{
+            if (index<chunks.size()) {
+                bytes=unbase64(chunks.at(index++).get<string>());
+                co_return bytes;
+            }
+            if (op=="abort") throw http_error{400,"InputInterrupted"};
+            co_return string_view{};
+        }};
+        try {
+            co_await store.upload(row,in,[](string_view){});
+        } catch (const http_error& e) {
+            if (e.code!="InputInterrupted") throw;
+            co_return json{{"interrupted",e.code}};
+        }
+        const auto id=identifier();
+        const auto offset=row.chunks.empty()?0:row.chunks.front().offset;
+        json result={{"id",id},{"count",row.size},{"offset",offset}};
+        co_await store.transact([&](changes& batch){batch[id]=std::move(row);});
+        co_return result;
+    }
+    if (op=="range") {
+        record combined;
+        for (auto& id:args.at("ids")) {
+            auto& row=store.rows.at(id.get<string>());
+            combined.chunks.insert(combined.chunks.end(),row.chunks.begin(),row.chunks.end());
+        }
+        combined.chunks=slice(combined,args.at("start"),args.at("count"));
+        string content;
+        response_writer output{{},[&](string_view bytes)->promise<void>{content+=bytes;co_return;}};
+        co_await store.send(combined,output);
+        co_return base64(content);
+    }
+    throw std::runtime_error("Unknown extent operation");
+}
+
 static json invoke(const string& op,const json& args) {
     if (op=="headers") {
         auto result=json::object();
@@ -151,14 +240,34 @@ static json invoke(const string& op,const json& args) {
     throw std::runtime_error("Unknown native operation");
 }
 
-int main() {
+int main(int argc,char** argv) {
     try {
+        std::optional<cardio::dispatcher_host> dispatcher;
+        std::optional<io_engine> io;
+        std::optional<storage> store;
+        if (argc>1) {
+            dispatcher.emplace();
+            io.emplace(64);
+            store.emplace(*io);
+            auto init=store->restore(argc>2?argv[2]:"","extent");
+            dispatcher->park();
+            if (!init.try_result()) throw std::runtime_error("Incomplete extent initialization");
+        }
         string line;
         while (std::getline(std::cin,line)) {
             auto request=json::parse(line);
             json reply={{"id",request.at("id")},{"op",request.at("op")}};
             try {
-                reply["result"]=invoke(request.at("op").get<string>(),request.at("args"));
+                auto op=request.at("op").get<string>();
+                if (store) {
+                    auto operation=extent_operation(*store,op,request.at("args"));
+                    dispatcher->park();
+                    auto result=operation.try_result();
+                    if (!result) throw std::runtime_error("Incomplete extent operation");
+                    if (result->is_object() && result->contains("interrupted"))
+                        throw http_error{400,result->at("interrupted").get<string>()};
+                    reply["result"]=*result;
+                } else reply["result"]=invoke(op,request.at("args"));
             } catch (const http_error& e) {
                 reply["error"]={{"statusCode",e.status},{"storageErrorCode",e.code},
                     {"storageErrorMessage",condition_message(e.code)}};

@@ -123,7 +123,7 @@ static std::optional<std::pair<uint64_t,uint64_t>> range_of(const http_request& 
     return std::pair(start,end);
 }
 
-static std::vector<extent> slice(const record& row, uint64_t start, uint64_t size) {
+std::vector<extent> slice(const record& row, uint64_t start, uint64_t size) {
     std::vector<extent> result;
     for (auto& part : row.chunks) {
         if (!size) break;

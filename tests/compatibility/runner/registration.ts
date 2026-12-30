@@ -20,6 +20,16 @@ export const verifiedTarget = (
   line: number
 ) => {
   if (!line || !calls.length) return false;
+  if (suite === 'blob/memoryStore.unit')
+    return line < 204
+      ? calls.includes('chunks')
+      : calls.includes('append') && calls.includes('range');
+  if (suite === 'blob/fsStore')
+    return (
+      calls.includes('range') &&
+      calls.includes('append') &&
+      (line !== 29 || calls.includes('abort'))
+    );
   if (suite === 'blob/utils')
     return calls.includes(
       line < 73
@@ -73,6 +83,14 @@ export const unsupportedReason = (
   line: number,
   mode = process.env.FASRITE_MODE
 ): string | undefined => {
+  if (name === 'blob/memoryStore.unit' && line === 167)
+    return 'Azurite global shared default is half of Node totalmem; fasrite has service-local stores';
+  if (name === 'blob/fsStore') {
+    if (line === 56)
+      return 'Asserts Node Readable.readable and the exact FSExtentStore streamPipe error';
+    if ([82, 151, 198].includes(line))
+      return 'Intercepts Node readExtent, individual stream lifetime and late error events';
+  }
   if (name === 'blob/versioning.lokidb') {
     if ([77, 119, 182].includes(line))
       return 'Reads or writes a Loki collection, legacy JSON or its binary index';

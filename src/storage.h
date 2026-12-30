@@ -52,6 +52,8 @@ class storage {
 #endif
     decltype(journal) spare=journal;
     uint64_t tail = 0, sequence = 0;
+    uint64_t memory_size=0, memory_limit=UINT64_MAX;
+    void account_payload(const changes& batch);
     uint64_t journal_bytes=0, journal_count=0;
     bool alternate=false;
     std::optional<promise<void>> rotation;
@@ -80,6 +82,15 @@ public:
     const registry* peers=nullptr; ///< Service-local accounts available for authorized copies.
     std::map<string, record, std::less<>> rows; ///< Ordered record index.
 
+
+    /// Limit logical in-memory payloads, including all categories in this store.
+    /// @param bytes New ceiling in bytes.
+    /// @return False when the limit would invalidate existing records.
+    bool set_limit(uint64_t bytes);
+    /// @return In-memory payload ceiling, in bytes.
+    uint64_t size_limit() const { return memory_limit; }
+    /// @return Total logical bytes of published in-memory records.
+    uint64_t total_size() const { return memory_size; }
 
     /// Restore a service directory before accepting requests.
     /// @param root Local storage root, or empty for memory mode.
