@@ -20,6 +20,7 @@ export const startServer = async (...args: string[]) => {
     if (!match) throw new Error('Server startup failed: ' + line);
     return {
       port: Number(match[1]),
+      pid: child.pid!,
       stop: async () => {
         child.kill();
         await exited;

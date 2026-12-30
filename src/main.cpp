@@ -1,4 +1,4 @@
-#include "http.h"
+#include "storage.h"
 #include <charconv>
 #include <iostream>
 
@@ -27,12 +27,12 @@ int main(int argc, char** argv) {
                 auto end = arg.data() + arg.size();
                 auto result = std::from_chars(arg.data(), end, port);
                 if (result.ec != std::errc{} || result.ptr != end) throw std::invalid_argument("Invalid port");
-            } else throw std::invalid_argument("Usage: fasrite --echo [--port PORT]");
+            } else throw std::invalid_argument("Usage: fasrite [--echo] [--port PORT]");
         }
-        if (!benchmark) throw std::invalid_argument("Specify --echo");
         cardio::dispatcher_host dispatcher;
         cardio::io_uring io(1024);
-        auto server = listen_http(io, port, echo);
+        storage store;
+        auto server = listen_http(io, port, benchmark ? handler(echo) : blob_service(store));
         dispatcher.park();
         (void)server.try_result();
     } catch (const std::exception& error) {

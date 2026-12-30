@@ -3,7 +3,7 @@ CC = gcc
 CPPFLAGS = -Isrc -isystem deps/cardio/include -isystem deps/llhttp/include -DCARDIO_WITH_LINUX_IO_URING=1
 CXXFLAGS = -std=c++20 -O2 -g -Wall -Wextra -Wpedantic
 CFLAGS = -std=c99 -O2
-LDLIBS = -luring -pthread
+LDLIBS = -luring -pthread -lcrypto
 OBJECTS = $(patsubst src/%.cpp,build/%.o,$(wildcard src/*.cpp)) $(addprefix build/llhttp/,api.o http.o llhttp.o)
 
 .PHONY: all test clean bench-http
@@ -23,7 +23,7 @@ build/llhttp/%.o: deps/llhttp/src/%.c deps/llhttp/include/llhttp.h
 node_modules/.package-lock.json: package-lock.json
 	npm ci
 
-test: build/fasrite node_modules/.package-lock.json
+test: deps/azurite/dist/tests/blob/apis/blockblob.test.js build/fasrite node_modules/.package-lock.json
 	npm run check
 	npm test
 
@@ -34,3 +34,19 @@ clean:
 	$(RM) $(OBJECTS) $(OBJECTS:.o=.d) build/fasrite
 
 -include $(OBJECTS:.o=.d)
+
+.PHONY: inventory compatibility
+
+deps/azurite/dist/tests/blob/apis/blockblob.test.js: deps/azurite/package-lock.json
+	cd deps/azurite && npm ci --ignore-scripts --no-audit --no-fund && npm run build
+
+inventory: node_modules/.package-lock.json
+	@mkdir -p build
+	node tests/compatibility/runner/inventory.ts
+
+compatibility: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js inventory
+	node tests/compatibility/runner/blob.ts
+
+.PHONY: bench-blob
+bench-blob: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
+	node benchmarks/blob.ts

@@ -4,3 +4,6 @@
 [submodule "deps/llhttp"]
 	path = deps/llhttp
 	url = https://github.com/nodejs/llhttp.git
+[submodule "deps/azurite"]
+	path = deps/azurite
+	url = https://github.com/Azure/Azurite.git

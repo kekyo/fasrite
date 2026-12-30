@@ -1,0 +1,55 @@
+#pragma once
+#include "storage.h"
+#include <ctime>
+
+namespace fasrite {
+/// Development account used by the official emulator and SDK.
+inline constexpr string_view account = "devstoreaccount1";
+
+/// Decode a URL component, rejecting control characters.
+/// @param text Encoded input.
+/// @return Decoded string.
+string decode(string_view text);
+
+/// Encode binary data for HTTP headers.
+/// @param bytes Binary data.
+/// @return Standard padded Base64.
+string base64(string_view bytes);
+
+/// Generate a request or message identifier.
+/// @return Unique UUID string.
+string identifier();
+
+/// Format an HTTP timestamp in GMT.
+/// @param time UTC seconds.
+/// @return RFC 1123 timestamp.
+string http_date(time_t time = std::time(nullptr));
+
+/// Look up a property without inserting missing keys.
+/// @param values Property collection.
+/// @param name Property name.
+/// @return Property value or an empty string.
+string get(const properties& values, string_view name);
+
+/// Request routing and common Azure response fields.
+struct context {
+    const http_request& req; ///< Request being served.
+    string raw_path; ///< Escaped path used for authentication.
+    string path; ///< Decoded resource, relative to the account.
+    properties query; ///< Decoded query parameters.
+    string id; ///< Service request identifier.
+    string common; ///< Response headers shared by service operations.
+
+    /// Parse a request target.
+    /// @param request Parsed message head.
+    explicit context(const http_request& request);
+    /// Verify a Shared Key signature before reading the body.
+    /// @throws http_error If the account, timestamp or signature is invalid.
+    void authenticate() const;
+};
+
+/// Run an operation with Azure error serialization and authentication.
+/// @param operation Service function receiving authenticated context and streams.
+/// @return Handler for the HTTP listener.
+handler azure_service(std::function<promise<void>(const context&, body_reader&, response_writer&)> operation);
+} // namespace fasrite
