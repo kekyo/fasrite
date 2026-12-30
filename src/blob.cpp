@@ -696,6 +696,15 @@ static promise<record> local_copy(storage& destination,const context& ctx) {
     co_return result;
 }
 
+// Expiry is a projection at request time. Mutating the published record
+// would also change the patch base and any checkpoint currently reading it.
+static const record* lease_view(const record* current,std::optional<record>& detached) {
+    if (!current || !current->fields.contains("@until")) return current;
+    detached=*current;
+    refresh_lease(*detached);
+    return &*detached;
+}
+
 static promise<void> serve_blob(storage& store, bool versioning, const context& ctx, body_reader& in, response_writer& out,const version_policy& policy) {
     auto& req=ctx.req;
     auto slash=ctx.path.find('/');
@@ -791,9 +800,9 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
     if (read) {
         if (!store.rows.contains(container_key)) throw http_error{404,"ContainerNotFound"};
         auto it=store.rows.find(key);
-        record* current=it==store.rows.end()?nullptr:&it->second;
+        std::optional<record> detached;
+        auto current=lease_view(it==store.rows.end()?nullptr:&it->second,detached);
         if (current) {
-            refresh_lease(*current);
             check_lease(req,*current,directory,false);
             if (!tags_match(*current,req.get("x-ms-if-tags"))) throw http_error{412,"ConditionNotMet"};
         }
@@ -829,9 +838,9 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
         if (!directory && (!store.rows.contains(container_key) ||
             get(store.rows.at(container_key).fields,"@identity")!=original)) throw http_error{404,"ContainerNotFound"};
         auto it=store.rows.find(key);
-        auto current=it==store.rows.end()?nullptr:&it->second;
+        std::optional<record> detached;
+        auto current=lease_view(it==store.rows.end()?nullptr:&it->second,detached);
         if (current) {
-            refresh_lease(*current);
             if (!tags_match(*current,req.get("x-ms-if-tags"))) throw http_error{412,"ConditionNotMet"};
             if (comp!="lease") check_lease(req,*current,directory,!directory || req.method=="DELETE");
         }

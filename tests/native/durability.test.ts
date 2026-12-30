@@ -460,3 +460,28 @@ test('the receipt WAL records visibility and count without the inline message', 
     await rm(root, { recursive: true });
   }
 });
+
+test('an expired break deadline is removed by a later infinite lease after WAL replay', async () => {
+  const root = await mkdtemp('build/lease-');
+  const start = () => startServer('--location', root);
+  let s = await start();
+  try {
+    const c = container(s.port);
+    await c.create();
+    const b = c.getBlockBlobClient('leased');
+    await b.upload('data', 4);
+    const lease = b.getBlobLeaseClient();
+    await lease.acquireLease(-1);
+    await lease.breakLease(1);
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    expect((await b.getProperties()).leaseState).toBe('broken');
+    await b.getBlobLeaseClient().acquireLease(-1);
+    await s.stop();
+    s = await start();
+    const restored = container(s.port).getBlockBlobClient('leased');
+    expect((await restored.getProperties()).leaseState).toBe('leased');
+  } finally {
+    await s.stop();
+    await rm(root, { recursive: true });
+  }
+});
