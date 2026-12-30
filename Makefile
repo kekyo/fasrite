@@ -270,3 +270,10 @@ test-asan test-ubsan test-valgrind: node_modules/.package-lock.json deps/azurite
 diagnostic-test: $(OUT)/checksum $(OUT)/fasrite $(OUT)/fasrite-test $(OUT)/native-driver $(OUT)/batch-driver deps/azurite/dist/tests/blob/apis/blockblob.test.js node_modules/.package-lock.json $(if $(filter asan ubsan,$(DIAGNOSTIC)),test)
 	node tests/diagnostics.ts $(DIAGNOSTIC)
 	@test -z "$$(find $(OUT)/logs -name '$(DIAGNOSTIC).*' -print)" || { echo "See $(OUT)/logs" >&2; exit 1; }
+
+.PHONY: windows-test-package test-windows-rover
+windows-test-package: windows-tests deps/azurite/dist/tests/blob/apis/blockblob.test.js node_modules/.package-lock.json
+	node tests/rover/package.ts
+
+test-windows-rover: windows-test-package
+	node tests/rover/run.ts
