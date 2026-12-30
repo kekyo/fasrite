@@ -27,6 +27,12 @@ struct predicate {
 /// @return Executable predicate.
 predicate compile_filter(string_view filter);
 
+/// Parse an Edm.Int64 without losing precision through a floating point value.
+/// @param input Signed decimal text.
+/// @param number Parsed result on success.
+/// @return Invalid syntax or a range error, or zero on success.
+std::errc parse_int64(string_view input,int64_t& number);
+
 /// Validate a typed property before storing its JSON and type annotation.
 /// @param row Input entity.
 /// @param key Property name.

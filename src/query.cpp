@@ -51,6 +51,16 @@ string quoted_value(string_view& input) {
 }
 
 using value=std::variant<std::monostate,bool,int64_t,double,string>;
+std::errc parse_int64(string_view input,int64_t& number) {
+    if (input.starts_with('+')) {
+        input.remove_prefix(1);
+        if (input.starts_with('-')) return std::errc::invalid_argument;
+    }
+    auto last=input.data()+input.size();
+    auto [end,ec]=std::from_chars(input.data(),last,number);
+    return end==last?ec:std::errc::invalid_argument;
+}
+
 static value numeric_value(const string& input,bool real) {
     auto last=input.data()+input.size();
     if (real) {
@@ -59,8 +69,7 @@ static value numeric_value(const string& input,bool real) {
         if (ec==std::errc{} && end==last && std::isfinite(n)) return n;
     } else {
         int64_t n;
-        auto [end,ec]=std::from_chars(input.data(),last,n);
-        if (ec==std::errc{} && end==last) return n;
+        if (parse_int64(input,n)==std::errc{}) return n;
     }
     throw http_error{400,"InvalidInput"};
 }

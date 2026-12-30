@@ -86,3 +86,80 @@ const conditions = () => {
   }
 };
 if (process.env.FASRITE_NATIVE_SUITE === 'blob/conditions') conditions();
+
+type BatchRequest = { getUrl(): string; getBody(): string };
+type BatchResponse = {
+  statusCode: number;
+  eTag?: string;
+  body?: AsyncIterable<Buffer>;
+};
+const tableAdapters = () => {
+  const table = (name: string) => load('./dist/src/table/' + name + '.js');
+  const serializer = table('batch/TableBatchSerialization')
+    .TableBatchSerialization.prototype;
+  serializer.deserializeBatchRequest = (text: string) =>
+    invoke('decode', { text });
+  const base = table('batch/BatchSerialization').BatchSerialization.prototype;
+  for (const [method, field] of [
+    ['extractLineEndings', 'lineEnding'],
+    ['extractBatchBoundary', 'batchBoundary'],
+    ['extractChangeSetBoundary', 'changesetBoundary'],
+  ]) {
+    base[method] = function (this: Record<string, string>, text: string) {
+      this[field] = invoke('boundary', { text })[field];
+    };
+  }
+  base.extractPath = (uri: string) => [invoke('path', { uri })];
+  if (process.env.FASRITE_NATIVE_SUITE === 'table/unit/deserialization.unit') {
+    const headers = table('batch/BatchRequestHeaders');
+    headers.default = new Proxy(headers.default, {
+      construct: (_target, [lines]) => ({
+        header: (key: string) => invoke('header', { lines, key }),
+      }),
+    });
+    return;
+  }
+  const encode = (
+    method: string,
+    req: BatchRequest,
+    res: BatchResponse,
+    body = ''
+  ) =>
+    invoke('encode', {
+      method,
+      uri: req.getUrl(),
+      entity: req.getBody(),
+      status: res.statusCode,
+      etag: res.eTag,
+      body,
+    });
+  serializer.serializeTableQueryEntityWithPartitionAndRowKeyBatchResponse =
+    async (req: BatchRequest, res: BatchResponse) => {
+      const chunks = [];
+      for await (const chunk of res.body!) chunks.push(chunk);
+      return encode('GET', req, res, Buffer.concat(chunks).toString());
+    };
+  serializer.serializeTableInsertEntityBatchResponse = (
+    req: BatchRequest,
+    res: BatchResponse
+  ) => encode('POST', req, res);
+  serializer.serializeTableDeleteEntityBatchResponse = (
+    req: BatchRequest,
+    res: BatchResponse
+  ) => encode('DELETE', req, res);
+  table('entity/EdmInt64').EdmInt64.validate = (value: string) => {
+    const result = invoke('int64', { value });
+    if (result.error === 'range') throw new RangeError('Edm.Int64');
+    if (result.error) throw new TypeError('Edm.Int64');
+    return result.value;
+  };
+  const normalized = table('entity/NormalizedEntity');
+  normalized.NormalizedEntity = new Proxy(normalized.NormalizedEntity, {
+    construct: (_target, [entity]) => ({
+      toResponseString: (accept: string) =>
+        invoke('present', { entity, accept }),
+    }),
+  });
+};
+if (process.env.FASRITE_NATIVE_SUITE?.startsWith('table/unit/'))
+  tableAdapters();

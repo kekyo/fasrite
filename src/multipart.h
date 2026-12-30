@@ -4,10 +4,31 @@
 namespace fasrite {
 /// One HTTP operation embedded in a multipart request.
 struct part {
+    string uri; ///< Original request URI, before extracting the local target.
     string id; ///< MIME content ID.
     http_request request; ///< Parsed HTTP method, path and headers.
     string body; ///< Entity body.
 };
+
+/// Extract the request path of a relative or absolute URL.
+/// @param uri Embedded HTTP request target.
+/// @return Path including query.
+string_view batch_target(string_view uri);
+
+/// Read the multipart boundary from a Content-Type header.
+/// @param type MIME content type.
+/// @return Delimiter including the leading dashes.
+string batch_boundary(string_view type);
+
+/// Consume an embedded header block, including the final empty line.
+/// @param body Remaining request.
+/// @return Ordered header fields.
+headers batch_headers(string_view& body);
+
+/// Inspect the first line of a multipart payload.
+/// @param text Entire multipart payload.
+/// @return CRLF or LF.
+string_view batch_newline(string_view text);
 
 /// Parse a batch and validate its boundaries before executing any operations.
 /// @param outer Outer HTTP request, including the multipart content type.

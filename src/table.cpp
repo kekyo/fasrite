@@ -1,4 +1,4 @@
-#include "query.h"
+#include "table.h"
 #include "multipart.h"
 #include <algorithm>
 #include <charconv>
@@ -108,13 +108,13 @@ static bool minimal(const context& ctx) {
     return ctx.req.get("accept").find("nometadata")==string_view::npos;
 }
 
-static string path_of(const string& name,const entity& e) {
+string path_of(const string& name,const entity& e) {
     if (name=="Tables") return "Tables('"+property_string(e,"TableName")+"')";
     return name+"(PartitionKey='"+escape_key(property_string(e,"PartitionKey"))+
         "',RowKey='"+escape_key(property_string(e,"RowKey"))+"')";
 }
 
-static entity present(const context& ctx,const string& name,const entity& data,const string& etag,bool list) {
+entity present(const context& ctx,const string& name,const entity& data,const string& etag,bool list) {
     entity output=entity::object();
     auto select=get(ctx.query,"$select");
     auto cols=","+select+",";
@@ -356,6 +356,20 @@ static table_reply operate(const storage& store,const context& ctx,const string&
     return reply;
 }
 
+string table_part(const string& boundary,const string& id,string_view method,int status,string fields,string_view body) {
+    if (!fields.starts_with("DataServiceVersion: ")) fields="DataServiceVersion: 3.0;\r\n"+fields;
+    if (method=="GET" && fields.find("Content-Type: ")==string::npos)
+        fields+="Content-Type: application/json;odata=minimalmetadata;streaming=true;charset=utf-8\r\n";
+    fields+="X-Content-Type-Options: nosniff\r\nCache-Control: no-cache\r\n";
+    if (method=="DELETE" && fields.starts_with("DataServiceVersion: 3.0;"))
+        fields.replace(0,string_view("DataServiceVersion: 3.0;").size(),"DataServiceVersion: 1.0;");
+    if (auto location=fields.find("Location: ");location!=string::npos) {
+        auto end=fields.find("\r\n",location);
+        fields+="DataServiceId: "+fields.substr(location+10,end-location-10)+"\r\n";
+    }
+    return response_part(boundary,id,status,fields,body);
+}
+
 static table_reply transaction(const storage& store,const context& ctx,const string& body,changes& batch) {
     auto parts=parse_batch(ctx.req,body);
     if (parts.size()>100) throw http_error{400,"InvalidInput"};
@@ -370,7 +384,7 @@ static table_reply transaction(const storage& store,const context& ctx,const str
             context nested(part.request,"table");
             if (nested.account!=ctx.account) throw http_error{403,"AuthorizationFailure"};
             auto reply=operate(store,nested,part.body,batch,read?nullptr:&group);
-            payload+=response_part(boundary,id,reply.status,reply.headers,reply.body);
+            payload+=table_part(boundary,id,part.request.method,reply.status,std::move(reply.headers),reply.body);
         } catch (const http_error& failure) {
             batch.clear();
             payload=response_part(boundary,id,failure.status,json_content,

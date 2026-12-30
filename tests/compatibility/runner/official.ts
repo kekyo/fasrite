@@ -69,7 +69,12 @@ for (const suite of inventory) {
   const [kind, , file] = name.split('/');
   if (service !== 'all' && kind !== service) continue;
   if (!all && selection !== file && selection !== name) continue;
-  const native = name === 'blob/conditions' && process.env.FASRITE_WINE !== '1';
+  const native =
+    [
+      'blob/conditions',
+      'table/unit/serialization.unit',
+      'table/unit/deserialization.unit',
+    ].includes(name) && process.env.FASRITE_WINE !== '1';
   const restart = name === 'blob/upgradeRegression' && mode === 'file';
   const legacyTable =
     kind === 'table' && suite.declarations.some((x) => x.exclusion);

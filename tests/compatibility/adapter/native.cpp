@@ -1,4 +1,6 @@
 #include "conditions.h"
+#include "multipart.h"
+#include "table.h"
 #include <iostream>
 #include <nlohmann/json.hpp>
 
@@ -9,6 +11,79 @@ static std::optional<int64_t> seconds(const json& input,const char* name) {
     if (!input.contains(name)) return {};
     const auto ms=input.at(name).get<int64_t>();
     return ms/1000-(ms%1000<0);
+}
+
+static string_view table_path(string_view uri) {
+    auto target=batch_target(uri);
+    return target.substr(0,target.find_first_of("(?"));
+}
+
+static json table_request(const string& op,const json& args) {
+    if (op=="path") return table_path(args.at("uri").get_ref<const string&>());
+    if (op=="header") {
+        string block;
+        for (const auto& line:args.at("lines")) {
+            auto raw=line.get<string>();
+            if (raw.starts_with("HTTP/")) continue;
+            if (raw.ends_with('\r')) raw.pop_back();
+            block+=raw+"\r\n";
+        }
+        string_view body=block;
+        http_request req;
+        req.fields=batch_headers(body);
+        return req.get(args.at("key").get<string>());
+    }
+    if (op=="int64") {
+        int64_t value{};
+        auto error=parse_int64(args.at("value").get<string>(),value);
+        if (error!=std::errc{}) return json{{"error",error==std::errc::result_out_of_range?"range":"syntax"}};
+        return args;
+    }
+    if (op=="present") {
+        const auto& e=args.at("entity");
+        auto row=e.at("properties");
+        row["PartitionKey"]=e.at("PartitionKey");
+        row["RowKey"]=e.at("RowKey");
+        row["Timestamp"]=e.at("lastModifiedTime");
+        http_request req;
+        req.target="/devstoreaccount1/";
+        req.fields.emplace_back("accept",args.at("accept").get<string>());
+        return present(context(req,"table"),"",row,e.at("eTag"),false).dump();
+    }
+    if (op=="encode") {
+        auto method=args.at("method").get<string>();
+        string fields;
+        if (args.contains("etag")) fields+="ETag: "+args.at("etag").get<string>()+"\r\n";
+        if (method=="POST") {
+            auto uri=args.at("uri").get<string>();
+            auto prefix=uri.find_last_of('/')+1;
+            auto row=json::parse(args.at("entity").get<string>());
+            fields+="Location: "+uri.substr(0,prefix)+path_of(uri.substr(prefix),row)+"\r\n";
+        }
+        return table_part("","",method,args.at("status"),fields,args.at("body").get_ref<const string&>());
+    }
+    const auto& text=args.at("text").get_ref<const string&>();
+    auto ending=batch_newline(text);
+    auto boundary=text.substr(0,text.find(ending));
+    http_request outer;
+    outer.fields.emplace_back("Content-Type","multipart/mixed;boundary="+boundary.substr(2));
+    if (op=="boundary") {
+        string changeset=boundary;
+        auto line=text.substr(boundary.size()+ending.size());
+        auto block=line.substr(0,line.find(ending));
+        auto type=block.substr(block.find(':')+1);
+        if (lower(type).find("multipart/mixed")!=string::npos) changeset=batch_boundary(type).substr(2);
+        return json{{"lineEnding",ending},{"batchBoundary",batch_boundary(outer.get("content-type"))},{"changesetBoundary",changeset}};
+    }
+    auto result=json::array();
+    for (auto& item:parse_batch(outer,text)) {
+        auto path=table_path(item.uri);
+        auto raw=json::array({"HTTP/1.1"});
+        for (auto& [name,value]:item.request.fields) raw.push_back(name+": "+value);
+        result.push_back({{"httpMethod",item.request.method},{"uri",item.uri},
+            {"path",path.substr(path.find_last_of('/')+1)},{"jsonRequestBody",item.body},{"rawHeaders",raw}});
+    }
+    return result;
 }
 
 static json invoke(const string& op,const json& args) {
@@ -38,6 +113,8 @@ static json invoke(const string& op,const json& args) {
         validate_conditions(spec,target,op=="read");
         return nullptr;
     }
+    for (auto name:{"header","path","int64","present","encode","boundary","decode"})
+        if (op==name) return table_request(op,args);
     throw std::runtime_error("Unknown native operation");
 }
 

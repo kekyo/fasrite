@@ -63,7 +63,7 @@ inventory: node_modules/.package-lock.json
 	@mkdir -p build
 	node tests/compatibility/runner/inventory.ts
 
-build/native-driver: tests/compatibility/adapter/native.cpp build/conditions.o
+build/native-driver: tests/compatibility/adapter/native.cpp $(filter-out build/main.o,$(OBJECTS))
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 build/batch-driver: tests/compatibility/adapter/batch.cpp $(filter-out build/main.o,$(OBJECTS))
