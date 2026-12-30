@@ -21,7 +21,7 @@ static promise<bool> resolve_policy(io_engine& io,callbacks& pending,const conte
     nlohmann::json call={{"id",ctx.id},{"account",ctx.account},{"path",ctx.path},{"method",ctx.req.method}};
     auto reply=pending[ctx.id].get_promise();
     const auto message=call.dump()+"\n";
-    if (co_await cardio::io_urings::write(io,STDOUT_FILENO,std::as_bytes(std::span(message)))!=message.size())
+    if (co_await io.write(STDOUT_FILENO,std::as_bytes(std::span(message)))!=message.size())
         throw std::runtime_error("Incomplete callback request");
     co_return co_await reply;
 }
@@ -32,7 +32,7 @@ static promise<void> receive_replies(io_engine& io,callbacks& pending) {
     std::array<char,4096> buffer;
     string line;
     for (;;) {
-        auto n=co_await cardio::io_urings::read(io,STDIN_FILENO,std::as_writable_bytes(std::span(buffer)));
+        auto n=co_await io.read(STDIN_FILENO,std::as_writable_bytes(std::span(buffer)));
         if (!n) break;
         for (char c:string_view(buffer.data(),n)) {
             if (c!='\n') {
