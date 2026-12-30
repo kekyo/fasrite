@@ -1,3 +1,9 @@
+/* fasrite - Faster native Azurite implementation
+ * Copyright (c) Kouji Matsui. (@kekyo@mi.kekyo.net)
+ * Under MIT.
+ * https://github.com/kekyo/fasrite/
+ */
+
 #include "azure.h"
 #include "metrics.h"
 #include <array>

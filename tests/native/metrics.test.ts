@@ -1,3 +1,9 @@
+// fasrite - Faster native Azurite implementation
+// Copyright (c) Kouji Matsui. (@kekyo@mi.kekyo.net)
+// Under MIT.
+// https://github.com/kekyo/fasrite/
+//
+
 import { expect, test } from 'vitest';
 import { startServer } from '../server.ts';
 import { blobSdk, connectionString } from '../compatibility/adapter/account.ts';

@@ -1,3 +1,9 @@
+// fasrite - Faster native Azurite implementation
+// Copyright (c) Kouji Matsui. (@kekyo@mi.kekyo.net)
+// Under MIT.
+// https://github.com/kekyo/fasrite/
+//
+
 import { registered, verifiedTarget } from './registration.ts';
 import { takeCalls } from '../adapter/native.ts';
 import { writeFileSync } from 'node:fs';

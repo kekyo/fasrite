@@ -1,3 +1,9 @@
+// fasrite - Faster native Azurite implementation
+// Copyright (c) Kouji Matsui. (@kekyo@mi.kekyo.net)
+// Under MIT.
+// https://github.com/kekyo/fasrite/
+//
+
 import { createRequire } from 'node:module';
 import { writeFile } from 'node:fs/promises';
 import { batchServer, type AccountStore } from './batch.ts';
