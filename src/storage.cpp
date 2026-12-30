@@ -100,6 +100,20 @@ static string read_field(string_view& src) {
 static constexpr uint64_t embedded=extent::hole-1;
 static constexpr size_t inline_limit=1024;
 
+static void encode_extent(string& payload,const extent& chunk) {
+    number(payload,chunk.memory?embedded:chunk.offset);
+    number(payload,chunk.size);
+    if (chunk.memory) payload.append(*chunk.memory,chunk.offset,chunk.size);
+}
+
+// Snapshot size includes the complete record even for a short WAL patch.
+static uint64_t full_size(string_view key,const record& row) {
+    uint64_t bytes=40+key.size()+16*row.chunks.size();
+    for (const auto& [name,value]:row.fields) bytes+=16+name.size()+value.size();
+    for (const auto& part:row.chunks) if (part.memory) bytes+=part.size;
+    return bytes;
+}
+
 static void encode(string& payload, string_view key, const record* row) {
     field(payload, key);
     number(payload, row != nullptr);
@@ -111,11 +125,66 @@ static void encode(string& payload, string_view key, const record* row) {
         field(payload,value);
     }
     number(payload,row->chunks.size());
-    for (auto& chunk : row->chunks) {
-        number(payload,chunk.memory?embedded:chunk.offset);
-        number(payload,chunk.size);
-        if (chunk.memory) payload.append(*chunk.memory,chunk.offset,chunk.size);
+    for (const auto& chunk:row->chunks) encode_extent(payload,chunk);
+}
+
+static bool same_extent(const extent& a,const extent& b) {
+    return a.memory==b.memory && a.offset==b.offset && a.size==b.size;
+}
+
+// Operation 2 updates named properties and replaces a contiguous extent
+// interval. References are to the immediately preceding committed state.
+static void encode_update(string& payload,const string& key,record& row,const record* old) {
+    const auto start=payload.size();
+    if (old && !key.starts_with("e/") && !key.starts_with("t/")) {
+        const size_t common=std::min(old->chunks.size(),row.chunks.size());
+        size_t first=0,last=0;
+        while (first<common && same_extent(old->chunks[first],row.chunks[first])) ++first;
+        while (first+last<common && same_extent(old->chunks[old->chunks.size()-1-last],
+                row.chunks[row.chunks.size()-1-last])) ++last;
+        if (first || last || !common || row.fields.contains("x-ms-blob-sequence-number")) {
+            field(payload,key);
+            number(payload,2);
+            number(payload,old->size);
+            number(payload,old->chunks.size());
+            number(payload,row.size);
+            // Separate lists distinguish a removed property from an empty value.
+            auto count_at=payload.size();
+            number(payload,0);
+            uint64_t removed=0;
+            for (const auto& [name,value]:old->fields) if (!row.fields.contains(name)) {
+                ++removed;
+                field(payload,name);
+            }
+            for (unsigned i=0;i<8;++i) payload[count_at+i]=static_cast<char>(removed>>(i*8));
+            count_at=payload.size();
+            number(payload,0);
+            uint64_t changed=0;
+            for (const auto& [name,value]:row.fields) {
+                auto it=old->fields.find(name);
+                if (it!=old->fields.end() && it->second==value) continue;
+                ++changed;
+                field(payload,name);
+                field(payload,value);
+            }
+            for (unsigned i=0;i<8;++i) payload[count_at+i]=static_cast<char>(changed>>(i*8));
+            number(payload,first);
+            number(payload,last);
+            number(payload,row.chunks.size()-first-last);
+            for (size_t i=first;i<row.chunks.size()-last;++i) encode_extent(payload,row.chunks[i]);
+            row.encoded_size=full_size(key,row);
+            if (payload.size()-start<row.encoded_size) {
+                if (metrics::enabled) {
+                    ++metrics::journal_delta.calls;
+                    metrics::journal_delta.bytes+=row.encoded_size-(payload.size()-start);
+                }
+                return;
+            }
+            payload.resize(start);
+        }
     }
+    encode(payload,key,&row);
+    row.encoded_size=payload.size()-start;
 }
 
 // A complemented length distinguishes an interrupted tail from a corrupt header.
@@ -125,7 +194,10 @@ static string frame(uint64_t seq, string payload) {
     number(result,~uint64_t(payload.size()));
     number(result,seq);
     result += payload;
-    number(result,crc64(result));
+    metrics::timer elapsed(metrics::journal_crc);
+    const auto crc=crc64(result);
+    elapsed.finish(result.size());
+    number(result,crc);
     return result;
 }
 
@@ -148,17 +220,42 @@ void storage::replay(string_view bytes, bool snapshot) {
         while (!payload.empty()) {
             const auto before=payload.size();
             auto key = read_field(payload);
-            if (!read_number(payload)) {
+            const auto op=read_number(payload);
+            if (!op) {
                 rows.erase(key);
                 continue;
             }
             record row;
-            row.size = read_number(payload);
+            if (op==2 && !snapshot) {
+                auto old=rows.find(key);
+                if (old==rows.end() || read_number(payload)!=old->second.size ||
+                    read_number(payload)!=old->second.chunks.size())
+                    throw std::runtime_error("Missing journal patch base");
+                row=std::move(old->second);
+                row.size=read_number(payload);
+                for (auto count=read_number(payload);count;--count)
+                    if (!row.fields.erase(read_field(payload))) throw std::runtime_error("Missing journal property");
+            } else if (op==1) row.size=read_number(payload);
+            else throw std::runtime_error("Unknown metadata operation");
             for (auto count = read_number(payload); count; --count) {
                 auto name = read_field(payload);
-                row.fields.emplace(std::move(name),read_field(payload));
+                row.fields.insert_or_assign(std::move(name),read_field(payload));
             }
             uint64_t remaining = row.size;
+            std::vector<extent> suffix;
+            if (op==2) {
+                auto first=read_number(payload),last=read_number(payload);
+                if (first>row.chunks.size() || last>row.chunks.size()-first)
+                    throw std::runtime_error("Invalid journal extent range");
+                suffix.assign(row.chunks.end()-last,row.chunks.end());
+                row.chunks.resize(first);
+                auto keep=[&](const extent& part) {
+                    if (part.size>remaining) throw std::runtime_error("Invalid retained extent");
+                    remaining-=part.size;
+                };
+                for (const auto& part:row.chunks) keep(part);
+                for (const auto& part:suffix) keep(part);
+            }
             for (auto count = read_number(payload); count; --count) {
                 auto offset = read_number(payload);
                 auto size = read_number(payload);
@@ -176,7 +273,8 @@ void storage::replay(string_view bytes, bool snapshot) {
                 }
             }
             if (remaining) throw std::runtime_error("Incomplete payload");
-            row.encoded_size=before-payload.size();
+            row.chunks.insert(row.chunks.end(),suffix.begin(),suffix.end());
+            row.encoded_size=op==2?full_size(key,row):before-payload.size();
             rows.insert_or_assign(std::move(key), std::move(row));
         }
     }
@@ -889,14 +987,15 @@ promise<void> storage::drain() {
                 if (disk) {
                     string payload;
                     for (auto& [key,row]:batch) {
-                        if (auto old=rows.find(key);old!=rows.end()) index_bytes-=old->second.encoded_size;
-                        const auto before=payload.size();
-                        encode(payload,key,row?&*row:nullptr);
-                        if (row) {
-                            row->encoded_size=payload.size()-before;
-                            index_bytes+=row->encoded_size;
+                        auto old=rows.find(key);
+                        if (old!=rows.end()) index_bytes-=old->second.encoded_size;
+                        if (!row) {
+                            encode(payload,key,nullptr);
+                            continue;
                         }
-                        if (row) for (auto& part:row->chunks)
+                        encode_update(payload,key,*row,old==rows.end()?nullptr:&old->second);
+                        index_bytes+=row->encoded_size;
+                        for (const auto& part:row->chunks)
                             if (part.pin && part.pin->dirty) dirty.push_back(part.pin.get());
                     }
                     log+=frame(++sequence,std::move(payload));

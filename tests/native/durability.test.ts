@@ -376,3 +376,87 @@ for (const durability of ['strict', 'group']) {
     }
   );
 }
+
+test('metadata deltas preserve inline data, removed keys and empty values across recovery', async () => {
+  const root = await mkdtemp('build/wal-');
+  const start = async () =>
+    startServer('--metrics', '--location', root, '--durability', 'group');
+  let s = await start();
+  try {
+    const c = container(s.port);
+    await c.create();
+    const b = c.getBlockBlobClient('item');
+    const data = 'q'.repeat(1024);
+    await b.upload(data, data.length, { metadata: { old: 'old' } });
+    await sample(s.port);
+    // The SDK's metadata dictionary may omit empty values. Check the
+    // distinction between an empty header and a removed one on the wire.
+    const signed = async (blob: typeof b) =>
+      await blob.generateSasUrl({
+        permissions: blobSdk.BlobSASPermissions.parse('rw'),
+        expiresOn: new Date(Date.now() + 60000),
+      });
+    const updated = await fetch((await signed(b)) + '&comp=metadata', {
+      method: 'PUT',
+      headers: { 'x-ms-meta-new': 'saved', 'x-ms-meta-empty': '' },
+    });
+    expect(updated.status).toBe(200);
+    const stats = await sample(s.port);
+    expect(stats.metadataWrite.bytes).toBeLessThan(data.length);
+    expect(stats.journalCrc.calls).toBe(1);
+    expect(stats.journalCrc.bytes).toBe(stats.metadataWrite.bytes - 8);
+    await s.stop();
+    s = await start();
+    const saved = container(s.port).getBlockBlobClient('item');
+    expect((await saved.downloadToBuffer()).toString()).toBe(data);
+    const result = await fetch(await signed(saved), { method: 'HEAD' });
+    expect(result.headers.get('x-ms-meta-new')).toBe('saved');
+    expect(result.headers.get('x-ms-meta-empty')).toBe('');
+    expect(result.headers.has('x-ms-meta-old')).toBe(false);
+    await saved.delete();
+    await saved.upload('recreated', 9);
+    await saved.setMetadata({ changed: 'true' });
+    await s.stop();
+    s = await start();
+    const next = container(s.port).getBlockBlobClient('item');
+    expect((await next.downloadToBuffer()).toString()).toBe('recreated');
+    expect((await next.getProperties()).metadata).toEqual({ changed: 'true' });
+  } finally {
+    await s.stop();
+    await rm(root, { recursive: true });
+  }
+});
+
+test('the receipt WAL records visibility and count without the inline message', async () => {
+  const root = await mkdtemp('build/wal-');
+  const start = async () =>
+    startServer('--metrics', '--location', root, '--service', 'queue');
+  let s = await start();
+  try {
+    const q = queues(s.port).getQueueClient('receipts');
+    await q.create();
+    const text = 't'.repeat(1024);
+    await q.sendMessage(text);
+    await sample(s.port);
+    const [message] = (await q.receiveMessages({ visibilityTimeout: 1000 }))
+      .receivedMessageItems;
+    expect((await sample(s.port)).metadataWrite.bytes).toBeLessThan(
+      text.length
+    );
+    await s.stop();
+    s = await start();
+    const restored = queues(s.port).getQueueClient('receipts');
+    await restored.updateMessage(
+      message.messageId,
+      message.popReceipt,
+      undefined,
+      0
+    );
+    const [again] = (await restored.receiveMessages()).receivedMessageItems;
+    expect(again.messageText).toBe(text);
+    expect(again.dequeueCount).toBe(2);
+  } finally {
+    await s.stop();
+    await rm(root, { recursive: true });
+  }
+});
