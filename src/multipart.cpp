@@ -15,7 +15,7 @@ static string_view trim(string_view value) {
     return value.substr(start,value.find_last_not_of(" \t")-start+1);
 }
 
-static headers parse_headers(string_view& body) {
+headers batch_headers(string_view& body) {
     headers result;
     while (!body.empty()) {
         auto line=take(body,"\r\n");
@@ -28,9 +28,20 @@ static headers parse_headers(string_view& body) {
     return result;
 }
 
-static std::vector<part> parse_parts(const http_request& outer,string_view text,bool nested) {
-    while (text.starts_with("\r\n")) text.remove_prefix(2);
-    auto type=outer.get("content-type");
+string_view batch_newline(string_view text) {
+    return text.substr(0,text.find('\n')).ends_with('\r')?"\r\n":"\n";
+}
+
+string_view batch_target(string_view uri) {
+    if (uri.starts_with("http://") || uri.starts_with("https://")) {
+        auto pos=uri.find('/',uri.find("://")+3);
+        if (pos==string_view::npos) throw http_error{400,"InvalidInput"};
+        uri.remove_prefix(pos);
+    }
+    return uri;
+}
+
+string batch_boundary(string_view type) {
     if (lower(trim(take(type,";")))!="multipart/mixed") throw http_error{400,"InvalidHeaderValue"};
     string boundary;
     while (!type.empty()) {
@@ -43,6 +54,12 @@ static std::vector<part> parse_parts(const http_request& outer,string_view text,
         boundary="--"+string(param);
     }
     if (boundary.empty()) throw http_error{400,"InvalidHeaderValue"};
+    return boundary;
+}
+
+static std::vector<part> parse_parts(const http_request& outer,string_view text,bool nested) {
+    while (text.starts_with("\r\n")) text.remove_prefix(2);
+    auto boundary=batch_boundary(outer.get("content-type"));
     std::vector<part> result;
     std::set<string> seen;
     while (text.starts_with(boundary)) {
@@ -59,7 +76,7 @@ static std::vector<part> parse_parts(const http_request& outer,string_view text,
         text.remove_prefix(size+2);
         part item;
         http_request envelope;
-        envelope.fields=parse_headers(fragment);
+        envelope.fields=batch_headers(fragment);
         if (lower(envelope.get("content-type")).starts_with("multipart/mixed")) {
             if (nested || !result.empty() || !text.starts_with(boundary+"--")) throw http_error{400,"InvalidInput"};
             auto inner=parse_parts(envelope,fragment,true);
@@ -74,14 +91,10 @@ static std::vector<part> parse_parts(const http_request& outer,string_view text,
         auto line=take(fragment,"\r\n");
         auto& req=item.request;
         req.method=take(line," ");
-        req.target=take(line," ");
+        item.uri=take(line," ");
+        req.target=batch_target(item.uri);
         if (line!="HTTP/1.1" || req.target.empty()) throw http_error{400,"InvalidInput"};
-        if (req.target.starts_with("http://") || req.target.starts_with("https://")) {
-            auto pos=req.target.find('/',req.target.find("://")+3);
-            if (pos==string::npos) throw http_error{400,"InvalidInput"};
-            req.target.erase(0,pos);
-        }
-        req.fields=parse_headers(fragment);
+        req.fields=batch_headers(fragment);
         req.encrypted=outer.encrypted;
         req.oauth=outer.oauth;
         if (req.get("host").empty()) req.fields.emplace_back("Host",outer.get("host"));
@@ -94,18 +107,29 @@ static std::vector<part> parse_parts(const http_request& outer,string_view text,
 }
 
 std::vector<part> parse_batch(const http_request& outer,string_view text) {
+    // Some Table clients use LF throughout the embedded HTTP messages.
+    if (batch_newline(text)=="\n") {
+        string normalized;
+        normalized.reserve(text.size());
+        for (auto c:text) {
+            if (c=='\n' && !normalized.ends_with('\r')) normalized+='\r';
+            normalized+=c;
+        }
+        return parse_parts(outer,normalized,false);
+    }
     return parse_parts(outer,text,false);
 }
 
 string response_part(const string& boundary,const string& id,int status,string_view fields,string_view body) {
-    string result="--"+boundary+"\r\nContent-Type: application/http\r\nContent-Transfer-Encoding: binary\r\n";
+    string result=boundary.empty()?"":"--"+boundary+"\r\n";
+    result+="Content-Type: application/http\r\nContent-Transfer-Encoding: binary\r\n";
     if (!id.empty()) result+="Content-ID: "+id+"\r\n";
     result+="\r\nHTTP/1.1 "+std::to_string(status);
     result+=status==201?" Created":status==202?" Accepted":status==204?" No Content":
         status==404?" Not Found":status==412?" Precondition Failed":status<300?" OK":" Error";
     result+="\r\n";
     result+=fields;
-    if (status!=204) result+="Content-Length: "+std::to_string(body.size())+"\r\n";
+    if (status!=204 && !boundary.empty()) result+="Content-Length: "+std::to_string(body.size())+"\r\n";
     result+="\r\n";
     result+=body;
     return result+"\r\n";

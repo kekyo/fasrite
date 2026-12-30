@@ -1,5 +1,6 @@
 #pragma once
 #include "http.h"
+#include <deque>
 #include <map>
 #include <memory>
 #include <optional>
@@ -40,6 +41,8 @@ uint64_t crc64(string_view input, uint64_t previous = 0);
 /// Service-local index with optional journal and immutable file extents.
 class storage {
     io_engine& io;
+    size_t buffers;
+    promise<void> read_at(std::span<char> dest,uint64_t offset,const bool& cancel);
     string directory;
 #ifdef _WIN32
     HANDLE data = INVALID_HANDLE_VALUE, journal = INVALID_HANDLE_VALUE, folder = INVALID_HANDLE_VALUE;
@@ -47,16 +50,29 @@ class storage {
 #else
     int data = -1, journal = -1, folder = -1;
 #endif
+    decltype(journal) spare=journal;
     uint64_t tail = 0, sequence = 0;
+    uint64_t memory_size=0, memory_limit=UINT64_MAX;
+    void account_payload(const changes& batch);
+    uint64_t journal_bytes=0, journal_count=0;
+    bool alternate=false;
+    std::optional<promise<void>> rotation;
+    promise<void> reset_spare();
+    promise<void> rotate();
     std::shared_ptr<free_ranges> available = std::make_shared<free_ranges>();
     void restore_ranges();
-    bool failed = false;
-    promise<void> checkpoint();
+    struct transaction;
+    std::deque<transaction*> waiting;
+    bool grouped=false, running=false, failed=false;
+    promise<void> drain();
+    promise<void> checkpoint(bool rotating);
     void replay(string_view bytes, bool snapshot);
 public:
     /// Create an empty store.
     /// @param queue Shared dispatcher ring.
-    explicit storage(io_engine& queue) : io(queue) {}
+    /// @param group Allow pending updates to share durable synchronization.
+    /// @param depth Number of transfer buffers including the active buffer.
+    explicit storage(io_engine& queue,bool group=false,size_t depth=2) : io(queue),buffers(depth),grouped(group) {}
     storage(const storage&) = delete;
     storage& operator=(const storage&) = delete;
     ~storage();
@@ -65,7 +81,16 @@ public:
     string owner; ///< Account owning the metadata and extents.
     const registry* peers=nullptr; ///< Service-local accounts available for authorized copies.
     std::map<string, record, std::less<>> rows; ///< Ordered record index.
-    cardio::primitives::mutex writer; ///< Hold from validation through commit, never across network I/O.
+
+
+    /// Limit logical in-memory payloads, including all categories in this store.
+    /// @param bytes New ceiling in bytes.
+    /// @return False when the limit would invalidate existing records.
+    bool set_limit(uint64_t bytes);
+    /// @return In-memory payload ceiling, in bytes.
+    uint64_t size_limit() const { return memory_limit; }
+    /// @return Total logical bytes of published in-memory records.
+    uint64_t total_size() const { return memory_size; }
 
     /// Restore a service directory before accepting requests.
     /// @param root Local storage root, or empty for memory mode.
@@ -79,17 +104,24 @@ public:
     /// Append a bounded slice to a private, uncommitted record.
     /// @param row Payload to extend.
     /// @param bytes Data valid until completion.
+    /// @param cancel Optional cooperative cancellation flag valid until completion.
     /// @return Write completion.
-    promise<void> append(record& row, string_view bytes);
+    promise<void> append(record& row, string_view bytes,const bool* cancel=nullptr);
+    /// Receive a body into a private record, preserving byte order.
+    /// @param row Unpublished destination.
+    /// @param in Bounded HTTP input.
+    /// @param consume Synchronous checksum callback before ownership transfer.
+    /// @return Completion of all payload writes.
+    promise<void> upload(record& row,body_reader& in,const std::function<void(string_view)>& consume);
     /// Stream the logical contents of a pinned record.
     /// @param row Stable copy of the record.
     /// @param out HTTP output stream.
     /// @return Transfer completion.
     promise<void> send(const record& row, response_writer& out);
-    /// Publish a transaction while holding the writer mutex.
-    /// @param batch Staged changes.
-    /// @return Completion after journal sync and publication.
-    promise<void> commit(changes batch);
+    /// Serialize preparation and publish one atomic update after durable synchronization.
+    /// @param prepare Synchronous validation and staging callback, in arrival order.
+    /// @return Completion once published, or the error from validation or storage.
+    promise<void> transact(std::function<void(changes&)> prepare);
 };
 
 struct context;

@@ -11,8 +11,14 @@ const state = await mkdtemp('restart-');
 class RestartServer {
   server?: Awaited<ReturnType<typeof startServer>>;
   async start() {
-    this.server = await startServer('--location', state);
+    this.server = await startServer(
+      ...(process.env.FASRITE_MODE === 'file' ? ['--location', state] : [])
+    );
     process.env.FASRITE_ACTIVE_PORT = String(this.server.port);
+  }
+  getStatus() {
+    const { ServerStatus } = load('./dist/src/common/ServerBase.js');
+    return this.server?.running() ? ServerStatus.Running : ServerStatus.Closed;
   }
   getHttpServerAddress() {
     if (!this.server) throw new Error('No active Blob listener');

@@ -20,10 +20,18 @@ export const launchServer = (args: string[], accounts?: string) => {
         ...args.map((x) => (isAbsolute(x) ? 'Z:' + x : x)),
       ]
     : args;
-  return spawn(command, argv, {
+  const child = spawn(command, argv, {
     stdio: ['ignore', 'pipe', 'inherit'],
     env: { ...process.env, AZURITE_ACCOUNTS: accounts },
   });
+  // Mocha may exit after a failed assertion before an inner store's close().
+  // An exit handler must synchronously signal the child; it cannot await it.
+  const stop = () => {
+    child.kill();
+  };
+  process.once('exit', stop);
+  child.once('close', () => process.off('exit', stop));
+  return child;
 };
 
 /**
@@ -49,6 +57,7 @@ export const startConfiguredServerAt = async (
     return {
       port: Number(match[1]),
       pid: child.pid!,
+      running: () => child.exitCode === null && child.signalCode === null,
       stop: async () => {
         child.kill();
         await exited;

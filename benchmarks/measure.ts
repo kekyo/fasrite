@@ -13,12 +13,14 @@ export const samplesWithWarmup = () =>
  * @param label Workload and target.
  * @param bytes Payload bytes per operation.
  * @param run One operation, rejecting on transport or protocol failure.
+ * @param ready Reset optional profiling after warmup.
  * @returns Successful throughput and latency distribution.
  */
 export const measure = async (
   label: string,
   bytes: number,
-  run: (id: number) => Promise<void>
+  run: (id: number) => Promise<void>,
+  ready: (() => Promise<void>) | undefined = undefined
 ) => {
   const concurrency = Number(process.env.CLIENTS ?? 8);
   const count = Number(process.env.REQUESTS ?? 2000);
@@ -26,6 +28,7 @@ export const measure = async (
     throw new Error('Invalid sample size');
   const clients = Array.from({ length: concurrency }, (_, i) => i);
   for (let i = 0; i < warmup; ++i) await Promise.all(clients.map(run));
+  await ready?.();
   const latencies: number[] = [];
   let errors = 0;
   const start = performance.now();

@@ -1,0 +1,352 @@
+import { Readable } from 'node:stream';
+import { createInterface } from 'node:readline';
+import { spawn, spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+
+const load = createRequire(
+  new URL('../../../deps/azurite/package.json', import.meta.url)
+);
+let sequence = 0;
+const calls: string[] = [];
+const closeDrivers = new Set<() => void>();
+
+/** Return the operations observed since the previous case and reset the trace. */
+export const takeCalls = () => {
+  for (const close of closeDrivers) close();
+  closeDrivers.clear();
+  return calls.splice(0);
+};
+
+/** Encode a single request or reply for the native drivers.
+ * @param message Object to send.
+ * @returns One JSON line.
+ */
+export const packet = (message: object) => JSON.stringify(message) + '\n';
+
+// Some upstream constructors and validators are synchronous. A separate driver
+// keeps the Node ABI out of the server and the official call sites unchanged.
+const invoke = (op: string, args: object) => {
+  const id = ++sequence;
+  const child = spawnSync(
+    process.env.FASRITE_NATIVE_DRIVER!,
+    op === 'chunks' ? ['--extents'] : [],
+    {
+      input: packet({ id, op, args }),
+      encoding: 'utf8',
+      timeout: 10000,
+    }
+  );
+  if (child.error) throw child.error;
+  if (child.status !== 0)
+    throw Error('Native operation failed: ' + child.stderr);
+  const reply = JSON.parse(child.stdout);
+  if (reply.id !== id || reply.op !== op)
+    throw Error('Mismatched native reply');
+  calls.push(op);
+  if (reply.error)
+    throw Object.assign(
+      Error(reply.error.storageErrorMessage),
+      { name: 'StorageError' },
+      reply.error
+    );
+  return reply.result;
+};
+
+type Chunk = { id: string; count: number; chunks: Buffer[] };
+type Extent = { id: string; count: number; offset: number };
+
+const chunkStore = (limit: number) => {
+  // Replay the small synchronous histories inside a single native store.
+  // The adapter never computes usage, replacement or admission decisions.
+  const history: object[] = [];
+  const run = (action: string, args: object = {}) => {
+    history.push({ action, ...args });
+    return invoke('chunks', { limit, history });
+  };
+  const trySet = (category: string, chunk: Chunk) =>
+    run('set', {
+      category,
+      id: chunk.id,
+      count: chunk.count,
+      chunks: chunk.chunks.map((b) => b.toString('base64')),
+    });
+  return {
+    trySet,
+    set: (category: string, chunk: Chunk) => {
+      if (!trySet(category, chunk))
+        throw Error(
+          'Cannot add an extent chunk to the in-memory store. Size limit of ' +
+            run('sizeLimit') +
+            ' bytes will be exceeded.'
+        );
+    },
+    totalSize: () => run('totalSize'),
+    sizeLimit: () => run('sizeLimit'),
+    setSizeLimit: (value: number) => run('setSizeLimit', { value }),
+    get: (category: string, id: string) => {
+      const result = run('get', { category, id });
+      return result
+        ? {
+            ...result,
+            chunks: result.chunks.map((b: string) => Buffer.from(b, 'base64')),
+          }
+        : undefined;
+    },
+    delete: (category: string, id: string) => run('delete', { category, id }),
+    clear: (category: string) => run('clear', { category }),
+  };
+};
+
+const extentStore = (disk: boolean) => {
+  const child = spawn(
+    process.env.FASRITE_NATIVE_DRIVER!,
+    ['--extents', ...(disk ? ['store-' + ++sequence] : [])],
+    { stdio: ['pipe', 'pipe', 'inherit'] }
+  );
+  closeDrivers.add(() => child.stdin.end());
+  const pending = new Map<
+    number,
+    {
+      op: string;
+      resolve: (value: unknown) => void;
+      reject: (e: Error) => void;
+    }
+  >();
+  const fail = (error: Error) => {
+    for (const call of pending.values()) call.reject(error);
+    pending.clear();
+  };
+  child.once('error', fail);
+  child.stdin.on('error', fail);
+  child.once('close', () => fail(Error('Extent driver exited')));
+  createInterface({ input: child.stdout }).on('line', (line) => {
+    const reply = JSON.parse(line);
+    const job = pending.get(reply.id);
+    if (!job || job.op !== reply.op)
+      return fail(Error('Mismatched extent reply'));
+    pending.delete(reply.id);
+    calls.push(job.op);
+    if (reply.error) job.reject(Error(reply.error.storageErrorCode));
+    else job.resolve(reply.result);
+  });
+  const call = async <T>(op: string, args: object): Promise<T> =>
+    await new Promise((resolve, reject) => {
+      if (child.exitCode !== null || !child.stdin.writable)
+        return reject(Error('Extent driver unavailable'));
+      const id = ++sequence;
+      pending.set(id, { op, resolve: (value) => resolve(value as T), reject });
+      child.stdin.write(packet({ id, op, args }));
+    });
+  const readExtents = async (
+    extents: Extent[],
+    start: number,
+    count: number
+  ) => {
+    const content = await call<string>('range', {
+      ids: extents.map((e) => e.id),
+      start,
+      count,
+    });
+    return Readable.from([Buffer.from(content, 'base64')]);
+  };
+  return {
+    init: async () => await call('init', {}),
+    appendExtent: async (input: Buffer | Readable) => {
+      const chunks: string[] = [];
+      try {
+        if (Buffer.isBuffer(input)) chunks.push(input.toString('base64'));
+        else
+          for await (const chunk of input)
+            chunks.push(Buffer.from(chunk).toString('base64'));
+      } catch {
+        return await call<Extent>('abort', { chunks });
+      }
+      return await call<Extent>('append', { chunks });
+    },
+    readExtent: async (e: Extent) => await readExtents([e], 0, e.count),
+    readExtents,
+  };
+};
+if (process.env.FASRITE_NATIVE_SUITE === 'blob/memoryStore.unit') {
+  const m = load('./dist/src/common/persistence/MemoryExtentStore.js');
+  m.MemoryExtentChunkStore = new Proxy(m.MemoryExtentChunkStore, {
+    construct: (_target, [limit]) => chunkStore(limit),
+  });
+  m.default = new Proxy(m.default, { construct: () => extentStore(false) });
+}
+if (process.env.FASRITE_NATIVE_SUITE === 'blob/fsStore') {
+  const m = load('./dist/src/common/persistence/FSExtentStore.js');
+  m.default = new Proxy(m.default, { construct: () => extentStore(true) });
+}
+
+type Headers = { ifModifiedSince?: Date; ifUnmodifiedSince?: Date };
+type Resource = { exist: boolean; lastModified?: Date };
+const encode = (h: Headers) => ({
+  ...h,
+  ifModifiedSince: h.ifModifiedSince?.getTime(),
+  ifUnmodifiedSince: h.ifUnmodifiedSince?.getTime(),
+});
+const conditions = () => {
+  const moduleFor = (name: string) =>
+    load('./dist/src/blob/conditions/' + name + '.js');
+  const headers = moduleFor('ConditionalHeadersAdapter');
+  headers.default = new Proxy(headers.default, {
+    construct: (_target, [_context, h = {}]) => {
+      const result = invoke('headers', encode(h));
+      for (const key of ['ifModifiedSince', 'ifUnmodifiedSince'])
+        if (result[key] !== undefined) result[key] = new Date(result[key]);
+      return result;
+    },
+  });
+  const resource = moduleFor('ConditionResourceAdapter');
+  resource.default = new Proxy(resource.default, {
+    construct: (_target, [r]) => {
+      const result = invoke('resource', {
+        committed: !!r && r.isCommitted !== false,
+        etag: r?.properties.etag,
+        lastModified: r?.properties.lastModified.getTime(),
+      });
+      if (result.exist) result.lastModified = new Date(result.lastModified);
+      return result;
+    },
+  });
+  for (const op of ['Read', 'Write']) {
+    const validator = moduleFor(op + 'ConditionalHeadersValidator').default;
+    validator.prototype.validate = (
+      _context: unknown,
+      headers: Headers,
+      resource: Resource
+    ) => {
+      invoke(op.toLowerCase(), {
+        headers: encode(headers),
+        resource: {
+          ...resource,
+          lastModified: resource.lastModified?.getTime(),
+        },
+      });
+    };
+  }
+};
+if (process.env.FASRITE_NATIVE_SUITE === 'blob/conditions') conditions();
+
+const readChunks = async (stream: AsyncIterable<Buffer | string>) => {
+  const chunks: string[] = [];
+  for await (const data of stream)
+    chunks.push(Buffer.from(data).toString('base64'));
+  return chunks;
+};
+
+if (process.env.FASRITE_NATIVE_SUITE === 'blob/utils') {
+  const common = load('./dist/src/common/utils/utils.js');
+  const blob = load('./dist/src/blob/utils/utils.js');
+  common.convertRawHeadersToMetadata = (headers: string[] = []) =>
+    invoke('metadata', { headers }) ?? undefined;
+  common.getCRC64FromString = (text: string) =>
+    Buffer.from(
+      invoke('crc', { chunks: [Buffer.from(text).toString('base64')] }).crc64,
+      'base64'
+    );
+  common.getMD5FromString = async (text: string) =>
+    Buffer.from(
+      invoke('md5', { chunks: [Buffer.from(text).toString('base64')] }).md5,
+      'base64'
+    );
+  common.getCRC64FromStream = async (stream: AsyncIterable<Buffer>) =>
+    Buffer.from(
+      invoke('streamCrc', { chunks: await readChunks(stream) }).crc64,
+      'base64'
+    );
+  blob.computeAndValidateTransactionalChecksums = async (
+    stream: AsyncIterable<Buffer>,
+    expected: object
+  ) => invoke('validate', { chunks: await readChunks(stream), expected });
+  blob.isNullOrWhitespace = (value?: string) => invoke('blank', { value });
+  blob.isValidBlobTimestamp = (value: string) => invoke('timestamp', { value });
+  blob.parseDateFromAssumedString = (value: unknown) => {
+    const instant = invoke(
+      'date',
+      value instanceof Date ? { instant: value.getTime() } : { value }
+    );
+    if (instant === null) return undefined;
+    return value instanceof Date && value.getTime() === instant
+      ? value
+      : new Date(instant);
+  };
+}
+
+type BatchRequest = { getUrl(): string; getBody(): string };
+type BatchResponse = {
+  statusCode: number;
+  eTag?: string;
+  body?: AsyncIterable<Buffer>;
+};
+const tableAdapters = () => {
+  const table = (name: string) => load('./dist/src/table/' + name + '.js');
+  const serializer = table('batch/TableBatchSerialization')
+    .TableBatchSerialization.prototype;
+  serializer.deserializeBatchRequest = (text: string) =>
+    invoke('decode', { text });
+  const base = table('batch/BatchSerialization').BatchSerialization.prototype;
+  for (const [method, field] of [
+    ['extractLineEndings', 'lineEnding'],
+    ['extractBatchBoundary', 'batchBoundary'],
+    ['extractChangeSetBoundary', 'changesetBoundary'],
+  ]) {
+    base[method] = function (this: Record<string, string>, text: string) {
+      this[field] = invoke('boundary', { text })[field];
+    };
+  }
+  base.extractPath = (uri: string) => [invoke('path', { uri })];
+  if (process.env.FASRITE_NATIVE_SUITE === 'table/unit/deserialization.unit') {
+    const headers = table('batch/BatchRequestHeaders');
+    headers.default = new Proxy(headers.default, {
+      construct: (_target, [lines]) => ({
+        header: (key: string) => invoke('header', { lines, key }),
+      }),
+    });
+    return;
+  }
+  const encode = (
+    method: string,
+    req: BatchRequest,
+    res: BatchResponse,
+    body = ''
+  ) =>
+    invoke('encode', {
+      method,
+      uri: req.getUrl(),
+      entity: req.getBody(),
+      status: res.statusCode,
+      etag: res.eTag,
+      body,
+    });
+  serializer.serializeTableQueryEntityWithPartitionAndRowKeyBatchResponse =
+    async (req: BatchRequest, res: BatchResponse) => {
+      const chunks = [];
+      for await (const chunk of res.body!) chunks.push(chunk);
+      return encode('GET', req, res, Buffer.concat(chunks).toString());
+    };
+  serializer.serializeTableInsertEntityBatchResponse = (
+    req: BatchRequest,
+    res: BatchResponse
+  ) => encode('POST', req, res);
+  serializer.serializeTableDeleteEntityBatchResponse = (
+    req: BatchRequest,
+    res: BatchResponse
+  ) => encode('DELETE', req, res);
+  table('entity/EdmInt64').EdmInt64.validate = (value: string) => {
+    const result = invoke('int64', { value });
+    if (result.error === 'range') throw new RangeError('Edm.Int64');
+    if (result.error) throw new TypeError('Edm.Int64');
+    return result.value;
+  };
+  const normalized = table('entity/NormalizedEntity');
+  normalized.NormalizedEntity = new Proxy(normalized.NormalizedEntity, {
+    construct: (_target, [entity]) => ({
+      toResponseString: (accept: string) =>
+        invoke('present', { entity, accept }),
+    }),
+  });
+};
+if (process.env.FASRITE_NATIVE_SUITE?.startsWith('table/unit/'))
+  tableAdapters();

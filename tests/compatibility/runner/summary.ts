@@ -1,3 +1,4 @@
+import { verifiedTarget } from './registration.ts';
 import { readFile, writeFile } from 'node:fs/promises';
 
 type Status = 'passed' | 'failed' | 'skipped' | 'unsupported' | 'excluded';
@@ -9,6 +10,7 @@ type Entry = {
   reason?: string;
   port?: number;
   driver?: string;
+  calls?: string[];
 };
 type Report = {
   target: string;
@@ -22,6 +24,7 @@ type Report = {
   skipped: number;
   unsupportedDeclarations: number;
   excludedDeclarations: number;
+  registered: { file: string; line: number; fullTitle: string }[];
   results: Entry[];
 };
 
@@ -34,6 +37,8 @@ const dependency = (entry: Entry) => {
       ? 'In-process Blob response stream unavailable in external connection mode'
       : 'Skipped by upstream test';
   if (status !== 'unsupported' || !entry.line) return entry.reason ?? '';
+  if (entry.reason && !entry.reason.startsWith('Requires a separate'))
+    return entry.reason;
   if (file.includes('versioning.production.parity'))
     return 'Live Azure account with manual versioning changes';
   if (file.includes('upgradeRegression'))
@@ -56,6 +61,24 @@ const dependency = (entry: Entry) => {
   return 'Direct JavaScript module calls without a native adapter';
 };
 
+const ported:
+  | {
+      revision: string;
+      platform: string;
+      results: {
+        file: string;
+        line: number;
+        mode: string;
+        source: string;
+        title: string;
+        status: string;
+      }[];
+    }
+  | undefined = await readFile('build/ported-tests.json', 'utf8')
+  .then((text) => JSON.parse(text))
+  .catch((error) => {
+    if (error.code !== 'ENOENT') throw error;
+  });
 const modes = process.env.MODE ? [process.env.MODE] : ['memory', 'file'];
 const details = [
   [
@@ -68,7 +91,13 @@ const details = [
     'title',
     'driver',
     'port',
+    'native_operations',
     'reason',
+    'ported_result',
+    'ported_test',
+    'platform',
+    'fasrite_revision',
+    'azurite_revision',
   ],
 ];
 const stats = [
@@ -107,8 +136,28 @@ for (const mode of modes) {
     const service =
       /^tests\/(blob|queue|table)\//.exec(entry.file)?.[1] ?? 'common';
     const declaration = ['unsupported', 'excluded'].includes(entry.status);
-    if (!declaration && entry.status === 'passed' && !entry.port)
-      throw new Error('Missing server port for ' + entry.title);
+    if (
+      entry.status === 'passed' &&
+      (!entry.line ||
+        !report.registered.some(
+          (item) =>
+            item.file === entry.file &&
+            item.line === entry.line &&
+            item.fullTitle === entry.title
+        ))
+    )
+      throw Error('Unregistered official pass: ' + entry.title);
+    const nativeSuite = entry.file
+      .replace(/^tests\//, '')
+      .replace(/\.test\.ts$/, '');
+    if (
+      entry.status === 'passed' &&
+      (entry.driver === 'native-driver'
+        ? !verifiedTarget(nativeSuite, entry.calls ?? [], entry.line ?? 0)
+        : !entry.port ||
+          !['fasrite', 'batch-driver'].includes(entry.driver ?? ''))
+    )
+      throw new Error('Missing execution target for ' + entry.title);
     if (declaration && !entry.line)
       throw new Error(
         'Suite did not start: ' + entry.file + ' ' + entry.reason
@@ -123,6 +172,16 @@ for (const mode of modes) {
       });
       row[entry.status]++;
     }
+    const counterpart =
+      ported?.revision === report.fasriteRevision &&
+      ported.platform === report.platform
+        ? ported.results.find(
+            (result) =>
+              result.file === entry.file &&
+              result.line === entry.line &&
+              result.mode === mode
+          )
+        : undefined;
     details.push(
       [
         mode,
@@ -134,7 +193,13 @@ for (const mode of modes) {
         entry.title,
         entry.driver,
         entry.port,
+        entry.calls?.join(','),
         dependency(entry),
+        counterpart?.status,
+        counterpart ? counterpart.source + ' ' + counterpart.title : '',
+        report.platform,
+        report.fasriteRevision,
+        report.azuriteRevision,
       ].map((x) => String(x ?? '').replace(/[\r\n\t]+/g, ' '))
     );
   }

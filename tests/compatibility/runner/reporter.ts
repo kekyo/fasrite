@@ -1,3 +1,5 @@
+import { registered, verifiedTarget } from './registration.ts';
+import { takeCalls } from '../adapter/native.ts';
 import { writeFileSync } from 'node:fs';
 import type { EventEmitter } from 'node:events';
 
@@ -6,8 +8,10 @@ type Result = {
   title: string;
   fullTitle: string;
   duration?: number;
+  line?: number;
   port?: number;
   driver?: string;
+  calls?: string[];
   err: { message?: string; stack?: string };
 };
 
@@ -21,6 +25,11 @@ class Reporter {
     runner: EventEmitter,
     options: { reporterOption: { output: string } }
   ) {
+    const cases = [...registered.values()];
+    writeFileSync(
+      options.reporterOption.output,
+      JSON.stringify({ registered: cases }, null, 2)
+    );
     const passes: Result[] = [],
       failures: Result[] = [],
       pending: Result[] = [];
@@ -34,21 +43,40 @@ class Reporter {
           response?: { status?: number; headers?: Record<string, string> };
         }
       ) => {
+        const source = registered.get(test);
+        if (source?.unsupported && dest === pending) return;
+        const calls = takeCalls();
+        let target = dest;
+        if (
+          dest === passes &&
+          process.env.FASRITE_NATIVE_SUITE &&
+          !verifiedTarget(
+            process.env.FASRITE_NATIVE_SUITE,
+            calls,
+            source?.line ?? 0
+          )
+        ) {
+          target = failures;
+          error = Error('Missing native operation');
+        }
         const status = error?.statusCode ?? error?.response?.status;
         const code =
           error?.response?.headers?.['x-ms-error-code'] ?? error?.code;
         const summary = [status, code, error?.message]
           .filter(Boolean)
           .join(' ');
-        dest.push({
+        target.push({
+          line: source?.line,
           title: test.title,
           fullTitle: test.fullTitle(),
           duration: test.duration,
+          calls: calls.length ? calls : undefined,
           port: Number(process.env.FASRITE_ACTIVE_PORT) || undefined,
           driver: process.env.FASRITE_ACTIVE_DRIVER,
           err: { message: summary || undefined, stack: error?.stack },
         });
       };
+    runner.on('test', takeCalls);
     runner.on('pass', add(passes));
     runner.on('fail', add(failures));
     runner.on('pending', add(pending));
@@ -60,7 +88,11 @@ class Reporter {
       };
       writeFileSync(
         options.reporterOption.output,
-        JSON.stringify({ stats, passes, failures, pending }, null, 2)
+        JSON.stringify(
+          { registered: cases, stats, passes, failures, pending },
+          null,
+          2
+        )
       );
     });
   }

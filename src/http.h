@@ -8,6 +8,7 @@
 #include <cardio.h>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -58,6 +59,10 @@ struct http_error {
 struct body_reader {
     /// Read decoded bytes valid until the next call. Sends 100 Continue on demand.
     std::function<promise<string_view>()> next;
+    /// Transfer the last decoded slice to an idle buffer and return its byte offset.
+    std::function<size_t(string&)> take{};
+    /// Retain the last slice for memory storage, or return null if it needs copying.
+    std::function<std::shared_ptr<const string>()> retain{};
 };
 
 /// Streaming HTTP response, with connection lifetime managed by the server.

@@ -68,24 +68,20 @@ struct queue_index {
         visible[when]=key;
         if (until.first!=never) expires[until]=key;
     }
-    promise<void> publish(storage& store,changes batch) {
-        if (batch.empty()) co_return;
-        std::vector<string> affected;
-        for (auto& [key,row]:batch) if (key.starts_with("m/")) affected.push_back(key);
-        co_await store.commit(std::move(batch));
-        for (auto& key:affected) {
+    // Only transaction callbacks may observe this index. A failed disk
+    // commit closes the writer until recovery rebuilds all three indexes.
+    void stage(const changes& batch) {
+        for (auto& [key,row]:batch) if (key.starts_with("m/")) {
             remove(key);
-            auto it=store.rows.find(key);
-            if (it!=store.rows.end()) add(key,it->second);
+            if (row) add(key,*row);
         }
     }
-    promise<void> expire(storage& store,milliseconds now) {
-        changes batch;
-        for (const auto& [pos,key]:expires) {
-            if (pos.first>now) break;
+    void expire(changes& batch,milliseconds now) {
+        while (!expires.empty() && expires.begin()->first.first<=now) {
+            auto key=expires.begin()->second;
             batch[key]=std::nullopt;
+            remove(key);
         }
-        if (!batch.empty()) co_await publish(store,std::move(batch));
     }
 };
 using queue_indexes=std::map<string,queue_index>;
@@ -95,10 +91,15 @@ static promise<void> collect(storage& store,std::weak_ptr<queue_indexes> weak) {
         co_await cardio::promises::delay(1000);
         auto all=weak.lock();
         if (!all) co_return;
-        auto lock=std::move(co_await store.writer.lock());
-        auto now=clock_ms();
-        for (auto& [name,idx]:*all)
-            if (!idx.expires.empty() && idx.expires.begin()->first.first<=now) co_await idx.expire(store,now);
+        try {
+            co_await store.transact([&](changes& batch) {
+                auto now=clock_ms();
+                for (auto& [name,idx]:*all) idx.expire(batch,now);
+            });
+        } catch (const std::exception&) {
+            // The next startup will rebuild the indexes after an I/O failure.
+            co_return;
+        }
     }
 }
 
@@ -166,95 +167,100 @@ static promise<void> serve_queue(storage& store,queue_indexes& queues,const cont
         auto text=parse_message(body);
         co_await store.append(payload,text);
     }
-    auto lock=std::move(co_await store.writer.lock());
-    auto now=clock_ms();
-    auto found=store.rows.find(key);
-    bool create=path.empty() && verb=="PUT" && comp.empty();
-    if (found==store.rows.end() && !create) throw http_error{404,"QueueNotFound"};
-    auto& index=queues[name];
-    co_await index.expire(store,now);
-    changes batch;
     int status=200;
     string response;
     std::vector<record> messages;
-    if (path.empty()) {
-        record row;
-        if (found!=store.rows.end()) row=found->second;
-        if (create) {
-            record candidate;
-            set_properties(req,candidate);
-            if (found==store.rows.end()) {
-                batch[key]=std::move(candidate);
-                status=201;
-            } else {
-                auto existing=row.fields;
-                std::erase_if(existing,[](auto& f){return f.first.starts_with("@acl");});
-                if (existing!=candidate.fields) throw http_error{409,"QueueAlreadyExists"};
+    // Expiration is independent of a subsequent request failing validation.
+    if (auto it=queues.find(name);it!=queues.end() && !it->second.expires.empty() &&
+        it->second.expires.begin()->first.first<=clock_ms()) {
+        co_await store.transact([&](changes& batch) {
+            if (auto target=queues.find(name);target!=queues.end()) target->second.expire(batch,clock_ms());
+        });
+    }
+    co_await store.transact([&](changes& batch) {
+        auto now=clock_ms();
+        auto found=store.rows.find(key);
+        bool create=path.empty() && verb=="PUT" && comp.empty();
+        if (found==store.rows.end() && !create) throw http_error{404,"QueueNotFound"};
+        auto& index=queues[name];
+        if (path.empty()) {
+            record row;
+            if (found!=store.rows.end()) row=found->second;
+            if (create) {
+                record candidate;
+                set_properties(req,candidate);
+                if (found==store.rows.end()) {
+                    batch[key]=std::move(candidate);
+                    status=201;
+                } else {
+                    auto existing=row.fields;
+                    std::erase_if(existing,[](auto& f){return f.first.starts_with("@acl");});
+                    if (existing!=candidate.fields) throw http_error{409,"QueueAlreadyExists"};
+                    status=204;
+                }
+            } else if (verb=="DELETE") {
+                for (const auto& [id,times]:index.by_id) batch[id]=std::nullopt;
+                batch[key]=std::nullopt;
                 status=204;
+            } else if (comp=="acl" && verb=="GET") {
+                response=row.fields.contains("@acl")?row.fields.at("@acl"):"<SignedIdentifiers/>";
+            } else if (comp=="acl" && verb=="PUT") {
+                set_acl(row,body,"raup");
+                batch[key]=std::move(row);
+                status=204;
+            } else if (comp=="metadata" && verb=="PUT") {
+                set_metadata(req,row);
+                batch[key]=std::move(row);
+                status=204;
+            } else if (verb=="GET" || verb=="HEAD") {
+                headers+=fields(row)+"x-ms-approximate-messages-count: "+std::to_string(index.by_id.size())+"\r\n";
+            } else throw http_error{400,"InvalidOperation"};
+        } else if (enqueue) {
+            auto timeout=parameter(ctx,"visibilitytimeout",0,0,604800);
+            auto ttl=parameter(ctx,"messagettl",604800,-1,INT64_MAX);
+            if (ttl!=-1 && (ttl==0 || (ctx.query.contains("messagettl") && ttl<=timeout))) throw http_error{400,"InvalidQueryParameterValue"};
+            auto expiry=ttl<0 || ttl>(never-now)/1000?never:now+ttl*1000;
+            string id=identifier();
+            payload.fields={{"id",id},{"seq",std::to_string(++index.serial)},{"created",std::to_string(now)},
+                {"count","0"},{"receipt",identifier()},{"when",std::to_string(now+timeout*1000)},{"expiry",std::to_string(expiry)}};
+            messages.push_back(payload);
+            batch[root+id]=std::move(payload);
+            status=201;
+        } else if (path=="messages" && verb=="GET") {
+            auto count=parameter(ctx,"numofmessages",1,1,32);
+            auto timeout=parameter(ctx,"visibilitytimeout",30,1,604800);
+            for (const auto& [when,id]:index.visible) {
+                if (when.first>now || !count--) break;
+                auto row=store.rows.at(id);
+                if (!peek) {
+                    row.fields["when"]=std::to_string(now+timeout*1000);
+                    row.fields["receipt"]=identifier();
+                    row.fields["count"]=std::to_string(std::stoull(row.fields.at("count"))+1);
+                    batch[id]=row;
+                }
+                messages.push_back(std::move(row));
             }
-        } else if (verb=="DELETE") {
+        } else if (path=="messages" && verb=="DELETE") {
             for (const auto& [id,times]:index.by_id) batch[id]=std::nullopt;
-            batch[key]=std::nullopt;
             status=204;
-        } else if (comp=="acl" && verb=="GET") {
-            response=row.fields.contains("@acl")?row.fields.at("@acl"):"<SignedIdentifiers/>";
-        } else if (comp=="acl" && verb=="PUT") {
-            set_acl(row,body,"raup");
-            batch[key]=std::move(row);
-            status=204;
-        } else if (comp=="metadata" && verb=="PUT") {
-            set_metadata(req,row);
-            batch[key]=std::move(row);
-            status=204;
-        } else if (verb=="GET" || verb=="HEAD") {
-            headers+=fields(row)+"x-ms-approximate-messages-count: "+std::to_string(index.by_id.size())+"\r\n";
-        } else throw http_error{400,"InvalidOperation"};
-    } else if (enqueue) {
-        auto timeout=parameter(ctx,"visibilitytimeout",0,0,604800);
-        auto ttl=parameter(ctx,"messagettl",604800,-1,INT64_MAX);
-        if (ttl!=-1 && (ttl==0 || (ctx.query.contains("messagettl") && ttl<=timeout))) throw http_error{400,"InvalidQueryParameterValue"};
-        auto expiry=ttl<0 || ttl>(never-now)/1000?never:now+ttl*1000;
-        string id=identifier();
-        payload.fields={{"id",id},{"seq",std::to_string(++index.serial)},{"created",std::to_string(now)},
-            {"count","0"},{"receipt",identifier()},{"when",std::to_string(now+timeout*1000)},{"expiry",std::to_string(expiry)}};
-        messages.push_back(payload);
-        batch[root+id]=std::move(payload);
-        status=201;
-    } else if (path=="messages" && verb=="GET") {
-        auto count=parameter(ctx,"numofmessages",1,1,32);
-        auto timeout=parameter(ctx,"visibilitytimeout",30,1,604800);
-        for (const auto& [when,id]:index.visible) {
-            if (when.first>now || !count--) break;
+        } else if (path.starts_with("messages/") && (verb=="DELETE" || update)) {
+            auto id=root+path.substr(9);
+            if (!index.by_id.contains(id)) throw http_error{404,"MessageNotFound"};
             auto row=store.rows.at(id);
-            if (!peek) {
-                row.fields["when"]=std::to_string(now+timeout*1000);
+            if (get(ctx.query,"popreceipt")!=row.fields.at("receipt")) throw http_error{400,"PopReceiptMismatch"};
+            if (update) {
+                auto delay=parameter(ctx,"visibilitytimeout",0,0,604800);
+                if (!body.empty()) {row.size=payload.size;row.chunks=std::move(payload.chunks);}
                 row.fields["receipt"]=identifier();
-                row.fields["count"]=std::to_string(std::stoull(row.fields.at("count"))+1);
-                batch[id]=row;
-            }
-            messages.push_back(std::move(row));
-        }
-    } else if (path=="messages" && verb=="DELETE") {
-        for (const auto& [id,times]:index.by_id) batch[id]=std::nullopt;
-        status=204;
-    } else if (path.starts_with("messages/") && (verb=="DELETE" || update)) {
-        auto id=root+path.substr(9);
-        if (!index.by_id.contains(id)) throw http_error{404,"MessageNotFound"};
-        auto row=store.rows.at(id);
-        if (get(ctx.query,"popreceipt")!=row.fields.at("receipt")) throw http_error{400,"PopReceiptMismatch"};
-        if (update) {
-            auto delay=parameter(ctx,"visibilitytimeout",0,0,604800);
-            if (!body.empty()) {row.size=payload.size;row.chunks=std::move(payload.chunks);}
-            row.fields["receipt"]=identifier();
-            row.fields["when"]=std::to_string(now+delay*1000);
-            headers+="x-ms-popreceipt: "+row.fields.at("receipt")+"\r\nx-ms-time-next-visible: "+date_field(row,"when")+"\r\n";
-            batch[id]=std::move(row);
-        } else batch[id]=std::nullopt;
-        status=204;
-    } else throw http_error{400,"InvalidOperation"};
-    co_await index.publish(store,std::move(batch));
-    if (path.empty() && verb=="DELETE") queues.erase(name);
-    lock.release();
+                row.fields["when"]=std::to_string(now+delay*1000);
+                headers+="x-ms-popreceipt: "+row.fields.at("receipt")+"\r\nx-ms-time-next-visible: "+date_field(row,"when")+"\r\n";
+                batch[id]=std::move(row);
+            } else batch[id]=std::nullopt;
+            status=204;
+        } else throw http_error{400,"InvalidOperation"};
+        index.stage(batch);
+        if (path.empty() && verb=="DELETE") queues.erase(name);
+    });
     if (enqueue || (path=="messages" && verb=="GET")) {
         response="<QueueMessagesList>";
         for (auto& row:messages) response+=co_await message_xml(store,row,peek,enqueue);

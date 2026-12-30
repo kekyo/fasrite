@@ -1,3 +1,4 @@
+import { packet } from './native.ts';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import type { Writable } from 'node:stream';
@@ -23,7 +24,9 @@ export const batchServer = (driver: string, store: AccountStore) => {
       throw new Error('Invalid native callback');
     const isBlobVersioningEnabled =
       await store.isBlobVersioningEnabled(account);
-    if (!commands.write(call.id + (isBlobVersioningEnabled ? '1' : '0') + '\n'))
+    if (
+      !commands.write(packet({ id: call.id, result: isBlobVersioningEnabled }))
+    )
       await once(commands, 'drain');
   };
   const metadataStore = { deleteBlob: resume };

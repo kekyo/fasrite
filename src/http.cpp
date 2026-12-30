@@ -1,4 +1,5 @@
 #include "http.h"
+#include "metrics.h"
 #include <llhttp.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -126,8 +127,59 @@ class connection {
     socket_handle socket;
     std::unique_ptr<SSL,decltype(&SSL_free)> tls{nullptr,SSL_free};
     bool oauth;
+    bool sampling=false;
     std::shared_ptr<activity> active;
-    std::array<char, 65536> buffer;
+    static constexpr size_t capacity=65536;
+    string buffer=string(capacity,'\0');
+    string_view decoded;
+    // Large memory uploads retain whole pages. Fill successive unused ranges
+    // without modifying any bytes already handed to a record.
+    std::shared_ptr<string> page;
+    size_t cursor=0;
+    bool retaining=false;
+    std::span<char> destination() {
+        if (page) return std::span(*page).subspan(cursor,capacity);
+        return std::span(buffer);
+    }
+
+    void accept_body(const char* text,size_t n) {
+        if (!n) return;
+        if (decoded.empty()) {
+            decoded={text,n};
+            return;
+        }
+        // Multiple noncontiguous data callbacks (chunked encoding).
+        metrics::timer elapsed(metrics::copy);
+        auto extra=body.empty()?decoded.size():0;
+        if (metrics::enabled && decoded.size()+n>body.capacity()) ++metrics::allocations.calls;
+        if (extra) body.assign(decoded);
+        body.append(text,n);
+        decoded=body;
+        elapsed.finish(extra+n);
+    }
+
+    size_t take(string& target) {
+        if (!available && !page && body.empty()) {
+            auto start=decoded.data()-buffer.data();
+            buffer.swap(target);
+            if (metrics::enabled && buffer.capacity()<capacity) ++metrics::allocations.calls;
+            buffer.resize(capacity);
+            return start;
+        }
+        metrics::timer elapsed(metrics::copy);
+        if (metrics::enabled && target.capacity()<decoded.size()) ++metrics::allocations.calls;
+        target.assign(decoded);
+        elapsed.finish(target.size());
+        return 0;
+    }
+
+    std::shared_ptr<const string> retain() {
+        // Partial socket reads (especially TLS and IOCP) still belong to the
+        // same large upload. Don't allocate a new extent for every short read.
+        retaining=!done && (page || decoded.size()>=capacity/2 || req.get("content-length").size()>=6);
+        if (!page || !body.empty()) return {};
+        return page;
+    }
     size_t offset = 0, available = 0;
     llhttp_t parser{};
     http_request req;
@@ -170,7 +222,7 @@ class connection {
             return int(HPE_PAUSED);
         };
         callbacks.on_body = [](llhttp_t* p, const char* text, size_t n) {
-            from(p).body.append(text, n);
+            from(p).accept_body(text,n);
             return 0;
         };
         callbacks.on_message_complete = [](llhttp_t* p) {
@@ -181,6 +233,7 @@ class connection {
     }
 
     promise<int> receive_raw(std::span<char> bytes) {
+        metrics::timer elapsed(metrics::receive);
 #ifdef _WIN32
         // Client sockets can be closed and reused. Keep them off the port's
         // persistent association list and use a per-operation event instead.
@@ -198,12 +251,15 @@ class connection {
         }, completed);
 #endif
         if (!n) throw std::system_error(ECONNRESET, std::generic_category());
+        // Idle time between keep-alive requests is not a transfer stall.
+        if (headers_done && !sampling) elapsed.finish(n);
         active->last = std::chrono::steady_clock::now();
         co_return n;
     }
 
     promise<void> send_raw(string_view data) {
         while (!data.empty()) {
+            metrics::timer elapsed(metrics::transmit);
             auto part = data.substr(0, 1024 * 1024);
 #ifdef _WIN32
             WSABUF buffer{static_cast<ULONG>(part.size()),const_cast<char*>(part.data())};
@@ -220,6 +276,7 @@ class connection {
 #endif
             if (n == 0) throw std::system_error(EPIPE, std::generic_category());
             active->last = std::chrono::steady_clock::now();
+            if (!sampling) elapsed.finish(n);
             data.remove_prefix(n);
         }
     }
@@ -244,14 +301,23 @@ class connection {
     }
 
     promise<void> receive() {
+        if (retaining) {
+            if (!page || cursor+offset+capacity>page->size()) {
+                if (metrics::enabled) ++metrics::allocations.calls;
+                page=std::make_shared<string>(4*capacity,'\0');
+                cursor=0;
+            } else cursor+=offset;
+        } else page.reset();
         offset=0;
+        retaining=false;
+        auto bytes=destination();
         if (!tls) {
-            available=co_await receive_raw(buffer);
+            available=co_await receive_raw(bytes);
             co_return;
         }
         do {
             ERR_clear_error();
-            int result=SSL_read_ex(tls.get(),buffer.data(),buffer.size(),&available);
+            int result=SSL_read_ex(tls.get(),bytes.data(),bytes.size(),&available);
             int error=result==1?SSL_ERROR_NONE:SSL_get_error(tls.get(),result);
             co_await exchange_tls(error);
         } while (!available);
@@ -273,7 +339,7 @@ class connection {
     }
 
     size_t parse() {
-        const auto start = buffer.data() + offset;
+        const auto start = destination().data() + offset;
         const auto result = llhttp_execute(&parser, start, available);
         size_t consumed = available;
         if (result == HPE_PAUSED) {
@@ -293,13 +359,14 @@ class connection {
             co_await send("HTTP/1.1 100 Continue\r\n\r\n");
         }
         body.clear();
+        decoded={};
         while (!done) {
             // Resume even with zero bytes so llhttp can finish an empty message.
             parse();
-            if (!body.empty() || done) break;
+            if (!decoded.empty() || done) break;
             co_await receive();
         }
-        co_return string_view(body);
+        co_return decoded;
     }
 
     promise<void> begin(int status, uint64_t size, string_view fields) {
@@ -335,12 +402,18 @@ class connection {
                 if (lower(field) != "100-continue") throw http_error{417, "UnsupportedExpectation"};
                 expect = true;
             }
-            body_reader in{[this] { return read_body(); }};
+            body_reader in{[this] { return read_body(); },
+                [this](string& target) { return take(target); },[this] { return retain(); }};
             response_writer out{
                 [this](int status, uint64_t n, string_view fields) { return begin(status, n, fields); },
                 [this](string_view data) { return send(omit_body ? string_view{} : data); }
             };
-            co_await handle(req, in, out);
+            sampling=metrics::enabled && req.method=="GET" && req.target=="/__fasrite/metrics";
+            if (sampling) {
+                co_await in.next();
+                const auto report=metrics::sample();
+                co_await out.reply(200,report,"Content-Type: application/json\r\n");
+            } else co_await handle(req, in, out);
             active->idle=true;
             active->last=std::chrono::steady_clock::now();
         } while (keep);

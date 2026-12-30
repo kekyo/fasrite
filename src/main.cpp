@@ -1,4 +1,5 @@
 #include "azure.h"
+#include "metrics.h"
 #include <array>
 #include <charconv>
 #include <iostream>
@@ -21,12 +22,25 @@ int main(int argc, char** argv) {
         uint16_t port = 10000;
         bool benchmark = false;
         bool versioning = false;
+        bool grouped=false;
+        size_t buffers=2;
         string location, service, config;
         bool specified_port = false;
         security options;
         for (int i = 1; i < argc; ++i) {
             const string_view option = argv[i];
             if (option == "--echo") benchmark = true;
+            else if (option == "--metrics") metrics::enabled=true;
+            else if (option=="--buffers" && i+1<argc) {
+                const string_view count=argv[++i];
+                if (count!="1" && count!="2" && count!="4" && count!="8") throw std::invalid_argument("Invalid buffer count");
+                buffers=count.front()-'0';
+            }
+            else if (option=="--durability" && i+1<argc) {
+                const string_view policy=argv[++i];
+                if (policy!="strict" && policy!="group") throw std::invalid_argument("Invalid durability");
+                grouped=policy=="group";
+            }
             else if (option == "--versioning") versioning = true;
             else if (option == "--accountConfigFilePath" && i+1<argc) config=argv[++i];
             else if (option == "--service" && i+1 < argc) service = argv[++i];
@@ -40,7 +54,7 @@ int main(int argc, char** argv) {
                 auto end = arg.data() + arg.size();
                 auto result = std::from_chars(arg.data(), end, port);
                 if (result.ec != std::errc{} || result.ptr != end) throw std::invalid_argument("Invalid port");
-            } else throw std::invalid_argument("Usage: fasrite [--echo] [--service all|blob|queue|table] [--port PORT] [--location DIR] [--versioning | --accountConfigFilePath [ACCOUNT:]FILE,...] [--cert PEM --key PEM [--oauth basic]]");
+            } else throw std::invalid_argument("Usage: fasrite [--echo] [--metrics] [--service all|blob|queue|table] [--port PORT] [--location DIR] [--durability strict|group] [--buffers 1|2|4|8] [--versioning | --accountConfigFilePath [ACCOUNT:]FILE,...] [--cert PEM --key PEM [--oauth basic]]");
         }
         if (options.cert.empty()!=options.key.empty() || (options.oauth && options.cert.empty()))
             throw std::invalid_argument("TLS requires --cert and --key. Basic OAuth requires TLS.");
@@ -80,7 +94,7 @@ int main(int argc, char** argv) {
             const auto& name=names[i];
             if (service!="all" && service!=name) continue;
             for (const auto& [owner,keys]:accounts()) {
-                auto& store=*stores.emplace_back(std::make_unique<storage>(io));
+                auto& store=*stores.emplace_back(std::make_unique<storage>(io,grouped,buffers));
                 store.owner=owner;
                 store.peers=&registries[i];
                 registries[i][owner]=&store;

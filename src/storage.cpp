@@ -1,7 +1,11 @@
 #include "storage.h"
+#include "metrics.h"
 #include <algorithm>
 #include <array>
 #include <filesystem>
+#ifdef FASRITE_TEST
+#include <iostream>
+#endif
 #ifndef _WIN32
 #include <fcntl.h>
 #include <sys/file.h>
@@ -14,11 +18,25 @@ namespace fasrite {
 namespace fs = cardio::io_urings;
 #endif
 
+static void failure_point([[maybe_unused]] string_view point) {
+#ifdef FASRITE_TEST
+    if (auto name=std::getenv("FASRITE_FAIL_AT");name && name==point)
+        throw std::runtime_error("Injected failure: "+string(point));
+#endif
+}
+
+static void cut_power([[maybe_unused]] string_view phase) {
+#ifdef FASRITE_TEST
+    if (auto point=std::getenv("FASRITE_CUT_AT");point && phase==point) std::_Exit(71);
+#endif
+}
+
 // Each allocation owns [first,end). Publication only drops the old reference
 // after the replacing transaction is durable. Readers and snapshots also pin it.
 struct allocation {
     std::weak_ptr<free_ranges> pool;
     uint64_t first,end;
+    bool dirty=false; // Recovered extents are already durable.
     allocation(const std::shared_ptr<free_ranges>& ranges,uint64_t start,uint64_t limit)
         : pool(ranges),first(start),end(limit) {}
     ~allocation() {
@@ -50,21 +68,6 @@ void storage::restore_ranges() {
         part->pin=group;
     }
     if (cursor<tail) available->emplace(cursor,tail);
-}
-
-uint64_t crc64(string_view input, uint64_t previous) {
-    static constexpr auto table = [] {
-        std::array<uint64_t, 256> t{};
-        for (uint64_t i = 0; i < t.size(); ++i) {
-            auto v = i;
-            for (int j = 0; j < 8; ++j) v = (v >> 1) ^ ((v & 1) ? 0x9a6c9329ac4bc9b5ULL : 0);
-            t[i] = v;
-        }
-        return t;
-    }();
-    auto current = ~previous;
-    for (unsigned char c : input) current = table[(current ^ c) & 255] ^ (current >> 8);
-    return ~current;
 }
 
 static void number(string& dest, uint64_t n) {
@@ -204,7 +207,9 @@ static promise<string> load(string path,size_t limit=SIZE_MAX) {
     co_return content;
 }
 
-static promise<void> save(HANDLE file,string content,uint64_t& offset) {
+static promise<void> save(HANDLE file,string content,uint64_t& offset,bool log=false) {
+    if (log) failure_point("journal-write");
+    metrics::timer writing(metrics::metadata_write);
     auto bytes=std::as_bytes(std::span(content));
     while (!bytes.empty()) {
         auto n=co_await cardio::win32::write(file,bytes.first(std::min<size_t>(bytes.size(),1<<20)),offset);
@@ -212,10 +217,15 @@ static promise<void> save(HANDLE file,string content,uint64_t& offset) {
         offset+=n;
         bytes=bytes.subspan(n);
     }
+    writing.finish(content.size());
+    if (log) failure_point("journal-sync");
+    metrics::timer elapsed(metrics::journal_sync);
     checked_file(FlushFileBuffers(file));
+    if (log) elapsed.finish();
 }
 
 storage::~storage() {
+    if (spare!=INVALID_HANDLE_VALUE) CloseHandle(spare);
     if (journal!=INVALID_HANDLE_VALUE) CloseHandle(journal);
     if (data!=INVALID_HANDLE_VALUE) CloseHandle(data);
     if (folder!=INVALID_HANDLE_VALUE) CloseHandle(folder);
@@ -254,17 +264,24 @@ static promise<string> load(io_engine& io, string path,size_t limit=SIZE_MAX) {
     co_return content;
 }
 
-static promise<void> save(io_engine& io, int fd, string content) {
+static promise<void> save(io_engine& io, int fd, string content,bool log=false) {
+    if (log) failure_point("journal-write");
+    metrics::timer writing(metrics::metadata_write);
     auto bytes = std::as_bytes(std::span(content));
     while (!bytes.empty()) {
         auto n = co_await fs::write(io, fd, bytes.first(std::min<size_t>(bytes.size(), 1<<20)));
         if (!n) throw std::runtime_error("Short metadata write");
         bytes = bytes.subspan(n);
     }
+    writing.finish(content.size());
+    if (log) failure_point("journal-sync");
+    metrics::timer elapsed(metrics::journal_sync);
     co_await fs::fsync(io,fd);
+    if (log) elapsed.finish();
 }
 
 storage::~storage() {
+    if (spare>=0) ::close(spare);
     if (journal >= 0) ::close(journal);
     if (data >= 0) ::close(data);
     if (folder >= 0) ::close(folder);
@@ -292,6 +309,7 @@ promise<void> storage::restore(string root, string service) {
     }
     auto snapshot=co_await load(directory+"metadata.snapshot");
     auto log=co_await load(directory+"metadata.journal");
+    auto other=co_await load(directory+"metadata.journal.1");
 #else
     std::filesystem::path current;
     for (auto& part : std::filesystem::path(directory)) {
@@ -312,43 +330,97 @@ promise<void> storage::restore(string root, string service) {
     }
     auto snapshot = co_await load(io,directory + "metadata.snapshot");
     auto log = co_await load(io,directory + "metadata.journal");
+    auto other=co_await load(io,directory+"metadata.journal.1");
 #endif
     replay(snapshot, true);
+    // Either journal can be newer. An incomplete first frame contributes
+    // no transactions. replay checks sequence continuity and frame CRCs.
+    auto first=[](string_view bytes) {
+        if (bytes.size()<24) return UINT64_MAX;
+        bytes.remove_prefix(16);
+        return read_number(bytes);
+    };
+    if (first(other)<first(log)) log.swap(other);
     replay(log, false);
+    replay(other, false);
     restore_ranges();
-    co_await checkpoint();
+    failure_point("startup");
+    co_await checkpoint(false);
+    alternate=true;
+    co_await reset_spare();
+    std::swap(journal,spare);
+    alternate=false;
+    co_await reset_spare();
+#ifndef _WIN32
+    co_await fs::fsync(io,folder);
+#endif
 }
 
-promise<void> storage::checkpoint() {
+promise<void> storage::reset_spare() {
+    auto path=directory+(alternate?"metadata.journal":"metadata.journal.1");
+#ifdef _WIN32
+    if (spare!=INVALID_HANDLE_VALUE) checked_file(CloseHandle(std::exchange(spare,INVALID_HANDLE_VALUE)));
+    spare=open_file(path,CREATE_ALWAYS);
+    checked_file(FlushFileBuffers(spare));
+    co_return;
+#else
+    if (spare>=0) co_await fs::close(io,std::exchange(spare,-1));
+    spare=co_await fs::open(io,path,O_CREAT|O_TRUNC|O_WRONLY|O_CLOEXEC,0600);
+    co_await fs::fsync(io,spare);
+#endif
+}
+
+promise<void> storage::rotate() {
+    try {
+        std::swap(journal,spare);
+        alternate=!alternate;
+        journal_count=journal_bytes=0;
+#ifdef _WIN32
+        journal_offset=0;
+#endif
+        cut_power("switch");
+        co_await checkpoint(true);
+        cut_power("published");
+        co_await reset_spare();
+        cut_power("retired");
+    } catch (...) {
+        failed=true;
+        throw;
+    }
+}
+
+promise<void> storage::checkpoint(bool rotating) {
+    metrics::timer elapsed(metrics::snapshot);
     string payload;
     for (auto& [key,row] : rows) encode(payload,key,&row);
+    // Capture the sequence and all metadata before the first suspension.
+    // Later commits may now append to the other journal.
+    auto frozen=frame(sequence,std::move(payload));
+    const auto size=frozen.size();
     const auto next = directory + "metadata.next";
 #ifdef _WIN32
     {
         local_file file(open_file(next,CREATE_ALWAYS));
         uint64_t offset=0;
-        co_await save(file.handle,frame(sequence,std::move(payload)),offset);
+        co_await save(file.handle,std::move(frozen),offset);
     }
+    if (rotating) cut_power("snapshot-ready");
     checked_file(MoveFileExW(std::filesystem::path(next).c_str(),std::filesystem::path(directory+"metadata.snapshot").c_str(),
         MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH));
-    if (journal!=INVALID_HANDLE_VALUE) checked_file(CloseHandle(std::exchange(journal,INVALID_HANDLE_VALUE)));
-    journal=open_file(directory+"metadata.journal",CREATE_ALWAYS);
-    journal_offset=0;
 #else
     auto fd = co_await fs::open(io,next,O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC,0600);
     try {
-        co_await save(io,fd,frame(sequence,std::move(payload)));
+        co_await save(io,fd,std::move(frozen));
     } catch (...) {
         ::close(fd);
         throw;
     }
     co_await fs::close(io,fd);
+    if (rotating) cut_power("snapshot-ready");
     co_await fs::rename(io,next,directory+"metadata.snapshot");
     co_await fs::fsync(io,folder);
-    if (journal >= 0) co_await fs::close(io,std::exchange(journal,-1));
-    journal = co_await fs::open(io,directory+"metadata.journal",O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC,0600);
-    co_await fs::fsync(io,folder);
 #endif
+    elapsed.finish(size);
 }
 
 #ifndef _WIN32
@@ -359,11 +431,14 @@ static size_t transferred(cardio::io_uring_completion event) {
 }
 #endif
 
-promise<void> storage::append(record& row, string_view bytes) {
+promise<void> storage::append(record& row, string_view bytes,const bool* cancel) {
     if (bytes.empty()) co_return;
     row.size += bytes.size();
     if (directory.empty()) {
+        metrics::timer elapsed(metrics::copy);
         row.chunks.push_back({std::make_shared<string>(bytes),0,bytes.size()});
+        if (metrics::enabled) ++metrics::allocations.calls;
+        elapsed.finish(bytes.size());
         co_return;
     }
     // Reserve before suspension. Other requests can write disjoint offsets concurrently.
@@ -381,7 +456,11 @@ promise<void> storage::append(record& row, string_view bytes) {
             row.chunks.back().size+=length;
             row.chunks.back().pin->end+=length;
         } else row.chunks.push_back({nullptr,pos,length,std::make_shared<allocation>(available,pos,pos+length)});
+        row.chunks.back().pin->dirty=true;
         while (length) {
+            if (cancel && *cancel) co_return;
+            failure_point("write");
+            metrics::timer elapsed(metrics::write);
 #ifdef _WIN32
             auto chunk=std::as_bytes(std::span(bytes.data(),std::min<uint64_t>(65536,length)));
             auto n=co_await cardio::iocps::write(io,data,chunk,pos);
@@ -391,6 +470,7 @@ promise<void> storage::append(record& row, string_view bytes) {
                 io_uring_prep_write(sqe, data, bytes.data(), std::min<uint64_t>(65536,length), pos);
             }, transferred);
 #endif
+            elapsed.finish(n);
             pos += n;
             length -= n;
             bytes.remove_prefix(n);
@@ -398,66 +478,342 @@ promise<void> storage::append(record& row, string_view bytes) {
     }
 }
 
-promise<void> storage::send(const record& row, response_writer& out) {
+// All in-flight operations borrow their slot. A cancellation request stops
+// further submissions, including short I/O retries. Wait for actual native
+// completions before recycling memory or releasing any file offsets.
+struct transfer_slot {
     string buffer;
-    for (const auto& chunk : row.chunks) {
-        if (chunk.offset == extent::hole) {
-            static constexpr char zeros[65536]{};
-            for (uint64_t left = chunk.size; left;) {
-                auto n = std::min<uint64_t>(left,sizeof(zeros));
-                co_await out.write(string_view(zeros,n));
-                left -= n;
+    record payload;
+    std::optional<promise<void>> operation;
+    promise<void> finish() {
+        if (!operation) co_return;
+        auto pending=std::move(*operation);
+        operation.reset();
+        co_await pending;
+    }
+};
+
+static promise<void> drain_slots(std::vector<transfer_slot>& slots) {
+    for (auto& slot:slots) {
+        try { co_await slot.finish(); }
+        catch (...) { /* Preserve the original transfer error. */ }
+    }
+}
+
+static void join(record& row,record& piece) {
+    row.size+=piece.size;
+    for (auto& part:piece.chunks) {
+        if (!row.chunks.empty()) {
+            auto& back=row.chunks.back();
+            if (back.pin && back.pin.unique() && part.pin && part.pin.unique() &&
+                back.pin->end==part.pin->first && back.offset+back.size==part.offset) {
+                back.pin->end=part.pin->end;
+                back.size+=part.size;
+                part.pin->pool.reset(); // Ownership moved into the preceding allocation.
+                continue;
             }
-            continue;
         }
-        if (chunk.memory) {
-            co_await out.write(string_view(*chunk.memory).substr(chunk.offset,chunk.size));
-            continue;
+        row.chunks.push_back(std::move(part));
+    }
+    piece.chunks.clear();
+    piece.size=0;
+}
+
+promise<void> storage::upload(record& row,body_reader& in,const std::function<void(string_view)>& consume) {
+    if (directory.empty() || buffers==1) {
+        for (;;) {
+            auto part=co_await in.next();
+            if (part.empty()) co_return;
+            consume(part);
+            if (directory.empty() && in.retain) {
+                if (auto page=in.retain()) {
+                    const auto offset=static_cast<size_t>(part.data()-page->data());
+                    if (!row.chunks.empty() && row.chunks.back().memory==page &&
+                        row.chunks.back().offset+row.chunks.back().size==offset) row.chunks.back().size+=part.size();
+                    else row.chunks.push_back({std::move(page),offset,part.size()});
+                    row.size+=part.size();
+                    continue;
+                }
+            }
+            co_await append(row,part);
         }
-        buffer.resize(65536);
-        for (uint64_t done = 0; done < chunk.size;) {
-            auto length = std::min<uint64_t>(buffer.size(),chunk.size - done);
+    }
+    // One buffer belongs to the HTTP reader. The remaining buffers are writes.
+    std::vector<transfer_slot> slots(buffers-1);
+    size_t head=0,count=0;
+    bool cancel=false;
+    std::exception_ptr failure;
+    try {
+        for (;;) {
+            auto part=co_await in.next();
+            if (!part.empty()) consume(part);
+            if (count==slots.size() || part.empty()) {
+                do {
+                    if (!count) break;
+                    auto& slot=slots[head];
+                    co_await slot.finish();
+                    join(row,slot.payload);
+                    head=(head+1)%slots.size();
+                    --count;
+                } while (part.empty());
+            }
+            if (part.empty()) break;
+            auto& slot=slots[(head+count)%slots.size()];
+            auto size=part.size();
+            size_t offset=0;
+            if (in.take) offset=in.take(slot.buffer);
+            else slot.buffer.assign(part);
+            slot.operation.emplace(append(slot.payload,string_view(slot.buffer).substr(offset,size),&cancel));
+            ++count;
+        }
+    } catch (...) { failure=std::current_exception(); }
+    if (failure) {
+        cancel=true;
+        co_await drain_slots(slots);
+        std::rethrow_exception(failure);
+    }
+}
+
+promise<void> storage::read_at(std::span<char> dest,uint64_t offset,const bool& cancel) {
+    while (!dest.empty() && !cancel) {
+        metrics::timer elapsed(metrics::read);
 #ifdef _WIN32
-            auto n=co_await cardio::iocps::read(io,data,std::as_writable_bytes(std::span(buffer).first(length)),chunk.offset+done);
-            if (!n) throw std::runtime_error("Short extent read");
+        auto n=co_await cardio::iocps::read(io,data,std::as_writable_bytes(dest),offset);
+        if (!n) throw std::runtime_error("Short extent read");
 #else
-            auto n = co_await io.submit<size_t>([this, &buffer,length,pos=chunk.offset+done](io_uring_sqe* sqe) {
-                io_uring_prep_read(sqe,data,buffer.data(),length,pos);
-            },transferred);
+        auto n=co_await io.submit<size_t>([this,dest,offset](io_uring_sqe* sqe) {
+            io_uring_prep_read(sqe,data,dest.data(),dest.size(),offset);
+        },transferred);
 #endif
-            co_await out.write(string_view(buffer).substr(0,n));
-            done += n;
+        elapsed.finish(n);
+        offset+=n;
+        dest=dest.subspan(n);
+    }
+}
+
+#ifdef FASRITE_TEST
+static promise<void> stream_event(io_engine& io,string_view event) {
+    auto selected=std::getenv("FASRITE_TRACE_STREAM");
+    if (!selected) co_return;
+    std::cout<<event<<std::endl;
+    if (event==selected) {
+        std::array<std::byte,1> ack{};
+        if (!(co_await fs::read(io,STDIN_FILENO,ack))) throw std::runtime_error("Observer exited");
+    }
+}
+#endif
+
+promise<void> storage::send(const record& row,response_writer& out) {
+    std::vector<transfer_slot> slots;
+    bool cancel=false;
+    std::exception_ptr failure;
+#ifdef FASRITE_TEST
+    bool started=false;
+    co_await stream_event(io,"before");
+#endif
+    try {
+        for (const auto& chunk:row.chunks) {
+            if (chunk.offset==extent::hole) {
+                static constexpr char zeros[65536]{};
+                for (uint64_t left=chunk.size;left;) {
+                    auto n=std::min<uint64_t>(left,sizeof(zeros));
+                    co_await out.write(string_view(zeros,n));
+                    left-=n;
+                }
+            } else if (chunk.memory) {
+                co_await out.write(string_view(*chunk.memory).substr(chunk.offset,chunk.size));
+            } else {
+                if (slots.empty()) slots.resize(buffers);
+                uint64_t submitted=0;
+                size_t head=0,count=0;
+                while (submitted<chunk.size || count) {
+                    while (count<slots.size() && submitted<chunk.size) {
+                        auto& slot=slots[(head+count)%slots.size()];
+                        slot.buffer.resize(std::min<uint64_t>(65536,chunk.size-submitted));
+                        slot.operation.emplace(read_at(std::span(slot.buffer),chunk.offset+submitted,cancel));
+                        submitted+=slot.buffer.size();
+                        ++count;
+                    }
+                    auto& slot=slots[head];
+                    co_await slot.finish();
+                    co_await out.write(slot.buffer);
+#ifdef FASRITE_TEST
+                    if (!started) {
+                        started=true;
+                        co_await stream_event(io,"during");
+                    }
+#endif
+                    head=(head+1)%slots.size();
+                    --count;
+                }
+            }
+        }
+    } catch (...) { failure=std::current_exception(); }
+    if (failure) {
+        cancel=true;
+#ifdef FASRITE_TEST
+        co_await stream_event(io,"aborted");
+#endif
+        co_await drain_slots(slots);
+    }
+#ifdef FASRITE_TEST
+    else co_await stream_event(io,"complete");
+    co_await stream_event(io,"drained");
+#endif
+    if (failure) std::rethrow_exception(failure);
+}
+
+// Swapping the same batch twice restores both the index and the batch.
+// No coroutine may suspend between staging and undo. Concurrent HTTP reads
+// always see the previously published state during journal and data I/O.
+static void exchange_rows(storage& store,changes& batch) {
+    for (auto& [key,value]:batch) {
+        auto it=store.rows.find(key);
+        if (it==store.rows.end()) {
+            if (value) store.rows.emplace(key,std::move(*value));
+            value.reset();
+        } else if (value) {
+            std::swap(*value,it->second);
+        } else {
+            value.emplace(std::move(it->second));
+            store.rows.erase(it);
         }
     }
 }
 
-promise<void> storage::commit(changes batch) {
+bool storage::set_limit(uint64_t bytes) {
+    if (!directory.empty() || bytes<memory_size) return false;
+    memory_limit=bytes;
+    return true;
+}
+
+void storage::account_payload(const changes& batch) {
+    // First release all replaced lengths. This makes the result independent
+    // of key ordering and lets one transaction move a payload at capacity.
+    auto next=memory_size;
+    for (auto& [key,value]:batch)
+        if (auto old=rows.find(key);old!=rows.end()) next-=old->second.size;
+    for (auto& [key,value]:batch) {
+        if (!value) continue;
+        if (value->size>memory_limit-next) throw http_error{413,"MemoryLimitExceeded"};
+        next+=value->size;
+    }
+    memory_size=next;
+}
+
+struct storage::transaction {
+    std::function<void(changes&)> prepare;
+    metrics::timer wait{metrics::lock_wait};
+    cardio::promise_source<void> done{};
+    std::exception_ptr error{};
+};
+
+promise<void> storage::transact(std::function<void(changes&)> prepare) {
     if (failed) throw std::runtime_error("Storage needs recovery");
-    if (!directory.empty()) {
+    transaction tx{std::move(prepare)};
+    auto completion=tx.done.get_promise();
+    waiting.push_back(&tx);
+    if (!running) {
+        running=true;
+        cardio::fire_and_forget(drain());
+    }
+    co_await completion;
+}
+
+promise<void> storage::drain() {
+    // The first arrival starts I/O immediately. Only requests already queued
+    // behind that I/O can share the next sync; no timer delays lone requests.
+    std::vector<transaction*> group;
+    while (!waiting.empty()) {
         try {
-            if (sequence && sequence % 128 == 0) co_await checkpoint();
-            string payload;
-            bool sync = false;
-            for (auto& [key,row] : batch) {
-                encode(payload,key,row ? &*row : nullptr);
-                sync |= row && !row->chunks.empty();
-            }
+            group.clear();
+            const bool disk=!directory.empty();
+            if (failed) throw std::runtime_error("Storage needs recovery");
+            const size_t limit=grouped && disk?32:1;
+            std::vector<changes> updates;
+            std::vector<allocation*> dirty;
+            string log;
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(1);
+            do {
+                auto* tx=waiting.front();
+                group.push_back(tx);
+                waiting.pop_front();
+                tx->wait.finish();
+                changes batch;
+                try {
+                    tx->prepare(batch);
+                    if (!disk) account_payload(batch);
+                } catch (const http_error&) {
+                    tx->error=std::current_exception();
+                    continue;
+                }
+                if (batch.empty()) continue;
+                if (disk) {
+                    string payload;
+                    for (auto& [key,row]:batch) {
+                        encode(payload,key,row?&*row:nullptr);
+                        if (row) for (auto& part:row->chunks)
+                            if (part.pin && part.pin->dirty) dirty.push_back(part.pin.get());
+                    }
+                    log+=frame(++sequence,std::move(payload));
+                }
+                updates.push_back(std::move(batch));
+                if (limit>1) exchange_rows(*this,updates.back());
+            } while (!waiting.empty() && group.size()<limit && log.size()<(1U<<20) &&
+                     std::chrono::steady_clock::now()<deadline);
+
+            if (limit>1) for (auto it=updates.rbegin();it!=updates.rend();++it) exchange_rows(*this,*it);
+            if (disk && !updates.empty()) {
+                // Each batch pins even intermediate payloads until sync. Only
+                // these allocations can be marked clean after this fsync.
+                if (!dirty.empty()) {
+                    failure_point("data-sync");
+                    metrics::timer elapsed(metrics::data_sync);
 #ifdef _WIN32
-            if (sync) checked_file(FlushFileBuffers(data));
-            co_await save(journal,frame(++sequence,std::move(payload)),journal_offset);
+                    checked_file(FlushFileBuffers(data));
 #else
-            if (sync) co_await fs::fsync(io,data);
-            co_await save(io,journal,frame(++sequence,std::move(payload)));
+                    co_await fs::fsync(io,data);
 #endif
+                    elapsed.finish();
+                    for (auto pin:dirty) pin->dirty=false;
+                }
+                journal_count+=updates.size();
+                journal_bytes+=log.size();
+#ifdef _WIN32
+                co_await save(journal,std::move(log),journal_offset,true);
+#else
+                co_await save(io,journal,std::move(log),true);
+#endif
+                if (metrics::enabled) metrics::transactions.calls+=updates.size();
+            }
+            for (auto& batch:updates) exchange_rows(*this,batch);
+            uint64_t threshold=512;
+#ifdef FASRITE_TEST
+            if (std::getenv("FASRITE_CUT_AT")) threshold=3;
+#endif
+            if (disk && (journal_count>=threshold || journal_bytes>=(4U<<20))) {
+                // The second journal is unavailable only if another entire
+                // generation filled before the preceding snapshot completed.
+                if (rotation) co_await *rotation;
+                rotation.emplace(rotate());
+            }
         } catch (...) {
             // Never append after an uncertain or partial transaction.
-            failed = true;
-            throw;
+            failed=true;
+            auto failure=std::current_exception();
+            for (auto tx:group) tx->done.reject(failure);
+            while (!waiting.empty()) {
+                auto tx=waiting.front();
+                waiting.pop_front();
+                tx->done.reject(failure);
+            }
+            break;
+        }
+        for (auto tx:group) {
+            if (tx->error) tx->done.reject(tx->error);
+            else tx->done.resolve();
         }
     }
-    for (auto& [key,row] : batch) {
-        if (row) rows.insert_or_assign(key,std::move(*row));
-        else rows.erase(key);
-    }
+    running=false;
 }
 } // namespace fasrite

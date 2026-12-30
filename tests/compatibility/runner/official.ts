@@ -9,6 +9,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { unsupportedReason, type Registration } from './registration.ts';
 import { startConfiguredServerAt } from '../../server.ts';
 import {
   account,
@@ -31,6 +32,8 @@ const selection =
       ? 'messages'
       : 'table');
 const all = selection === 'all';
+if (all && process.env.CASES)
+  throw Error('Select a single suite to filter cases');
 const extra = new Set([
   'blob/authentication',
   'blob/blobCorsRequest',
@@ -54,6 +57,7 @@ const extra = new Set([
   'table/KeepAlive/tableKeepAliveTimeout',
 ]);
 const results: object[] = [];
+const registered: object[] = [];
 let executed = 0,
   passes = 0,
   failed = 0,
@@ -65,6 +69,21 @@ for (const suite of inventory) {
   const [kind, , file] = name.split('/');
   if (service !== 'all' && kind !== service) continue;
   if (!all && selection !== file && selection !== name) continue;
+  const native =
+    [
+      'blob/conditions',
+      'blob/utils',
+      'blob/memoryStore.unit',
+      'blob/fsStore',
+      'table/unit/serialization.unit',
+      'table/unit/deserialization.unit',
+    ].includes(name) && process.env.FASRITE_WINE !== '1';
+  const stateful =
+    name === 'blob/versioning.lokidb'
+      ? 'versions'
+      : name === 'blob/startupErrorRecovery'
+        ? 'restart'
+        : undefined;
   const restart = name === 'blob/upgradeRegression' && mode === 'file';
   const legacyTable =
     kind === 'table' && suite.declarations.some((x) => x.exclusion);
@@ -80,6 +99,8 @@ for (const suite of inventory) {
     }
   if (
     !restart &&
+    !stateful &&
+    !native &&
     !(name.includes('/apis/') && !name.includes('production.parity')) &&
     !extra.has(name)
   ) {
@@ -170,13 +191,13 @@ for (const suite of inventory) {
         : name === 'blob/apis/blockblob.versioning'
           ? account + ':' + accountKey + ';devstoreaccount2:' + accountKey
           : undefined;
-    if (!restart)
+    if (!restart && !native && !stateful)
       server = await startConfiguredServerAt(
         kind === 'queue' ? 11001 : kind === 'table' ? 11002 : 0,
         accounts,
         ...flags
       );
-    if (name.includes('versioning') && !versionConfig)
+    if (!stateful && name.includes('versioning') && !versionConfig)
       plain = await startConfiguredServerAt(
         0,
         accounts,
@@ -193,6 +214,11 @@ for (const suite of inventory) {
       HOME: path,
       NO_PROXY: '*',
       AZURITE_RUN_VERSIONING_CONTRACT_TESTS: '1',
+      FASRITE_SUITE: name,
+      FASRITE_NATIVE_DRIVER: native
+        ? resolve('build/native-driver')
+        : undefined,
+      FASRITE_NATIVE_SUITE: native ? name : undefined,
       FASRITE_TEST_PORT: String(server?.port ?? 0),
       FASRITE_UNVERSIONED_PORT: plain ? String(plain.port) : undefined,
       FASRITE_TEST_SERVICE: kind,
@@ -217,10 +243,12 @@ for (const suite of inventory) {
     const child = spawn(
       process.execPath,
       [
+        '--enable-source-maps',
         '--import',
         resolve(
           'tests/compatibility/adapter/' +
-            (restart ? 'restart' : 'factory') +
+            (stateful ??
+              (native ? 'native' : restart ? 'restart' : 'factory')) +
             '.ts'
         ),
         resolve('deps/azurite/node_modules/mocha/bin/mocha.js'),
@@ -240,7 +268,7 @@ for (const suite of inventory) {
         resolve('tests/compatibility/runner/reporter.ts'),
         '--reporter-option',
         'output=' + report,
-        resolve('deps/azurite/dist/tests/' + name + '.test.js'),
+        resolve('tests/compatibility/runner/suite.ts'),
       ],
       {
         cwd: path,
@@ -254,7 +282,46 @@ for (const suite of inventory) {
     const [code, signal] = await once(child, 'exit');
     if (signal) throw new Error('Test process stopped by ' + signal);
     const result = JSON.parse(await readFile(report, 'utf8'));
+    const cases: Registration[] = result.registered;
+    for (const item of cases) registered.push({ file: suite.path, ...item });
+    for (const declaration of suite.declarations) {
+      if (declaration.exclusion) continue;
+      const reason =
+        unsupportedReason(name, declaration.line, mode) ??
+        (!cases.some((item) => item.line === declaration.line)
+          ? 'Not registered in this mode by the upstream fixture'
+          : undefined);
+      if (reason) {
+        ++unsupported;
+        results.push({
+          file: suite.path,
+          ...declaration,
+          status: 'unsupported',
+          reason,
+        });
+      }
+    }
     const stats = result.stats;
+    if (all && !process.env.CASES) {
+      const observed = [
+        ...result.passes,
+        ...result.failures,
+        ...result.pending,
+      ];
+      for (const item of cases) {
+        if (
+          item.unsupported ||
+          suite.declarations.some((d) => d.exclusion && d.line === item.line)
+        )
+          continue;
+        const index = observed.findIndex(
+          (x) => x.line === item.line && x.fullTitle === item.fullTitle
+        );
+        if (index < 0)
+          throw Error('Registered case has no result: ' + item.fullTitle);
+        observed.splice(index, 1);
+      }
+    }
     console.log(
       'fasrite',
       name,
@@ -282,10 +349,12 @@ for (const suite of inventory) {
         results.push({
           file: suite.path,
           title: item.fullTitle,
+          line: item.line,
           status,
           reason: item.err.message,
+          calls: item.calls,
           port: item.port ?? server?.port,
-          driver: item.driver ?? 'fasrite',
+          driver: native ? 'native-driver' : (item.driver ?? 'fasrite'),
         });
   } catch (error) {
     console.error(name, error);
@@ -328,5 +397,5 @@ if (!executed || unsupported) process.exitCode = 1;
 if (all)
   await writeFile(
     'build/official-' + service + '-' + mode + '.json',
-    JSON.stringify({ ...summary, results }, null, 2)
+    JSON.stringify({ ...summary, registered, results }, null, 2)
   );

@@ -24,15 +24,33 @@ build/llhttp/%.o: deps/llhttp/src/%.c deps/llhttp/include/llhttp.h
 node_modules/.package-lock.json: package-lock.json
 	npm ci
 
-test: deps/azurite/dist/tests/blob/apis/blockblob.test.js build/fasrite node_modules/.package-lock.json
+test: build/fasrite-test build/checksum deps/azurite/dist/tests/blob/apis/blockblob.test.js build/fasrite node_modules/.package-lock.json
+	build/checksum --verify
 	npm run check
-	npm test
+	npm test -- --reporter=default --reporter=json --outputFile.json=build/native-tests.json
+	node tests/compatibility/runner/ported.ts
+
+build/storage-test.o: src/storage.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -DFASRITE_TEST -MMD -MP -c $< -o $@
+
+-include build/storage-test.d
+
+build/fasrite-test: build/storage-test.o $(filter-out build/storage.o,$(OBJECTS))
+	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
+
+build/checksum: benchmarks/checksum.cpp build/crc64.o
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
+
+.PHONY: bench-checksum
+bench-checksum: build/checksum
+	build/checksum
 
 bench-http: build/fasrite
 	node benchmarks/http.ts
 
 clean:
-	$(RM) $(OBJECTS) $(OBJECTS:.o=.d) build/fasrite build/batch-driver $(WIN_OBJECTS) $(WIN_OBJECTS:.o=.d) build/windows/fasrite.exe
+	$(RM) $(OBJECTS) $(OBJECTS:.o=.d) build/fasrite build/batch-driver build/native-driver build/checksum build/fasrite-test build/storage-test.o build/storage-test.d $(WIN_OBJECTS) $(WIN_OBJECTS:.o=.d) build/windows/fasrite.exe
 
 -include $(OBJECTS:.o=.d)
 
@@ -45,10 +63,13 @@ inventory: node_modules/.package-lock.json
 	@mkdir -p build
 	node tests/compatibility/runner/inventory.ts
 
+build/native-driver: tests/compatibility/adapter/native.cpp $(filter-out build/main.o,$(OBJECTS))
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
+
 build/batch-driver: tests/compatibility/adapter/batch.cpp $(filter-out build/main.o,$(OBJECTS))
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
-compatibility: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js inventory $(if $(filter blockblob.versioning blob/apis/blockblob.versioning all,$(SUITE)),build/batch-driver)
+compatibility: build/fasrite build/native-driver deps/azurite/dist/tests/blob/apis/blockblob.test.js inventory $(if $(filter blockblob.versioning blob/apis/blockblob.versioning all,$(SUITE)),build/batch-driver)
 	node tests/compatibility/runner/official.ts
 
 .PHONY: bench-blob
@@ -59,7 +80,7 @@ bench-blob: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 bench-stream: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	node benchmarks/stream.ts
 .PHONY: compatibility-all
-compatibility-all: build/fasrite build/batch-driver deps/azurite/dist/tests/blob/apis/blockblob.test.js inventory
+compatibility-all: build/fasrite build/batch-driver build/native-driver deps/azurite/dist/tests/blob/apis/blockblob.test.js inventory
 	SERVICE=all SUITE=all node tests/compatibility/runner/official.ts
 
 .PHONY: compatibility-report
@@ -122,6 +143,10 @@ test-wine: windows-runtime node_modules/.package-lock.json deps/azurite/dist/tes
 .PHONY: bench-queue bench-table
 bench-queue bench-table: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	node benchmarks/$(@:bench-%=%).ts
+
+.PHONY: bench-checkpoint
+bench-checkpoint: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
+	node benchmarks/checkpoint.ts
 
 .PHONY: bench-compare
 bench-compare: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
