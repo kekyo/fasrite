@@ -7,6 +7,8 @@
 namespace fasrite {
 /// Metadata and query-string values indexed by name.
 using properties = std::map<string, string, std::less<>>;
+struct allocation;
+using free_ranges = std::map<uint64_t,uint64_t>;
 
 /// One immutable slice of a payload.
 struct extent {
@@ -14,6 +16,7 @@ struct extent {
     std::shared_ptr<const string> memory; ///< Shared backing bytes in memory mode.
     uint64_t offset; ///< First byte within the backing store.
     uint64_t size;   ///< Number of referenced bytes.
+    std::shared_ptr<allocation> pin{}; ///< Keep the original disk allocation alive across slices.
 };
 
 /// A storage record. Copies pin their payloads across asynchronous reads.
@@ -38,6 +41,8 @@ class storage {
     string directory;
     int data = -1, journal = -1, folder = -1;
     uint64_t tail = 0, sequence = 0;
+    std::shared_ptr<free_ranges> available = std::make_shared<free_ranges>();
+    void restore_ranges();
     bool failed = false;
     promise<void> checkpoint();
     void replay(string_view bytes, bool snapshot);

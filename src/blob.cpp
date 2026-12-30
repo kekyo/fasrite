@@ -96,7 +96,7 @@ static std::vector<extent> slice(const record& row, uint64_t start, uint64_t siz
             continue;
         }
         auto n = std::min(size,part.size - start);
-        result.push_back({part.memory,part.offset == extent::hole ? extent::hole : part.offset + start,n});
+        result.push_back({part.memory,part.offset == extent::hole ? extent::hole : part.offset + start,n,part.pin});
         size -= n;
         start = 0;
     }

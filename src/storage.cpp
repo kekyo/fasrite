@@ -1,4 +1,5 @@
 #include "storage.h"
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <fcntl.h>
@@ -8,6 +9,44 @@
 
 namespace fasrite {
 namespace fs = cardio::io_urings;
+
+// Each allocation owns [first,end). Publication only drops the old reference
+// after the replacing transaction is durable. Readers and snapshots also pin it.
+struct allocation {
+    std::weak_ptr<free_ranges> pool;
+    uint64_t first,end;
+    allocation(const std::shared_ptr<free_ranges>& ranges,uint64_t start,uint64_t limit)
+        : pool(ranges),first(start),end(limit) {}
+    ~allocation() {
+        auto ranges=pool.lock();
+        if (!ranges) return;
+        auto next=ranges->lower_bound(first);
+        if (next!=ranges->end() && next->first==end) {
+            end=next->second;
+            next=ranges->erase(next);
+        }
+        if (next!=ranges->begin() && std::prev(next)->second==first) std::prev(next)->second=end;
+        else ranges->emplace_hint(next,first,end);
+    }
+};
+
+void storage::restore_ranges() {
+    std::vector<extent*> used;
+    for (auto& [key,row]:rows)
+        for (auto& chunk:row.chunks)
+            if (chunk.offset!=extent::hole) used.push_back(&chunk);
+    std::sort(used.begin(),used.end(),[](auto a,auto b){return a->offset<b->offset;});
+    uint64_t cursor=0;
+    std::shared_ptr<allocation> group;
+    for (auto part:used) {
+        if (cursor<part->offset) available->emplace(cursor,part->offset);
+        if (part->offset>=cursor) group=std::make_shared<allocation>(available,part->offset,part->offset+part->size);
+        cursor=std::max(cursor,part->offset+part->size);
+        group->end=cursor;
+        part->pin=group;
+    }
+    if (cursor<tail) available->emplace(cursor,tail);
+}
 
 uint64_t crc64(string_view input, uint64_t previous) {
     static constexpr auto table = [] {
@@ -192,6 +231,7 @@ promise<void> storage::restore(string root, string service) {
     auto log = co_await load(io,directory + "metadata.journal");
     replay(snapshot, true);
     replay(log, false);
+    restore_ranges();
     co_await checkpoint();
 }
 
@@ -228,18 +268,28 @@ promise<void> storage::append(record& row, string_view bytes) {
         co_return;
     }
     // Reserve before suspension. Other requests can write disjoint offsets concurrently.
-    const auto start = tail;
-    tail += bytes.size();
-    if (!row.chunks.empty() && row.chunks.back().offset + row.chunks.back().size == start)
-        row.chunks.back().size += bytes.size();
-    else row.chunks.push_back({nullptr,start,bytes.size()});
-    auto pos = start;
     while (!bytes.empty()) {
-        auto n = co_await io.submit<size_t>([this,bytes,pos](io_uring_sqe* sqe) {
-            io_uring_prep_write(sqe, data, bytes.data(), std::min<size_t>(65536,bytes.size()), pos);
-        }, transferred);
-        pos += n;
-        bytes.remove_prefix(n);
+        uint64_t pos=tail, length=bytes.size();
+        if (!available->empty()) {
+            auto block=available->extract(available->begin());
+            pos=block.key();
+            length=std::min(length,block.mapped()-pos);
+            block.key()+=length;
+            if (block.key()<block.mapped()) available->insert(std::move(block));
+        } else tail+=length;
+        if (!row.chunks.empty() && row.chunks.back().pin && row.chunks.back().pin.unique()
+            && row.chunks.back().pin->end==pos && row.chunks.back().offset+row.chunks.back().size==pos) {
+            row.chunks.back().size+=length;
+            row.chunks.back().pin->end+=length;
+        } else row.chunks.push_back({nullptr,pos,length,std::make_shared<allocation>(available,pos,pos+length)});
+        while (length) {
+            auto n = co_await io.submit<size_t>([this,bytes,pos,length](io_uring_sqe* sqe) {
+                io_uring_prep_write(sqe, data, bytes.data(), std::min<uint64_t>(65536,length), pos);
+            }, transferred);
+            pos += n;
+            length -= n;
+            bytes.remove_prefix(n);
+        }
     }
 }
 

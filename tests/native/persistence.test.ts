@@ -65,3 +65,35 @@ test('memory mode does not retain data after process exit', async () => {
     await second.stop();
   }
 });
+test('file extents stay pinned until snapshot removal and can then be reused', async () => {
+  const root = await mkdtemp('build/reclaim-');
+  const server = await startServer('--location', root);
+  try {
+    const client = blobSdk.BlobServiceClient.fromConnectionString(
+      connectionString(server.port)
+    ).getContainerClient('reclaim');
+    await client.create();
+    const blob = client.getBlockBlobClient('file');
+    const bytes = 128 * 1024;
+    const write = async (byte: number) =>
+      blob.upload(Buffer.alloc(bytes, byte), bytes);
+    await write(1);
+    const snap = blob.withSnapshot((await blob.createSnapshot()).snapshot!);
+    await write(2);
+    await write(3);
+    expect((await snap.downloadToBuffer()).equals(Buffer.alloc(bytes, 1))).toBe(
+      true
+    );
+    await snap.delete();
+    for (let i = 4; i <= 9; i++) await write(i);
+    expect((await blob.downloadToBuffer()).equals(Buffer.alloc(bytes, 9))).toBe(
+      true
+    );
+    expect(
+      (await stat(root + '/blob/extents/00000001.dat')).size
+    ).toBeLessThanOrEqual(3 * bytes);
+  } finally {
+    await server.stop();
+    await rm(root, { recursive: true });
+  }
+});
