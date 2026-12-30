@@ -68,7 +68,7 @@ test('TLS with a local trust anchor and opt-in emulator OAuth validates token cl
     '--key',
     key,
     '--oauth',
-    'basic'
+    'BASIC'
   );
   try {
     const put = async (aud: string) => {
@@ -105,4 +105,23 @@ test('TLS with a local trust anchor and opt-in emulator OAuth validates token cl
     await server.stop();
     await rm(path, { recursive: true });
   }
+});
+
+test('unknown OAuth configuration refuses startup without disclosing the value', () => {
+  const argv =
+    process.env.FASRITE_WINE === '1'
+      ? ['wine', 'build/windows/fasrite.exe']
+      : ['build/fasrite'];
+  const level = 'unrecognized-private-setting';
+  let reason = '';
+  try {
+    execFileSync(argv[0], [...argv.slice(1), '--oauth', level], {
+      stdio: 'pipe',
+      timeout: 5000,
+    });
+  } catch (e) {
+    reason = String((e as { stderr: Buffer }).stderr);
+  }
+  expect(reason).toContain('Unknown OAuth level');
+  expect(reason).not.toContain(level);
 });

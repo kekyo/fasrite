@@ -3,6 +3,23 @@
 #include <variant>
 
 namespace fasrite {
+/// Written page intervals indexed by offset with exclusive ends.
+using page_intervals=std::map<uint64_t,uint64_t>;
+
+/// Select overlapping entries from disjoint ordered page ranges.
+/// @param ranges Written pages, keyed by start offset.
+/// @param start First byte to update.
+/// @param limit Exclusive end of the update.
+/// @return Half-open iterator range, empty at the insertion point in a gap.
+std::pair<page_intervals::const_iterator,page_intervals::const_iterator>
+affected_pages(const page_intervals& ranges,uint64_t start,uint64_t limit);
+
+/// Validate the body length of a Create Append Blob or Append Block request.
+/// @param length Request body size.
+/// @param create True for creation.
+/// @param loose Allow a non-empty creation request in loose mode.
+void validate_append_length(uint64_t length,bool create,bool loose);
+
 /// Select a range of immutable extents without copying the content.
 /// @param row Source record.
 /// @param start Logical offset.

@@ -7,6 +7,38 @@
 #endif
 
 namespace fasrite {
+/// Protocol response for an unexpected service failure.
+struct error_response {
+    int status; ///< HTTP status code.
+    string headers; ///< CRLF-terminated fields.
+    string body; ///< Optional error description.
+};
+
+/// Convert unexpected Queue errors without exposing diagnostic text.
+/// @param method HTTP method.
+/// @param id Service-generated request identifier.
+/// @param error Unexpected exception.
+/// @return Sanitized response.
+error_response queue_failure(string_view method,const string& id,const std::exception& error);
+
+/// Parse the emulator OAuth setting without exposing invalid input in diagnostics.
+/// @param level Command-line level.
+/// @return True for basic authentication. Throws for unknown settings.
+bool basic_oauth(string_view level);
+
+/// Canonicalize Blob SAS fields for both signing and request verification.
+/// @param account Storage account name.
+/// @param path Container and optional Blob path.
+/// @param fields Decoded SAS query fields.
+/// @param delegated Use a user delegation key.
+/// @return Canonical bytes for signing.
+string blob_sas_message(string_view account,string_view path,const properties& fields,bool delegated);
+
+/// Sign a canonical storage request.
+/// @param text Canonical bytes.
+/// @param key Binary signing key.
+/// @return Base64 signature.
+string signature(string_view text,string_view key);
 #ifdef _WIN32
 /// Convert epoch seconds to UTC using the Windows runtime.
 /// @param stamp Epoch time.

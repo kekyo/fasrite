@@ -65,3 +65,15 @@ test('official results require evidence of the selected native operation', () =>
     true
   );
 });
+
+test('a page or append case requires its own operation', () => {
+  expect(
+    verifiedTarget('blob/handlers/AppendBlobHandler', ['createAppend'], 111)
+  ).toBe(true);
+  expect(
+    verifiedTarget('blob/handlers/AppendBlobHandler', ['createAppend'], 161)
+  ).toBe(false);
+  expect(
+    verifiedTarget('blob/handlers/PageBlobRangesManager', ['pageRanges'], 6)
+  ).toBe(true);
+});

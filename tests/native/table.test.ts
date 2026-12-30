@@ -64,6 +64,23 @@ for (const mode of ['memory', 'file'])
         await expect(app.table.getEntity(pk, 'rollback')).rejects.toMatchObject(
           { statusCode: 404 }
         );
+        await expect(
+          app.table
+            .listEntities({ queryOptions: { filter: '("a" eq "a")' } })
+            .next()
+        ).rejects.toMatchObject({ statusCode: 400 });
+        for (const filter of ['true', 'false']) {
+          const first = await app.table
+            .listEntities({ queryOptions: { filter } })
+            .next();
+          expect(Boolean(first.done)).toBe(filter === 'false');
+        }
+        const reversed = [];
+        for await (const item of app.table.listEntities({
+          queryOptions: { filter: "'O''Brien' eq PartitionKey and 35 lt Age" },
+        }))
+          reversed.push(item.Age);
+        expect(reversed.sort()).toEqual([37, 40]);
         const pages = app.table
           .listEntities({
             queryOptions: {

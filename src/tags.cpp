@@ -117,6 +117,12 @@ static std::vector<comparison> parse(string_view condition,bool search) {
                    expected.find_first_not_of(alphabet)!=string_view::npos) {
             throw http_error{400,"InvalidHeaderValue"};
         }
+        // Each tag may have at most one lower and one upper bound.
+        for (const auto& prior:terms) {
+            if (prior.name!=name || prior.op=="<>" || op=="<>") continue;
+            if (prior.op=="=" || op=="=" || prior.op.front()==op.front())
+                throw http_error{400,search?"InvalidQueryParameterValue":"InvalidHeaderValue"};
+        }
         terms.push_back({string(name),string(op),string(expected)});
         if (condition.empty()) break;
         if (lower(condition.substr(0,3))!="and") throw http_error{400,"InvalidHeaderValue"};
@@ -125,6 +131,16 @@ static std::vector<comparison> parse(string_view condition,bool search) {
         if (condition.empty()) throw http_error{400,"InvalidHeaderValue"};
     }
     return terms;
+}
+
+string describe_tags(string_view text,bool search) {
+    static const properties names={{"=","eq"},{"<>","ne"},{">","gt"},{">=","gte"},{"<","lt"},{"<=","lte"}};
+    string result;
+    for (auto& [name,op,expected]:parse(text,search)) {
+        string item="("+name+" "+names.at(op)+" \""+expected+"\")";
+        result=result.empty()?item:"("+result+" and "+item+")";
+    }
+    return result;
 }
 
 static bool evaluate(const record& row,const std::vector<comparison>& terms,const string& container) {

@@ -4,6 +4,8 @@ import {
 } from '../tests/compatibility/adapter/account.ts';
 import { compare, populate, clients } from './suite.ts';
 import { samplesWithWarmup } from './measure.ts';
+import { createRequire } from 'node:module';
+import { Readable } from 'node:stream';
 
 const containerAt = (port: number) =>
   blobSdk.BlobServiceClient.fromConnectionString(connectionString(port), {
@@ -28,6 +30,40 @@ await compare('blob', async (port, bench) => {
       await client(id).upload(body, bytes);
     });
     await bench('GET', bytes, async (id) => download(id, bytes, false));
+    if (process.env.CHECKSUMS === '1') {
+      // Prepare both the signatures and the independent reference CRC outside
+      // the timed loop. Use the same SAS and HTTP client for the two samples.
+      const { getCRC64FromStream } = createRequire(import.meta.url)(
+        '../deps/azurite/dist/src/common/utils/utils.js'
+      );
+      const crc = Buffer.from(
+        await getCRC64FromStream(Readable.from([body]))
+      ).toString('base64');
+      const urls = await Promise.all(
+        Array.from({ length: clients }, (_, i) =>
+          client(i).generateSasUrl({
+            permissions: blobSdk.BlobSASPermissions.parse('w'),
+            expiresOn: new Date(Date.now() + 3600000),
+          })
+        )
+      );
+      for (const validate of [false, true]) {
+        const headers: Record<string, string> = {
+          'x-ms-blob-type': 'BlockBlob',
+        };
+        if (validate) headers['x-ms-content-crc64'] = crc;
+        await bench(
+          validate ? 'PUT with CRC64' : 'PUT without CRC64',
+          bytes,
+          async (id) => {
+            const res = await fetch(urls[id], { method: 'PUT', headers, body });
+            await res.arrayBuffer();
+            if (res.status !== 201)
+              throw Error('Unexpected PUT status ' + res.status);
+          }
+        );
+      }
+    }
   }
   await bench('HEAD', 0, async (id) => {
     await client(id).getProperties();

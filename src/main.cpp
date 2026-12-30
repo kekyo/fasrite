@@ -46,7 +46,7 @@ int main(int argc, char** argv) {
             else if (option == "--service" && i+1 < argc) service = argv[++i];
             else if (option == "--cert" && i+1 < argc) options.cert = argv[++i];
             else if (option == "--key" && i+1 < argc) options.key = argv[++i];
-            else if (option == "--oauth" && i+1 < argc && string_view(argv[++i])=="basic") options.oauth = true;
+            else if (option=="--oauth" && i+1 < argc) options.oauth=basic_oauth(argv[++i]);
             else if (option == "--location" && i+1 < argc) location = argv[++i];
             else if (option == "--port" && i + 1 < argc) {
                 specified_port=true;

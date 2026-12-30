@@ -35,19 +35,23 @@ string ordinal(string_view text) {
     return result;
 }
 
-string quoted_value(string_view& input) {
-    if (!input.starts_with('\'')) throw http_error{400,"InvalidInput"};
+static string read_quoted(string_view& input,char quote) {
+    if (!input.starts_with(quote)) throw http_error{400,"InvalidInput"};
     input.remove_prefix(1);
     string result;
     for (;;) {
-        auto end=input.find('\'');
+        auto end=input.find(quote);
         if (end==string_view::npos) throw http_error{400,"InvalidInput"};
         result+=input.substr(0,end);
         input.remove_prefix(end+1);
-        if (!input.starts_with('\'')) return result;
+        if (!input.starts_with(quote)) return result;
         input.remove_prefix(1);
-        result+='\'';
+        result+=quote;
     }
+}
+
+string quoted_value(string_view& input) {
+    return read_quoted(input,'\'');
 }
 
 using value=std::variant<std::monostate,bool,int64_t,double,string>;
@@ -131,91 +135,186 @@ static bool compare(const value& a,const string& op,const value& b) {
     return order<0;
 }
 
-class filter_parser {
-    string_view input;
-    int count=0;
-    void space() {
-        while (!input.empty() && (input.front()==' ' || input.front()=='\t')) input.remove_prefix(1);
+struct filter_token {
+    string_view kind;
+    string text;
+};
+
+static filter_token next_filter_token(string_view& input) {
+    while (!input.empty() && std::isspace(static_cast<unsigned char>(input.front()))) input.remove_prefix(1);
+    if (input.empty()) return {"end-of-query",{}};
+    if (input.front()=='(' || input.front()==')') {
+        char c=input.front();
+        input.remove_prefix(1);
+        return {c=='('?"open-paren":"close-paren",string(1,c)};
     }
-    bool consume(string_view text) {
-        space();
-        if (!input.starts_with(text)) return false;
-        if (text.size()>1 && input.size()>text.size() && std::isalnum(static_cast<unsigned char>(input[text.size()]))) return false;
-        input.remove_prefix(text.size());
+    if (input.front()=='\'' || input.front()=='"') return {"string",read_quoted(input,input.front())};
+    auto end=input.find_first_of(" \t\r\n()'\"");
+    string word(input.substr(0,end));
+    if (word.empty()) throw http_error{400,"InvalidInput"};
+    input.remove_prefix(word.size());
+    if (word=="and" || word=="or") return {"logic-operator",word};
+    if (word=="not") return {"unary-operator",word};
+    if (word=="lt" || word=="gt" || word=="le" || word=="ge" || word=="ne" || word=="eq")
+        return {"comparison-operator",word};
+    auto name=lower(word);
+    if (name=="true" || name=="false") return {"bool",name};
+    if (name=="null") return {"null",name};
+    if (input.starts_with('\'') || input.starts_with('"')) {
+        if (name=="x") name="binary";
+        if (name=="binary" || name=="guid" || name=="datetime") return {"type-hint",name};
+    }
+    if (word.find_first_of("0123456789+-.")==0) return {"number",word};
+    if (word.find_first_of("=<>!")!=string::npos) throw http_error{400,"InvalidInput"};
+    return {"identifier",std::move(word)};
+}
+
+std::vector<string> filter_tokens(string_view input) {
+    std::vector<string> result;
+    do { result.emplace_back(next_filter_token(input).kind); } while (result.back()!="end-of-query");
+    return result;
+}
+
+// The older storage model exposes strings without EDM annotations. Interpret
+// those values using the literal type in a comparison, never the field name.
+static value comparable_property(const entity& row,const string& key,const value& rhs) {
+    const auto hint=std::get_if<string>(&rhs);
+    if (hint && !hint->empty() && (*hint)[0]!='s' && !row.contains(key+"@odata.type")) {
+        auto it=row.find(key);
+        if (it!=row.end() && it->is_string()) {
+            const auto& s=it->get_ref<const string&>();
+            try {
+                switch (hint->front()) {
+                    case 'b': return "b"+unbase64(s);
+                    case 'g':
+                        if (s.empty()) return {};
+                        return "g"+lower(s.size()==36?s:unbase64(s));
+                    case 'd': return date_key(s);
+                }
+            } catch (const http_error&) {return {};}
+        }
+    }
+    return property(row,key);
+}
+
+class filter_parser {
+    string_view rest;
+    filter_token current;
+    int count=0;
+    // Only callers asking for a diagnostic tree pay for its construction.
+    string* tree;
+    filter_token take() {
+        auto t=std::move(current);
+        current=next_filter_token(rest);
+        return t;
+    }
+    bool eat(string_view kind,string_view text={}) {
+        if (current.kind!=kind || (!text.empty() && current.text!=text)) return false;
+        take();
         return true;
     }
-    string token() {
-        space();
-        auto end=input.find_first_of(" \t()'");
-        if (end==string_view::npos) end=input.size();
-        if (!end) throw http_error{400,"InvalidInput"};
-        string result(input.substr(0,end));
-        input.remove_prefix(end);
-        return result;
-    }
     value literal() {
-        space();
-        if (input.starts_with('\'')) return "s"+ordinal(quoted_value(input));
-        auto word=token();
-        if (lower(word)=="true" || lower(word)=="false") return lower(word)=="true";
-        if (word=="null") return {};
-        if (word=="datetime") return date_key(quoted_value(input));
-        if (word=="guid") return "g"+lower(quoted_value(input));
-        if (word=="X" || word=="binary") {
-            auto hex=quoted_value(input);
-            if (hex.size()%2) throw http_error{400,"InvalidInput"};
-            string data="b";
-            for (size_t i=0;i<hex.size();i+=2) {
-                unsigned byte;
-                auto p=hex.data()+i;
-                auto [end,ec]=std::from_chars(p,p+2,byte,16);
-                if (ec!=std::errc{} || end!=p+2) throw http_error{400,"InvalidInput"};
-                data+=static_cast<char>(byte);
+        auto [kind,word]=take();
+        if (kind=="string") {
+            if (tree) {
+                *tree='"';
+                for (char c:word) {
+                    if (c=='"' || c=='\\') *tree+='\\';
+                    *tree+=c;
+                }
+                *tree+='"';
             }
-            return data;
+            return "s"+ordinal(word);
         }
-        if (word.ends_with('L') || word.ends_with('l')) word.pop_back();
-        return numeric_value(word,word.find_first_of(".eE")!=string::npos);
+        if (tree) *tree=word;
+        if (kind=="bool") return word=="true";
+        if (kind=="null") return {};
+        if (kind=="number") {
+            if (word.ends_with('L') || word.ends_with('l')) {
+                word.pop_back();
+                if (tree) *tree="(BigNumber "+word+")";
+            }
+            return numeric_value(word,word.find_first_of(".eE")!=string::npos);
+        }
+        if (kind!="type-hint" || current.kind!="string") throw http_error{400,"InvalidInput"};
+        auto text=take().text;
+        if (tree) *tree="("+word+" "+text+")";
+        if (word=="datetime") return date_key(text);
+        if (word=="guid") return "g"+lower(text);
+        if (text.size()%2) throw http_error{400,"InvalidInput"};
+        string data="b";
+        for (size_t i=0;i<text.size();i+=2) {
+            unsigned byte;
+            auto p=text.data()+i;
+            auto [end,ec]=std::from_chars(p,p+2,byte,16);
+            if (ec!=std::errc{} || end!=p+2) throw http_error{400,"InvalidInput"};
+            data+=static_cast<char>(byte);
+        }
+        return data;
+    }
+    void combine(const string& op,const string& left) {
+        if (tree) *tree="("+op+" "+left+" "+*tree+")";
     }
     predicate term() {
         if (++count>128) throw http_error{400,"InvalidInput"};
-        if (consume("(")) {
-            auto expr=disjunction();
-            if (!consume(")")) throw http_error{400,"InvalidInput"};
+        if (eat("open-paren")) {
+            auto expr=expression();
+            if (!eat("close-paren")) throw http_error{400,"InvalidInput"};
             return expr;
         }
-        if (consume("not")) {
+        if (eat("unary-operator")) {
             auto p=term();
-            return {[test=std::move(p.matches)](const entity& e){return !test(e);},{}};
+            if (tree) *tree="(not "+*tree+")";
+            return {[test=std::move(p.matches)](const entity& e){return !test(e);},{},p.constant};
         }
-        auto key=token();
-        if (lower(key)=="true" || lower(key)=="false")
-            return {[result=lower(key)=="true"](const entity&){return result;},{}};
-        auto op=token();
-        if (op!="lt" && op!="gt" && op!="le" && op!="ge" && op!="ne" && op!="eq") throw http_error{400,"InvalidInput"};
-        auto rhs=literal();
-        std::optional<string> pk;
-        if (key=="PartitionKey" && op=="eq" && std::holds_alternative<string>(rhs) && std::get<string>(rhs).starts_with('s'))
-            pk=std::get<string>(rhs).substr(1);
-        std::optional<string> first;
-        if (key=="RowKey" && (op=="eq" || op=="ge" || op=="gt") && std::holds_alternative<string>(rhs) && std::get<string>(rhs).starts_with('s'))
-            first=std::get<string>(rhs).substr(1);
-        return {[key,op,rhs](const entity& e){return compare(property(e,key),op,rhs);},pk,first};
+        bool reversed=current.kind!="identifier";
+        value rhs;
+        string key;
+        if (reversed) {
+            rhs=literal();
+            if (current.kind!="comparison-operator" && std::holds_alternative<bool>(rhs))
+                return {[b=std::get<bool>(rhs)](const entity&){return b;},{},true};
+        } else {
+            key=take().text;
+            if (tree) *tree="(id "+key+")";
+        }
+        if (current.kind!="comparison-operator") throw http_error{400,"InvalidInput"};
+        auto op=take().text;
+        auto left=tree?std::move(*tree):string{};
+        if (!reversed) rhs=literal();
+        else if (current.kind=="identifier") {
+            key=take().text;
+            if (tree) *tree="(id "+key+")";
+        } else {
+            auto other=literal();
+            combine(op,left);
+            return {[b=compare(rhs,op,other)](const entity&){return b;},{},true};
+        }
+        combine(op,left);
+        if (reversed && (op[0]=='g' || op[0]=='l')) op[0]=op[0]=='g'?'l':'g';
+        std::optional<string> pk,first;
+        if (auto s=std::get_if<string>(&rhs);s && s->starts_with('s')) {
+            if (key=="PartitionKey" && op=="eq") pk=s->substr(1);
+            if (key=="RowKey" && (op=="eq" || op=="ge" || op=="gt")) first=s->substr(1);
+        }
+        return {[key,op,rhs](const entity& e){return compare(comparable_property(e,key,rhs),op,rhs);},pk,false,first};
     }
-    predicate conjunction() {
+    predicate expression(bool conjunction=false) {
         auto result=term();
-        while (consume("and")) {
-            auto next=term();
+        while (eat("logic-operator","and")) {
+            auto left=tree?std::move(*tree):string{};
+            auto next=expression(true);
+            result.constant=result.constant && next.constant;
+            combine("and",left);
             if (next.partition) result.partition=next.partition;
             if (next.first_row) result.first_row=std::max(result.first_row,next.first_row);
             result.matches=[a=std::move(result.matches),b=std::move(next.matches)](const entity& e){return a(e)&&b(e);};
         }
-        return result;
-    }
-    predicate disjunction() {
-        auto result=conjunction();
-        while (consume("or")) {
-            auto next=conjunction();
+        while (!conjunction && eat("logic-operator","or")) {
+            auto left=tree?std::move(*tree):string{};
+            auto next=expression(true);
+            result.constant=result.constant && next.constant;
+            combine("or",left);
             result.partition.reset();
             result.first_row.reset();
             result.matches=[a=std::move(result.matches),b=std::move(next.matches)](const entity& e){return a(e)||b(e);};
@@ -223,17 +322,16 @@ class filter_parser {
         return result;
     }
 public:
-    explicit filter_parser(string_view text):input(text) {}
+    filter_parser(string_view text,string* trace):rest(text),current(next_filter_token(rest)),tree(trace) {}
     predicate parse() {
-        if (input.empty()) return {[](const entity&){return true;},{}};
-        auto result=disjunction();
-        space();
-        if (!input.empty()) throw http_error{400,"InvalidInput"};
+        if (current.kind=="end-of-query") return {[](const entity&){return true;},{}};
+        auto result=expression();
+        if (current.kind!="end-of-query") throw http_error{400,"InvalidInput"};
         return result;
     }
 };
 
-predicate compile_filter(string_view filter) {
-    return filter_parser(filter).parse();
+predicate compile_filter(string_view filter,string* tree) {
+    return filter_parser(filter,tree).parse();
 }
 } // namespace fasrite

@@ -29,4 +29,9 @@ bool tags_match(const record& row,string_view condition);
 /// @param query Decoded query parameters.
 /// @return Filter Blobs response XML.
 string find_tags(const storage& store,const string& container,const properties& query);
+/// Describe a parsed tag condition for diagnostics.
+/// @param text Original condition.
+/// @param search True for a tag search rather than a conditional header.
+/// @return Parenthesized expression.
+string describe_tags(string_view text,bool search);
 } // namespace fasrite

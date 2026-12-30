@@ -350,3 +350,190 @@ const tableAdapters = () => {
 };
 if (process.env.FASRITE_NATIVE_SUITE?.startsWith('table/unit/'))
   tableAdapters();
+
+if (process.env.FASRITE_NATIVE_SUITE === 'blob/handlers/AppendBlobHandler') {
+  const m = load('./dist/src/blob/handlers/AppendBlobHandler.js');
+  m.default = new Proxy(m.default, {
+    construct: (_target, [, , , loose]) => ({
+      create: async (length: number) =>
+        invoke('createAppend', { length, loose }),
+      appendBlock: async (
+        stream: AsyncIterable<Buffer>,
+        length: number,
+        _options: object,
+        ctx: { request: { getHeader: (name: string) => string | undefined } }
+      ) =>
+        invoke('appendBlock', {
+          length,
+          chunks: await readChunks(stream),
+          md5: ctx.request.getHeader('content-md5') ?? undefined,
+        }),
+    }),
+  });
+}
+if (
+  process.env.FASRITE_NATIVE_SUITE === 'blob/handlers/PageBlobRangesManager'
+) {
+  const m = load('./dist/src/blob/handlers/PageBlobRangesManager.js');
+  m.default.prototype.selectImpactedRanges = (
+    ranges: object[],
+    start: number,
+    end: number
+  ) => {
+    const [first, last] = invoke('pageRanges', { ranges, start, end });
+    return [first ?? Infinity, last];
+  };
+}
+
+const nativeSuite = process.env.FASRITE_NATIVE_SUITE;
+if (nativeSuite?.endsWith('TokenAuthenticator.unit')) {
+  const [service, , file] = nativeSuite.split('/');
+  const m = load(
+    './dist/src/' + service + '/authentication/' + file.split('.')[0] + '.js'
+  );
+  m.default = new Proxy(m.default, {
+    construct: (_target, [, level, logger]) => ({
+      validate: async () => {
+        const result = invoke('oauthLevel', { level });
+        if (!result.warning)
+          throw Error(
+            'Valid OAuth levels require the HTTP authentication fixture'
+          );
+        logger.warn(result.warning);
+        return undefined;
+      },
+    }),
+  });
+}
+
+if (nativeSuite === 'blob/unit/blobSASSignatureValues.unit') {
+  const m = load('./dist/src/blob/authentication/IBlobSASSignatureValues.js');
+  const sign =
+    (op: string) =>
+    (
+      values: Record<string, string | Date | { start: string; end?: string }>,
+      sr: string,
+      account: string,
+      key: Buffer
+    ) => {
+      const fields: Record<string, string> = { sr };
+      const names: Record<string, string> = {
+        version: 'sv',
+        permissions: 'sp',
+        startTime: 'st',
+        expiryTime: 'se',
+        identifier: 'si',
+        signedObjectId: 'skoid',
+        signedTenantId: 'sktid',
+        signedStartsOn: 'skt',
+        signedExpiresOn: 'ske',
+        signedService: 'sks',
+        signedVersion: 'skv',
+        delegatedUserTenantId: 'skdutid',
+        delegatedUserObjectId: 'sduoid',
+        ipRange: 'sip',
+        protocol: 'spr',
+        encryptionScope: 'ses',
+        cacheControl: 'rscc',
+        contentDisposition: 'rscd',
+        contentEncoding: 'rsce',
+        contentLanguage: 'rscl',
+        contentType: 'rsct',
+        snapshotTime: 'snapshot',
+      };
+      for (const [key, name] of Object.entries(names)) {
+        const v = values[key];
+        if (v !== undefined)
+          fields[name] =
+            v instanceof Date
+              ? v.toISOString().replace(/\.\d{3}Z$/, 'Z')
+              : typeof v === 'string'
+                ? v
+                : [v.start, v.end].filter(Boolean).join('-');
+      }
+      const path = [values.containerName, values.blobName]
+        .filter(Boolean)
+        .join('/');
+      return invoke(op, { fields, path, account, key: key.toString('base64') });
+    };
+  m.generateBlobSASSignature = sign('serviceSas');
+  m.generateBlobSASSignatureWithUDK = sign('delegationSas');
+}
+
+if (nativeSuite === 'blob/unit/query.parser.unit') {
+  const m = load('./dist/src/blob/persistence/QueryInterpreter/QueryParser.js');
+  m.default = (_ctx: unknown, query: string, header?: string) => {
+    const text = invoke('tagQuery', { query, header });
+    return { toString: () => text };
+  };
+}
+if (nativeSuite?.startsWith('table/unit/query.')) {
+  const module = (file: string) =>
+    load('./dist/src/table/persistence/QueryInterpreter/' + file + '.js');
+  if (nativeSuite.endsWith('lexer.unit')) {
+    const m = module('QueryLexer');
+    m.QueryLexer = new Proxy(m.QueryLexer, {
+      construct: (_target, [query]) => {
+        const tokens = invoke('filterTokens', { query });
+        let i = 0;
+        return {
+          next: () => (i < tokens.length ? { kind: tokens[i++] } : undefined),
+        };
+      },
+    });
+  } else if (nativeSuite.endsWith('parser.unit')) {
+    module('QueryParser').default = (query: string) => {
+      const text = invoke('filterTree', { query });
+      return { toString: () => text };
+    };
+  } else {
+    // The C++ evaluator compiles the original text, including its type hints.
+    module('QueryParser').default = (query: string) => query;
+    module('QueryInterpreter').default = (
+      ctx: {
+        table?: string;
+        properties?: object;
+        PartitionKey?: string;
+        RowKey?: string;
+      },
+      query: string
+    ) =>
+      invoke('filterMatch', {
+        query,
+        row: ctx.table
+          ? { TableName: ctx.table }
+          : {
+              ...ctx.properties,
+              PartitionKey: ctx.PartitionKey,
+              RowKey: ctx.RowKey,
+            },
+      });
+  }
+}
+
+if (nativeSuite === 'queue/unit/error.middleware') {
+  load('./dist/src/queue/generated/middleware/error.middleware.js').default = (
+    ctx: { contextID: string },
+    error: Error,
+    req: { getMethod(): string },
+    res: {
+      setStatusCode(code: number): void;
+      setHeader(k: string, v: string): void;
+      getBodyStream(): NodeJS.WritableStream;
+    },
+    next: () => void
+  ) => {
+    const result = invoke('queueError', {
+      id: ctx.contextID,
+      method: req.getMethod(),
+      message: error.message,
+    });
+    res.setStatusCode(result.status);
+    for (const line of result.headers.trimEnd().split('\r\n')) {
+      const colon = line.indexOf(':');
+      res.setHeader(line.slice(0, colon), line.slice(colon + 1).trim());
+    }
+    if (result.body) res.getBodyStream().write(result.body);
+    next();
+  };
+}

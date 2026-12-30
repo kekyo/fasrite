@@ -19,13 +19,20 @@ string quoted_value(string_view& input);
 struct predicate {
     std::function<bool(const entity&)> matches; ///< Expression evaluator.
     std::optional<string> partition; ///< Known partition equality, when safe to restrict the search.
+    bool constant=false; ///< Non-empty expression with no property references.
     std::optional<string> first_row{}; ///< Inclusive lower bound within a known partition.
 };
 
 /// Compile the supported logical expressions and typed comparisons.
 /// @param filter OData filter query.
+/// @param tree Optional destination for the canonical expression tree.
 /// @return Executable predicate.
-predicate compile_filter(string_view filter);
+predicate compile_filter(string_view filter,string* tree=nullptr);
+
+/// Tokenize an OData expression using the production lexer.
+/// @param input Complete expression.
+/// @return Ordered token kinds including the end marker.
+std::vector<string> filter_tokens(string_view input);
 
 /// Parse an Edm.Int64 without losing precision through a floating point value.
 /// @param input Signed decimal text.

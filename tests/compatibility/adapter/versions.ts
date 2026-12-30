@@ -157,6 +157,19 @@ const versionStore = (database: string) => {
           }
         return model(result);
       });
+  type Location = { account: string; container: string; blob: string };
+  const copy =
+    (synchronous: boolean) => (ctx: Context, src: Location, dest: Location) =>
+      request(ctx, dest.account, dest.container, async (client) => {
+        if (src.account !== dest.account)
+          throw Error('Cross-account metadata copy');
+        const url = service
+          .getContainerClient(src.container)
+          .getBlobClient(src.blob).url;
+        const blob = client.getBlobClient(dest.blob);
+        if (synchronous) return await blob.syncCopyFromURL(url);
+        return await (await blob.beginCopyFromURL(url)).pollUntilDone();
+      });
   return {
     init,
     close,
@@ -192,6 +205,36 @@ const versionStore = (database: string) => {
           .getBlockBlobClient(b.name)
           .upload(Buffer.alloc(contentLength), contentLength, options);
       }),
+    // These metadata fixtures supply only extent sizes. Allocate the indicated
+    // data and let the service choose its own extents and version transitions.
+    appendBlock: (
+      ctx: Context,
+      b: {
+        accountName: string;
+        containerName: string;
+        blobName: string;
+        size: number;
+      }
+    ) =>
+      request(ctx, b.accountName, b.containerName, (client) =>
+        client
+          .getAppendBlobClient(b.blobName)
+          .appendBlock(Buffer.alloc(b.size), b.size)
+      ),
+    uploadPages: (
+      ctx: Context,
+      b: Model,
+      first: number,
+      last: number,
+      extent: { count: number }
+    ) =>
+      request(ctx, b.accountName, b.containerName, (client) =>
+        client
+          .getPageBlobClient(b.name)
+          .uploadPages(Buffer.alloc(extent.count), first, last - first + 1)
+      ),
+    startCopyFromURL: copy(false),
+    copyFromURL: copy(true),
     downloadBlob: read(true),
     getBlobProperties: read(false),
     checkBlobExist: read(false),

@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { startReference } from './reference.ts';
 import { startServer } from '../server.ts';
 import {
+  account,
   blobSdk,
   connectionString,
   queues,
@@ -120,5 +121,167 @@ test('Table query, typed values and failed change sets match the reference', asy
     }))
       data.push([item.rowKey, item.Amount, item.valid, item.Name]);
     return [failure, data];
+  });
+});
+
+test('operation-specific transactional checksum headers match Azurite', async () => {
+  await compare('blob', async (port) => {
+    const container = blobSdk.BlobServiceClient.fromConnectionString(
+      connectionString(port),
+      { retryOptions: { maxTries: 1 } }
+    ).getContainerClient('digests');
+    await container.create();
+    const block = container.getBlockBlobClient('block');
+    const data = '123456789';
+    const md5 = Buffer.from('JfnnlDI7RTiF9RgfG2JNCw==', 'base64');
+    const checks = (reply: {
+      _response: { headers: { get(name: string): string | undefined } };
+    }) =>
+      ['content-md5', 'x-ms-content-crc64'].map((name) =>
+        reply._response.headers.get(name)
+      );
+    const append = container.getAppendBlobClient('append');
+    const page = container.getPageBlobClient('page');
+    await append.create();
+    await page.create(512);
+    return [
+      checks(await block.upload('', 0)),
+      checks(await block.upload(data, 9)),
+      checks(await block.getProperties()),
+      checks(await block.stageBlock('MQ==', data, 9)),
+      checks(
+        await block.stageBlock('Mg==', data, 9, {
+          transactionalContentMD5: md5,
+        })
+      ),
+      checks(await append.appendBlock(data, 9)),
+      checks(
+        await append.appendBlock(data, 9, { transactionalContentMD5: md5 })
+      ),
+      checks(await page.uploadPages(Buffer.alloc(512), 0, 512)),
+      checks(await page.clearPages(0, 512)),
+      (await block.downloadToBuffer()).toString(),
+    ];
+  });
+});
+
+test('Put Blob From URL checks all digest shapes but compares the highest priority MD5', async () => {
+  await compare('blob', async (port) => {
+    const c = blobSdk.BlobServiceClient.fromConnectionString(
+      connectionString(port)
+    ).getContainerClient('copydigests');
+    await c.create();
+    const source = c.getBlockBlobClient('source');
+    const target = c.getBlockBlobClient('target');
+    await source.upload('123456789', 9);
+    const expiresOn = new Date(Date.now() + 60000);
+    const from = await source.generateSasUrl({
+      permissions: blobSdk.BlobSASPermissions.parse('r'),
+      expiresOn,
+    });
+    const to = await target.generateSasUrl({
+      permissions: blobSdk.BlobSASPermissions.parse('cw'),
+      expiresOn,
+    });
+    const md5 = 'JfnnlDI7RTiF9RgfG2JNCw==';
+    const other = 'AAAAAAAAAAAAAAAAAAAAAA==';
+    const put = async (headers: Record<string, string>, block = false) => {
+      const response = await fetch(
+        block ? to + '&comp=block&blockid=MQ%3D%3D' : to,
+        {
+          method: 'PUT',
+          headers: {
+            'x-ms-version': '2023-11-03',
+            ...(block ? {} : { 'x-ms-blob-type': 'BlockBlob' }),
+            'x-ms-copy-source': from,
+            ...headers,
+          },
+        }
+      );
+      await response.arrayBuffer();
+      return [
+        response.status,
+        response.headers.get('x-ms-error-code'),
+        response.headers.get('content-md5'),
+        response.headers.get('x-ms-content-crc64'),
+      ];
+    };
+    return [
+      await put({}),
+      await put({ 'x-ms-source-content-md5': md5, 'content-md5': other }),
+      await put({ 'x-ms-source-content-md5': other, 'content-md5': md5 }),
+      await put({ 'x-ms-source-content-md5': md5, 'content-md5': 'YQ==' }),
+      await put({ 'x-ms-blob-content-md5': md5, 'content-md5': 'YQ==' }),
+      await put({ 'x-ms-content-crc64': 'AAAAAAAAAAAA' }),
+      await put({ 'x-ms-source-content-crc64': 'AAAAAAAAAAA=' }),
+      await put({ 'content-md5': other }, true),
+      await put({ 'x-ms-source-content-md5': md5 }, true),
+      await put({ 'x-ms-source-content-crc64': 'AAAAAAAAAAAA' }, true),
+      await put({
+        'x-ms-copy-source': from.replace('/source?', '/missing?'),
+        'x-ms-source-content-md5': 'YQ==',
+      }),
+      (await target.downloadToBuffer()).toString(),
+    ];
+  });
+});
+
+test('flat listing exposes staged blocks on request and decodes plus as space with a container SAS', async () => {
+  await compare('blob', async (port) => {
+    const c = blobSdk.BlobServiceClient.fromConnectionString(
+      connectionString(port)
+    ).getContainerClient('staged');
+    await c.create();
+    await c.getBlockBlobClient('staged').stageBlock('MQ==', 'abc', 3);
+    const listed = [];
+    for (const includeUncommitedBlobs of [false, true]) {
+      const names = [];
+      for await (const b of c.listBlobsFlat({ includeUncommitedBlobs }))
+        names.push(b.name);
+      listed.push(names);
+    }
+    await c.getBlockBlobClient('block blob/a').upload('', 0);
+    await c.getBlockBlobClient('block+blob/b').upload('', 0);
+    // A SAS lets us supply the original query bytes without SDK normalization.
+    const sas = await c.generateSasUrl({
+      permissions: blobSdk.ContainerSASPermissions.parse('l'),
+      expiresOn: new Date(Date.now() + 60000),
+    });
+    const response = await fetch(
+      sas + '&restype=container&comp=list&prefix=block+blob'
+    );
+    const body = await response.text();
+    const result = {
+      listed,
+      status: response.status,
+      names: Array.from(body.matchAll(/<Name>(.*?)<\/Name>/g), (m) => m[1]),
+    };
+    expect(result).toEqual({
+      listed: [[], ['staged']],
+      status: 200,
+      names: ['block blob/a'],
+    });
+    return result;
+  });
+});
+
+test('Table rejects bearer credentials over plain HTTP without SDK transport checks', async () => {
+  await compare('table', async (port) => {
+    const response = await fetch(
+      'http://127.0.0.1:' + port + '/' + account + '/Tables',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer emulator',
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'x-ms-version': '2019-02-02',
+        },
+        body: JSON.stringify({ TableName: 'PlainHTTP' }),
+      }
+    );
+    await response.arrayBuffer();
+    expect(response.status).toBe(403);
+    return response.status;
   });
 });

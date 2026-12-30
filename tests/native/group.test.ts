@@ -24,7 +24,7 @@ for (const policy of ['strict', 'group']) {
       try {
         const origin = container(server.port);
         await origin.create();
-        const items = Array.from({ length: 32 }, (_, i) => 'id-' + i);
+        const items = Array.from({ length: 96 }, (_, i) => 'id-' + i);
         const counters = async () =>
           (
             await fetch(
@@ -40,6 +40,9 @@ for (const policy of ['strict', 'group']) {
         );
         const stats = await counters();
         expect(stats.transactions.calls).toBe(items.length);
+        expect(stats.commitBuild.calls).toBe(stats.journalSync.calls);
+        expect(stats.commitBuild.bytes).toBe(stats.metadataWrite.bytes);
+        expect(stats.commitBuild.maxNs).toBeGreaterThan(0);
         if (policy === 'strict')
           expect(stats.journalSync.calls).toBe(items.length);
         else if (process.env.FASRITE_WINE !== '1')

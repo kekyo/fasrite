@@ -71,6 +71,17 @@ for (const suite of inventory) {
   if (!all && selection !== file && selection !== name) continue;
   const native =
     [
+      'blob/handlers/AppendBlobHandler',
+      'blob/handlers/PageBlobRangesManager',
+      'blob/unit/blobSASSignatureValues.unit',
+      'blob/unit/BlobTokenAuthenticator.unit',
+      'queue/unit/QueueTokenAuthenticator.unit',
+      'table/unit/TableTokenAuthenticator.unit',
+      'blob/unit/query.parser.unit',
+      'table/unit/query.interpreter.unit',
+      'table/unit/query.lexer.unit',
+      'table/unit/query.parser.unit',
+      'queue/unit/error.middleware',
       'blob/conditions',
       'blob/utils',
       'blob/memoryStore.unit',
@@ -81,7 +92,9 @@ for (const suite of inventory) {
   const stateful =
     name === 'blob/versioning.lokidb'
       ? 'versions'
-      : name === 'blob/startupErrorRecovery'
+      : ['blob/startupErrorRecovery', 'queue/startupErrorRecovery'].includes(
+            name
+          )
         ? 'restart'
         : undefined;
   const restart = name === 'blob/upgradeRegression' && mode === 'file';

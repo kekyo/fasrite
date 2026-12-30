@@ -223,6 +223,21 @@ string request_account(const http_request& req) {
     return name;
 }
 
+static string service_headers(string_view service,const string& id) {
+    return "Date: " + http_date() + "\r\nx-ms-version: " + (service=="blob"?"2026-10-06":"2026-06-06") + "\r\nx-ms-request-id: " + id + "\r\n";
+}
+
+error_response queue_failure(string_view method,const string& id,const std::exception&) {
+    // Unexpected errors can contain private file paths. Keep diagnostics off the wire.
+    error_response result{500,service_headers("queue",id)+"x-ms-error-code: InternalError\r\n",{}};
+    if (method!="HEAD") {
+        result.headers+="Content-Type: application/xml\r\n";
+        result.body="<Error><Code>InternalError</Code><Message>The server encountered an internal error.\nRequestId:"
+            +xml(id)+"\nTime:"+iso_date()+"</Message></Error>";
+    }
+    return result;
+}
+
 context::context(const http_request& request,string_view service) : req(request), account(request_account(request)), id(identifier()) {
     if (!accounts().contains(account)) throw http_error{404,"ResourceNotFound"};
     string_view target(req.target);
@@ -257,12 +272,12 @@ context::context(const http_request& request,string_view service) : req(request)
             target.remove_prefix(end+1);
         }
     }
-    common = "Date: " + http_date() + "\r\nx-ms-version: " + (service=="blob"?"2026-10-06":"2026-06-06") + "\r\nx-ms-request-id: " + id + "\r\n";
+    common=service_headers(service,id);
     auto client = req.get("x-ms-client-request-id");
     if (!client.empty()) common += "x-ms-client-request-id: " + string(client) + "\r\n";
 }
 
-static string signature(string_view text,string_view key) {
+string signature(string_view text,string_view key) {
     unsigned char mac[32];
     size_t n = 0;
     if (!EVP_Q_mac(nullptr, "HMAC", nullptr, "SHA256", nullptr, key.data(), key.size(),
@@ -317,6 +332,31 @@ static bool permitted_ip(string_view spec) {
     return parse(spec.substr(0,sep))<=0x7f000001 && parse(spec.substr(sep+1))>=0x7f000001;
 }
 
+bool basic_oauth(string_view level) {
+    if (lower(level)!="basic") throw std::invalid_argument("Unknown OAuth level");
+    return true;
+}
+
+string blob_sas_message(string_view account,string_view path,const properties& q,bool delegated) {
+    auto query=[&](string_view name){return get(q,name);};
+    if ((delegated || query("si").empty()) && (query("sp").empty() || query("se").empty()))
+        throw http_error{403,"AuthenticationFailed","Must provide 'permissions' and 'expiryTime'"};
+    auto resource=query("sr"),version=query("sv");
+    if (resource=="c") path=path.substr(0,path.find('/'));
+    string message=query("sp")+"\n"+query("st")+"\n"+query("se")+"\n/blob/"+string(account)+"/"+string(path);
+    if (delegated) {
+        for (auto name: {"skoid","sktid","skt","ske","sks","skv"}) message+="\n"+query(name);
+        if (version>="2020-02-10") for (auto name: {"saoid","suoid","scid"}) message+="\n"+query(name);
+        if (version>="2025-07-05") for (auto name: {"skdutid","sduoid"}) message+="\n"+query(name);
+    } else message+="\n"+query("si");
+    for (auto name: {"sip","spr","sv"}) message+="\n"+query(name);
+    if (version>="2018-11-09") message+="\n"+resource+"\n"+query(resource=="bv"?"versionid":"snapshot");
+    if (version>="2020-12-06") message+="\n"+query("ses");
+    if (delegated && version>="2026-04-06") message+="\n\n";
+    for (auto name: {"rscc","rscd","rsce","rscl","rsct"}) message+="\n"+query(name);
+    return message;
+}
+
 static void check_sas(const context& ctx,string_view service,const storage& store) {
     const auto& account=ctx.account;
     const auto& q=ctx.query;
@@ -363,23 +403,14 @@ static void check_sas(const context& ctx,string_view service,const storage& stor
         if (ctx.path.empty() || (resource!="c" && (kind=="container" || ctx.path.find('/')==string::npos)) ||
             (resource=="bs" && !q.contains("snapshot")) || (resource=="bv" && !q.contains("versionid")))
             throw http_error{403,"AuthorizationResourceTypeMismatch"};
-        auto path=resource=="c"?ctx.path.substr(0,ctx.path.find('/')):ctx.path;
-        message=permissions+"\n"+query("st")+"\n"+query("se")+"\n/blob/"+string(account)+"/"+path;
         if (delegated) {
             const auto now=std::time(nullptr);
             if (now<sas_date(query("skt")) || now>=sas_date(query("ske"))) throw http_error{403,"AuthenticationFailed"};
             string fields=query("skoid");
             for (auto name: {"sktid","skt","ske","sks","skv"}) fields+="\n"+query(name);
             key=unbase64(delegation_key(fields));
-            message+="\n"+fields;
-            if (version>="2020-02-10") for (auto name: {"saoid","suoid","scid"}) message+="\n"+query(name);
-            if (version>="2025-07-05") for (auto name: {"skdutid","sduoid"}) message+="\n"+query(name);
-        } else message+="\n"+query("si");
-        for (auto name: {"sip","spr","sv"}) message+="\n"+query(name);
-        if (version>="2018-11-09") message+="\n"+resource+"\n"+query(resource=="bv"?"versionid":"snapshot");
-        if (version>="2020-12-06") message+="\n"+query("ses");
-        if (delegated && version>="2026-04-06") message+="\n\n";
-        for (auto name: {"rscc","rscd","rsce","rscl","rsct"}) message+="\n"+query(name);
+        }
+        message=blob_sas_message(account,ctx.path,q,delegated);
     }
     if (!(delegated?matches_signature(query("sig"),signature(message,key)):signed_by(account,message,query("sig"))))
         throw http_error{403,"AuthenticationFailed"};
@@ -604,6 +635,7 @@ handler azure_service(storage& store,std::function<promise<void>(const context&,
                                               response_writer& out) -> promise<void> {
         std::optional<context> parsed;
         http_error failure{};
+        std::optional<error_response> internal;
         try {
             auto& ctx=parsed.emplace(req,service);
             auto version=req.get("x-ms-version");
@@ -622,6 +654,13 @@ handler azure_service(storage& store,std::function<promise<void>(const context&,
             co_return;
         } catch (const http_error& error) {
             failure = error;
+        } catch (const std::exception& error) {
+            if (service!="queue" || !parsed) throw;
+            internal.emplace(queue_failure(req.method,parsed->id,error));
+        }
+        if (internal) {
+            co_await out.reply(internal->status,internal->body,internal->headers);
+            co_return;
         }
         if (!parsed) {
             auto body="<Error><Code>"+failure.code+"</Code><Message>"+failure.code+"</Message></Error>";
