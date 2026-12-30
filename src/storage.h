@@ -17,6 +17,7 @@ namespace fasrite {
 using properties = std::map<string, string, std::less<>>;
 struct allocation;
 struct table_value;
+namespace metrics { struct download; }
 using free_ranges = std::map<uint64_t,uint64_t>;
 
 /// One immutable slice of a payload.
@@ -42,9 +43,14 @@ class extent_list {
         std::shared_ptr<leaf> data;
     };
     struct layout {
-        std::vector<segment> segments;
+        // An append can change the tail without copying the completed pages.
+        std::shared_ptr<std::vector<segment>> prefix;
+        segment tail{};
         size_t count=0;
         uint64_t bytes=0,inline_bytes=0;
+        size_t completed() const { return prefix?prefix->size():0; }
+        const segment& at(size_t i) const { return i==completed()?tail:(*prefix)[i]; }
+        std::vector<segment>& edit_prefix();
     };
     std::shared_ptr<layout> root;
     layout& edit();
@@ -63,11 +69,11 @@ public:
     /// @return Borrowed extent until the next mutation.
     const extent& operator[](size_t index) const;
     /// @return Whether appending can safely grow the final allocation.
-    bool private_tail() const { return root && root.unique() && root->segments.back().data.unique(); }
+    bool private_tail() const { return root && root.unique() && root->tail.data.unique(); }
     /// @return First extent of a nonempty list.
     const extent& front() const { return (*this)[0]; }
     /// @return Last extent of a nonempty list.
-    const extent& back() const { return root->segments.back().data->items.back(); }
+    const extent& back() const { return root->tail.data->items.back(); }
     /// Append an immutable slice.
     /// @param part New slice to pin.
     void push_back(extent part);
@@ -102,6 +108,14 @@ struct record {
 /// Transaction mapping a key to either a replacement record or a deletion.
 using changes = std::map<string, std::optional<record>>;
 
+/// Transient proof of a pure append, filled during synchronous preparation.
+struct append_delta {
+    string_view key{}; ///< Target key owned by the request.
+    const record* base{}; ///< Exact base selected after checking the conditions.
+    uint64_t bytes{}; ///< Additional logical bytes.
+    size_t extents{}; ///< Additional payload slices.
+};
+
 /// Compute a reflected CRC64/NVME over a chunk.
 /// @param input New bytes.
 /// @param previous Finalized value for preceding chunks.
@@ -120,7 +134,8 @@ struct digest_pool {
 class storage {
     io_engine& io;
     size_t buffers;
-    promise<void> read_at(std::span<char> dest,uint64_t offset,const bool& cancel);
+    promise<void> read_at(std::span<char> dest,uint64_t offset,const bool& cancel,
+        metrics::download* trace,size_t part);
     string directory;
 #ifdef _WIN32
     HANDLE data = INVALID_HANDLE_VALUE, journal = INVALID_HANDLE_VALUE, folder = INVALID_HANDLE_VALUE;
@@ -143,6 +158,7 @@ class storage {
     std::deque<transaction*> waiting;
     bool grouped=false, running=false, failed=false;
     promise<void> drain();
+    promise<void> spill_append(record& row);
     // Preserve only the first pre-commit value of keys ahead of the writer.
     struct checkpoint_view {
         std::optional<string> cursor;
@@ -229,8 +245,10 @@ public:
     promise<void> send(const record& row, response_writer& out);
     /// Serialize preparation and publish one atomic update after durable synchronization.
     /// @param prepare Synchronous validation and staging callback, in arrival order.
+    /// @param delta Optional append details valid through completion. The callback
+    /// must leave every preceding extent unchanged when supplying this hint.
     /// @return Completion once published, or the error from validation or storage.
-    promise<void> transact(std::function<void(changes&)> prepare);
+    promise<void> transact(std::function<void(changes&)> prepare,const append_delta* delta=nullptr);
 };
 
 struct context;

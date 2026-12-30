@@ -108,6 +108,24 @@ static string read_field(string_view& src) {
 static constexpr uint64_t embedded=extent::hole-1;
 static constexpr size_t inline_limit=1024;
 
+// Count the actual owners, including data still pinned by a reader, checkpoint
+// or snapshot. All journal payload ownership stays on the I/O dispatcher.
+struct journal_body {
+    static inline size_t live=0;
+    string data;
+    size_t cost() const { return data.capacity()+sizeof(journal_body)+sizeof(extent); }
+    explicit journal_body(string bytes):data(std::move(bytes)) { live+=cost(); }
+    ~journal_body() { live-=cost(); }
+};
+
+static std::shared_ptr<const string> keep_body(string bytes) {
+    auto body=std::make_shared<journal_body>(std::move(bytes));
+    return {body,&body->data};
+}
+
+static constexpr size_t append_limit=64*1024;
+static constexpr size_t body_budget=64*1024*1024;
+
 static void encode_extent(string& payload,const extent& chunk) {
     number(payload,chunk.memory?embedded:chunk.offset);
     number(payload,chunk.size);
@@ -137,16 +155,17 @@ static void encode(string& payload, string_view key, const record* row) {
 }
 
 static bool same_extent(const extent& a,const extent& b) {
+    if (metrics::enabled) ++metrics::journal_compared.calls;
     return a.memory==b.memory && a.offset==b.offset && a.size==b.size;
 }
 
 // Operation 2 updates named properties and replaces a contiguous extent
 // interval. References are to the immediately preceding committed state.
-static void encode_update(string& payload,const string& key,record& row,const record* old) {
+static void encode_update(string& payload,const string& key,record& row,const record* old,size_t prefix) {
     const auto start=payload.size();
     if (old && !key.starts_with("e/") && !key.starts_with("t/")) {
         const size_t common=std::min(old->chunks.size(),row.chunks.size());
-        size_t first=row.chunks.shared_prefix(old->chunks),last=0;
+        size_t first=prefix,last=0;
         while (first<common && same_extent(old->chunks[first],row.chunks[first])) ++first;
         while (first+last<common && same_extent(old->chunks[old->chunks.size()-1-last],
                 row.chunks[row.chunks.size()-1-last])) ++last;
@@ -274,7 +293,7 @@ void storage::replay(string_view bytes,bool snapshot,bool delta) {
                 if (offset==embedded) {
                     if (!size || size>inline_limit || size>payload.size())
                         throw std::runtime_error("Invalid inline payload");
-                    row.chunks.push_back({std::make_shared<string>(payload.substr(0,size)),0,size});
+                    row.chunks.push_back({keep_body(string(payload.substr(0,size))),0,size});
                     payload.remove_prefix(size);
                 } else {
                     if (offset!=extent::hole && (offset>tail || size>tail-offset))
@@ -818,6 +837,7 @@ promise<void> storage::append(record& row, string_view bytes,const bool* cancel)
 // completions before recycling memory or releasing any file offsets.
 struct transfer_slot {
     string buffer;
+    size_t part{};
     record payload;
     std::optional<promise<void>> operation;
     promise<void> finish() {
@@ -858,7 +878,7 @@ static void join(record& row,record& piece) {
 bool storage::embed(record& row,string& bytes) const {
     if (directory.empty() || bytes.size()>inline_limit) return false;
     row.size=bytes.size();
-    if (row.size) row.chunks.push_back({std::make_shared<string>(std::move(bytes)),0,row.size});
+    if (row.size) row.chunks.push_back({keep_body(std::move(bytes)),0,row.size});
     return true;
 }
 
@@ -937,7 +957,8 @@ promise<void> storage::upload(record& row,body_reader& in,bool allow_inline,cons
     }
 }
 
-promise<void> storage::read_at(std::span<char> dest,uint64_t offset,const bool& cancel) {
+promise<void> storage::read_at(std::span<char> dest,uint64_t offset,const bool& cancel,
+        metrics::download* trace,size_t part) {
     while (!dest.empty() && !cancel) {
         metrics::timer elapsed(metrics::read);
 #ifdef _WIN32
@@ -952,6 +973,7 @@ promise<void> storage::read_at(std::span<char> dest,uint64_t offset,const bool& 
         offset+=n;
         dest=dest.subspan(n);
     }
+    if (trace) trace->parts[part].ready=trace->now();
 }
 
 #ifdef FASRITE_TEST
@@ -968,6 +990,7 @@ static promise<void> stream_event(io_engine& io,string_view event) {
 
 promise<void> storage::send(const record& row,response_writer& out) {
     std::vector<transfer_slot> slots;
+    metrics::download trace;
     bool cancel=false;
     std::exception_ptr failure;
 #ifdef FASRITE_TEST
@@ -996,19 +1019,42 @@ promise<void> storage::send(const record& row,response_writer& out) {
                 else co_await out.write(parts[0]);
             } else {
                 if (slots.empty()) slots.resize(buffers);
-                uint64_t submitted=0;
+                // The record pins each allocation until all reads drain. Coalesce
+                // adjacent file ranges for this response only, keeping the pins
+                // independent. Inline bytes and sparse holes end the window.
+                constexpr uint64_t read_limit=256*1024;
+                uint64_t offset=chunk.offset,left=chunk.size;
                 size_t head=0,count=0;
-                while (submitted<chunk.size || count) {
-                    while (count<slots.size() && submitted<chunk.size) {
+                for (;;) {
+                    while (count<slots.size()) {
+                        while (left<read_limit && index<row.chunks.size()) {
+                            const auto& next=row.chunks[index];
+                            if (next.memory || next.offset==extent::hole) break;
+                            if (left && offset+left!=next.offset) break;
+                            if (!left) offset=next.offset;
+                            left+=next.size;
+                            ++index;
+                        }
+                        if (!left) break;
                         auto& slot=slots[(head+count)%slots.size()];
-                        slot.buffer.resize(std::min<uint64_t>(256*1024,chunk.size-submitted));
-                        slot.operation.emplace(read_at(std::span(slot.buffer),chunk.offset+submitted,cancel));
-                        submitted+=slot.buffer.size();
+                        slot.buffer.resize(std::min(read_limit,left));
+                        if (metrics::enabled) {
+                            if (trace.count==0) trace.start=std::chrono::steady_clock::now();
+                            slot.part=trace.count++;
+                            if (slot.part<512) trace.parts.push_back({slot.buffer.size(),trace.now()});
+                        }
+                        slot.operation.emplace(read_at(std::span(slot.buffer),offset,cancel,
+                            slot.part<trace.parts.size()?&trace:nullptr,slot.part));
+                        offset+=slot.buffer.size();
+                        left-=slot.buffer.size();
                         ++count;
                     }
+                    if (!count) break;
                     auto& slot=slots[head];
                     co_await slot.finish();
+                    if (slot.part<trace.parts.size()) trace.parts[slot.part].sending=trace.now();
                     co_await out.write(slot.buffer);
+                    if (slot.part<trace.parts.size()) trace.parts[slot.part].sent=trace.now();
 #ifdef FASRITE_TEST
                     if (!started) {
                         started=true;
@@ -1033,6 +1079,36 @@ promise<void> storage::send(const record& row,response_writer& out) {
     co_await stream_event(io,"drained");
 #endif
     if (failure) std::rethrow_exception(failure);
+    if (trace.count) trace.publish();
+}
+
+// Pack the inline bytes in one write. Larger intervening appends stay in
+// place. The caller journals the replacement only after syncing its pins.
+promise<void> storage::spill_append(record& row) {
+    string bytes;
+    bytes.reserve(row.chunks.inline_size());
+    for (size_t i=0;i<row.chunks.size();++i) {
+        const auto& part=row.chunks[i];
+        if (part.memory) bytes.append(*part.memory,part.offset,part.size);
+    }
+    record disk;
+    co_await append(disk,bytes);
+    cut_power("append-written");
+    extent_list packed;
+    uint64_t used=0;
+    for (size_t first=0;first<row.chunks.size();) {
+        const auto memory=bool(row.chunks[first].memory);
+        size_t end=first+1;
+        while (end<row.chunks.size() && bool(row.chunks[end].memory)==memory) ++end;
+        const auto offset=row.chunks.offset(first);
+        const auto size=row.chunks.offset(end)-offset;
+        if (memory) {
+            packed.append(disk.chunks.range(used,size));
+            used+=size;
+        } else packed.append(row.chunks.range(offset,size));
+        first=end;
+    }
+    row.chunks=std::move(packed);
 }
 
 // Swapping the same batch twice restores both the index and the batch.
@@ -1079,14 +1155,15 @@ void storage::account_payload(const changes& batch) {
 
 struct storage::transaction {
     std::function<void(changes&)> prepare;
+    const append_delta* delta;
     metrics::timer wait{metrics::lock_wait};
     cardio::promise_source<void> done{};
     std::exception_ptr error{};
 };
 
-promise<void> storage::transact(std::function<void(changes&)> prepare) {
+promise<void> storage::transact(std::function<void(changes&)> prepare,const append_delta* delta) {
     if (failed) throw std::runtime_error("Storage needs recovery");
-    transaction tx{std::move(prepare)};
+    transaction tx{std::move(prepare),delta};
     auto completion=tx.done.get_promise();
     waiting.push_back(&tx);
     if (!running) {
@@ -1112,6 +1189,7 @@ promise<void> storage::drain() {
             const size_t limit=grouped && disk?64:1;
             std::vector<changes> updates;
             std::vector<allocation*> dirty;
+            bool spilled=false;
             string log;
             const auto queued=waiting.size();
             const auto start=clock::now();
@@ -1140,6 +1218,20 @@ promise<void> storage::drain() {
                 }
                 if (batch.empty()) continue;
                 if (disk) {
+                    bool packed=false;
+                    if (tx->delta && batch.size()==1 && batch.begin()->first==tx->delta->key) {
+                        auto& row=*batch.begin()->second;
+                        const auto bytes=row.chunks.inline_size();
+                        if (bytes>append_limit || (bytes && journal_body::live>body_budget)) {
+                            // Even under group commit, reads during the extent write
+                            // must only observe the last synchronized generation.
+                            if (limit>1) for (auto it=updates.rbegin();it!=updates.rend();++it)
+                                exchange_rows(*this,*it);
+                            co_await spill_append(row);
+                            if (limit>1) for (auto& staged:updates) exchange_rows(*this,staged);
+                            packed=spilled=true;
+                        }
+                    }
                     string payload;
                     for (auto& [key,row]:batch) {
                         auto old=rows.find(key);
@@ -1148,11 +1240,23 @@ promise<void> storage::drain() {
                             encode(payload,key,nullptr);
                             continue;
                         }
-                        encode_update(payload,key,*row,old==rows.end()?nullptr:&old->second);
+                        metrics::timer encoding(metrics::journal_encode);
+                        auto before=payload.size();
+                        size_t retained=0;
+                        if (old!=rows.end()) {
+                            const auto& base=old->second;
+                            const auto d=tx->delta;
+                            // The base includes earlier transactions staged in this group.
+                            const bool appending=!packed && d && d->base==&base && d->key==key &&
+                                base.size+d->bytes==row->size &&
+                                base.chunks.size()+d->extents==row->chunks.size();
+                            retained=appending?base.chunks.size():row->chunks.shared_prefix(base.chunks);
+                        }
+                        encode_update(payload,key,*row,old==rows.end()?nullptr:&old->second,retained);
+                        encoding.finish(payload.size()-before);
                         index_bytes+=row->encoded_size;
                         // Shared leading leaves were pinned by the previous transaction.
-                        auto start=old==rows.end()?0:row->chunks.shared_prefix(old->second.chunks);
-                        for (size_t i=start;i<row->chunks.size();++i) {
+                        for (size_t i=retained;i<row->chunks.size();++i) {
                             const auto& part=row->chunks[i];
                             if (part.pin && part.pin->dirty) dirty.push_back(part.pin.get());
                         }
@@ -1180,6 +1284,7 @@ promise<void> storage::drain() {
                     co_await fs::fsync(io,data);
 #endif
                     elapsed.finish();
+                    if (spilled) cut_power("append-synced");
                     for (auto pin:dirty) pin->dirty=false;
                 }
                 journal_count+=updates.size();
@@ -1191,6 +1296,7 @@ promise<void> storage::drain() {
                 co_await save(io,journal,std::move(log),true);
 #endif
                 sync_time=clock::now()-before_sync;
+                if (spilled) cut_power("append-committed");
                 if (metrics::enabled) metrics::transactions.calls+=updates.size();
             }
             for (auto& batch:updates) {

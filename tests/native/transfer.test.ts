@@ -287,3 +287,70 @@ test.skipIf(process.env.FASRITE_WINE === '1')(
     }
   }
 );
+
+test('file GET combines adjacent slices and never reads across unrelated data', async () => {
+  const root = await mkdtemp('build/gaps-');
+  const s = await startServer(
+    '--location',
+    root,
+    '--buffers',
+    '4',
+    '--metrics'
+  );
+  try {
+    const c = container(s.port);
+    await c.create();
+    const sample = async () =>
+      (await fetch('http://127.0.0.1:' + s.port + '/__fasrite/metrics')).json();
+    const blob = c.getAppendBlobClient('segments');
+    const gap = c.getAppendBlobClient('other');
+    await blob.create();
+    await gap.create();
+    const parts: Buffer[] = [];
+    for (let i = 0; i < 36; ++i) {
+      const bytes = Buffer.alloc(4096, i);
+      await blob.appendBlock(bytes, bytes.length);
+      parts.push(bytes);
+      if (i % 4 === 3) await gap.appendBlock(bytes, bytes.length);
+    }
+    const content = Buffer.concat(parts);
+    await sample();
+    const actual = await blob.downloadToBuffer(123, content.length - 234);
+    const { fileRead } = await sample();
+    expect(actual.equals(content.subarray(123, -111))).toBe(true);
+    expect(fileRead.bytes).toBe(actual.length);
+    expect(fileRead.calls).toBeLessThan(parts.length);
+  } finally {
+    await s.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('a queued GET still returns its original bytes after the file range is reused', async () => {
+  const root = await mkdtemp('build/queued-');
+  const server = await startServer('--location', root);
+  try {
+    const c = container(server.port);
+    await c.create();
+    const first = c.getBlockBlobClient('first');
+    // Small enough to fit in the socket's send queue. Delay consuming the
+    // response until a new Blob has had a chance to reuse the freed extent.
+    const original = Buffer.alloc(1 << 20, 65);
+    await first.upload(original, original.length);
+    const response = await first.download(0, undefined, {
+      maxRetryRequests: 0,
+    });
+    await first.delete();
+    const replacement = Buffer.alloc(original.length, 66);
+    await c
+      .getBlockBlobClient('replacement')
+      .upload(replacement, replacement.length);
+    const chunks: Buffer[] = [];
+    for await (const data of response.readableStreamBody!)
+      chunks.push(Buffer.from(data));
+    expect(Buffer.concat(chunks).equals(original)).toBe(true);
+  } finally {
+    await server.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+});

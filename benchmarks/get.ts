@@ -29,10 +29,14 @@ const target = process.env.TARGET ?? 'both';
 const metrics = process.env.METRICS === '1';
 const buffers = option('BUFFERS', 4, 1, 8);
 const repeats = option('REPEATS', 1);
+const layout = process.env.LAYOUT ?? 'single';
+const partBytes = option('PART_BYTES', 65536, 1025, 4 << 20);
 if (
   !['memory', 'file'].includes(mode) ||
   !['both', 'fasrite', 'Azurite'].includes(target) ||
-  ![1, 2, 4, 8].includes(buffers)
+  ![1, 2, 4, 8].includes(buffers) ||
+  !['single', 'adjacent', 'separate'].includes(layout) ||
+  (layout !== 'single' && (bytes % partBytes || bytes / partBytes > 50000))
 )
   throw Error('Invalid GET scenario');
 const save = await report('get', {
@@ -45,6 +49,8 @@ const save = await report('get', {
   buffers,
   repeats,
   delayMs,
+  layout,
+  partBytes,
   warmup: 3,
   auth: 'SAS',
 });
@@ -52,6 +58,7 @@ type Run = {
   seconds: number;
   clientCpuSeconds: number;
   latencies: number[];
+  firstBodyMs: number[];
   receives: number;
   sends: number;
 };
@@ -91,17 +98,21 @@ const sdk = async (url: URL, ready: Ready): Promise<Run> => {
       })
   );
   let receives = 0;
+  const firstBodyMs: number[] = [];
   const download = async (
     client: InstanceType<typeof blobSdk.BlobClient>,
-    warmup: boolean
+    warmup: boolean,
+    started = 0
   ) => {
     const response = await client.download(0, undefined, {
       maxRetryRequests: 0,
     });
     if (response._response.status !== 200 || response.contentLength !== bytes)
       throw Error('Unexpected GET response');
-    let size = 0;
+    let size = 0,
+      first = 0;
     for await (const chunk of response.readableStreamBody!) {
+      if (!warmup && !size && chunk.length) first = performance.now() - started;
       receives++;
       if (
         warmup &&
@@ -118,6 +129,7 @@ const sdk = async (url: URL, ready: Ready): Promise<Run> => {
       size = next;
     }
     if (size !== bytes) throw Error('Short SDK response');
+    return first;
   };
   for (let i = 0; i < 3; i++)
     await Promise.all(connections.map((client) => download(client, true)));
@@ -130,7 +142,7 @@ const sdk = async (url: URL, ready: Ready): Promise<Run> => {
     connections.map(async (client, id) => {
       for (let i = id; i < requests; i += clients) {
         const t = performance.now();
-        await download(client, false);
+        firstBodyMs.push(await download(client, false, t));
         latencies.push(performance.now() - t);
       }
     })
@@ -139,6 +151,7 @@ const sdk = async (url: URL, ready: Ready): Promise<Run> => {
   const used = process.cpuUsage(cpu);
   return {
     latencies,
+    firstBodyMs,
     seconds,
     clientCpuSeconds: (used.user + used.system) / 1e6,
     sends: requests,
@@ -165,8 +178,23 @@ for (const name of target === 'both' ? ['Azurite', 'fasrite'] : [target]) {
       { retryOptions: { maxTries: 1 } }
     ).getContainerClient('probe');
     await c.create();
-    const blob = c.getBlockBlobClient('data');
-    await blob.upload(contents, bytes);
+    const blob = c.getBlobClient('data');
+    if (layout === 'single') {
+      await c.getBlockBlobClient('data').upload(contents, bytes);
+    } else {
+      const append = c.getAppendBlobClient('data');
+      const other = c.getAppendBlobClient('interleaved');
+      const gap = Buffer.alloc(4096, 98);
+      await append.create();
+      if (layout === 'separate') await other.create();
+      for (let offset = 0; offset < bytes; offset += partBytes) {
+        await append.appendBlock(
+          contents.subarray(offset, offset + partBytes),
+          partBytes
+        );
+        if (layout === 'separate') await other.appendBlock(gap, gap.length);
+      }
+    }
     const url = new URL(
       await blob.generateSasUrl({
         permissions: blobSdk.BlobSASPermissions.parse('r'),
@@ -189,7 +217,10 @@ for (const name of target === 'both' ? ['Azurite', 'fasrite'] : [target]) {
         );
         const after = await sample(server.pid);
         const counters = await readMetrics();
-        if (result.latencies.length !== requests)
+        if (
+          result.latencies.length !== requests ||
+          result.firstBodyMs.length !== requests
+        )
           throw Error('Missing GET requests');
         await save(
           {
@@ -211,7 +242,11 @@ for (const name of target === 'both' ? ['Azurite', 'fasrite'] : [target]) {
             serverSends: counters?.send.calls,
             serverSendMs: counters?.send.ns / 1e6 || undefined,
           },
-          { latencies: result.latencies, counters }
+          {
+            latencies: result.latencies,
+            firstBodyMs: result.firstBodyMs,
+            counters,
+          }
         );
       }
   } finally {

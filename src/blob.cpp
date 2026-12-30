@@ -176,7 +176,8 @@ static promise<string> transfer(storage& store,const context& ctx,body_reader& i
         row=co_await local_copy(store,ctx,&hash);
     } else {
         metrics::timer uploading(metrics::upload);
-        co_await store.upload(row,in,comp.empty(),[&](string_view part) { return hash.submit(part,store.digests); });
+        co_await store.upload(row,in,comp.empty() || comp=="appendblock",
+            [&](string_view part) { return hash.submit(part,store.digests); });
         uploading.finish(row.size);
     }
     auto [md5,crc]=hash.finish(expected);
@@ -892,6 +893,7 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
 
     int status=201;
     string extra;
+    append_delta delta;
     co_await store.transact([&](changes& batch) {
         // A concurrent writer can turn a create into an overwrite during upload.
         if (ctx.query.contains("sig") && req.get("authorization").empty()) ctx.authenticate("blob",store);
@@ -1046,15 +1048,20 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
                 if (row.fields["x-ms-blob-type"]!="AppendBlob") throw http_error{409,"InvalidBlobType"};
                 if (get(row.fields,"x-ms-blob-sealed")=="true") throw http_error{409,"BlobIsSealed"};
                 validate_append_length(payload.size,false,false);
+                auto& count=row.fields["x-ms-blob-committed-block-count"];
+                const auto blocks=numeric(count);
+                if (blocks>=50000) throw http_error{409,"BlockCountExceedsLimit"};
                 auto pos=req.get("x-ms-blob-condition-appendpos");
                 auto max=req.get("x-ms-blob-condition-maxsize");
                 if (!pos.empty() && numeric(pos)!=row.size) throw http_error{412,"AppendPositionConditionNotMet"};
                 if (!max.empty() && numeric(max)<row.size+payload.size) throw http_error{412,"MaxBlobSizeConditionNotMet"};
                 extra="x-ms-blob-append-offset: "+std::to_string(row.size)+"\r\n";
+                delta={key,&it->second,payload.size,payload.chunks.size()};
                 row.size+=payload.size;
+                metrics::timer adding(metrics::extent_append);
                 row.chunks.append(payload.chunks);
-                auto& count=row.fields["x-ms-blob-committed-block-count"];
-                count=std::to_string(numeric(count)+1);
+                adding.finish(payload.size);
+                count=std::to_string(blocks+1);
                 extra+="x-ms-blob-committed-block-count: "+count+"\r\n";
             } else {
                 if (row.fields["x-ms-blob-type"]!="PageBlob") throw http_error{409,"InvalidBlobType"};
@@ -1174,7 +1181,7 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
                 properties["x-ms-lease-state"]="available";
             }
         }
-    });
+    },comp=="appendblock"?&delta:nullptr);
     co_await out.reply(status,{},ctx.common+extra);
 }
 

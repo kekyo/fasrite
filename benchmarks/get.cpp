@@ -66,7 +66,7 @@ struct probe {
     int fd=::socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);
     string buffer=string(256*1024,'\0');
     size_t sends{},receives{};
-    vector<double> times;
+    vector<double> times,first;
 
     explicit probe(cardio::io_uring& io):ring(io) {
         if (fd<0) throw system_error(errno,generic_category());
@@ -120,6 +120,8 @@ struct probe {
                     ready=true;
                 }
                 if (data.size()>bytes-received) throw runtime_error("Overlong GET response");
+                if (!warmup && !received && !data.empty())
+                    first.push_back(chrono::duration<double,milli>(timer::now()-start).count());
                 if (warmup && data.find_first_not_of('a')!=string_view::npos)
                     throw runtime_error("Unexpected GET contents");
                 if (delay && !warmup && received/(1<<20)!=(received+data.size())/(1<<20))
@@ -173,6 +175,10 @@ int main(int argc,char** argv) {
             receives+=client->receives;
             for (auto ms:client->times) cout<<(index++?",":"")<<ms;
         }
+        cout<<"],\"firstBodyMs\":[";
+        index=0;
+        for (const auto& client:connections)
+            for (auto ms:client->first) cout<<(index++?",":"")<<ms;
         cout<<"],\"sends\":"<<sends<<",\"receives\":"<<receives<<"}"<<endl;
         return 0;
     } catch (const exception& error) {

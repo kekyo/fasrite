@@ -491,3 +491,45 @@ test('an expired break deadline is removed by a later infinite lease after WAL r
     await rm(root, { recursive: true });
   }
 });
+
+test('append patches retain the committed prefix and new properties after restart', async () => {
+  const root = await mkdtemp('build/append-patch-');
+  const start = () =>
+    startServer('--location', root, '--metrics', '--durability', 'group');
+  let s = await start();
+  try {
+    const c = container(s.port);
+    await c.create();
+    const b = c.getAppendBlobClient('values');
+    await b.create();
+    const prefix = Buffer.alloc(4096, 77);
+    await b.appendBlock(prefix, prefix.length);
+    await sample(s.port);
+    const replies = await Promise.all(
+      Array.from({ length: 12 }, async (_, i) => {
+        const data = Buffer.alloc(2048, i);
+        const r = await b.appendBlock(data, data.length);
+        return { offset: Number(r.blobAppendOffset), data, etag: r.etag };
+      })
+    );
+    const stats = await sample(s.port);
+    const ordered = replies.sort((a, b) => a.offset - b.offset);
+    await s.stop();
+    s = await start();
+    const saved = container(s.port).getAppendBlobClient('values');
+    expect(
+      (await saved.downloadToBuffer()).equals(
+        Buffer.concat([prefix, ...ordered.map((r) => r.data)])
+      )
+    ).toBe(true);
+    expect(await saved.getProperties()).toMatchObject({
+      blobCommittedBlockCount: 13,
+      etag: ordered.at(-1)!.etag,
+    });
+    expect(stats.journalDelta.calls).toBe(12);
+    expect(stats.journalCompared.calls).toBe(0);
+  } finally {
+    await s.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+});

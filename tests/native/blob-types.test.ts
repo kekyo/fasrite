@@ -213,3 +213,52 @@ test('replays append and sparse page patches after an interrupted last frame', a
     await rm(path, { recursive: true });
   }
 });
+
+test('appending the same tail does not copy a growing prefix or change snapshots', async () => {
+  const s = await startServer('--metrics');
+  try {
+    const c = blobSdk.BlobServiceClient.fromConnectionString(
+      connectionString(s.port),
+      { retryOptions: { maxTries: 1 } }
+    ).getContainerClient('tails');
+    await c.create();
+    const b = c.getAppendBlobClient('growing');
+    await b.create();
+    const sample = async () =>
+      (await fetch('http://127.0.0.1:' + s.port + '/__fasrite/metrics')).json();
+    const copies: number[] = [];
+    for (let i = 0; i < 1026; ++i) {
+      if (i === 65 || i === 1025) {
+        const id = (await b.createSnapshot()).snapshot!;
+        await sample();
+        await b.appendBlock('x', 1, { conditions: { appendPosition: i } });
+        copies.push((await sample()).extentCopy.bytes);
+        const snapshot = b.withSnapshot(id);
+        expect(
+          (await snapshot.downloadToBuffer()).equals(Buffer.alloc(i, 120))
+        ).toBe(true);
+      } else await b.appendBlock('x', 1);
+    }
+    const replies = await Promise.all(
+      ['a', 'b', 'c', 'd'].map((v) => b.appendBlock(v, 1))
+    );
+    const order = replies
+      .map((r, i) => [Number(r.blobAppendOffset), i])
+      .sort((a, b) => a[0] - b[0]);
+    expect(order.map(([offset]) => offset)).toEqual([1026, 1027, 1028, 1029]);
+    expect((await b.downloadToBuffer(1026)).toString()).toBe(
+      order.map(([, i]) => 'abcd'[i]).join('')
+    );
+    expect((await b.getProperties()).blobCommittedBlockCount).toBe(1030);
+    await expect(
+      b.appendBlock('x', 1, { conditions: { maxSize: 1030 } })
+    ).rejects.toMatchObject({ statusCode: 412 });
+    await b.seal();
+    await expect(b.appendBlock('x', 1)).rejects.toMatchObject({
+      statusCode: 409,
+    });
+    expect(copies[1]).toBe(copies[0]);
+  } finally {
+    await s.stop();
+  }
+});

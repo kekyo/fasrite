@@ -10,55 +10,92 @@
 
 namespace fasrite {
 extent_list::layout& extent_list::edit() {
-    if (!root) root=std::make_shared<layout>();
+    if (!root) {
+        if (metrics::enabled) ++metrics::extent_alloc.calls;
+        root=std::make_shared<layout>();
+    }
     else if (!root.unique()) {
-        if (metrics::enabled) metrics::extent_copy.bytes+=root->segments.size()*sizeof(segment);
+        if (metrics::enabled) {
+            ++metrics::extent_alloc.calls;
+            metrics::extent_refs.calls+=1+bool(root->prefix);
+            metrics::extent_copy.bytes+=sizeof(segment)+sizeof(root->prefix);
+        }
         root=std::make_shared<layout>(*root);
     }
     return *root;
 }
 
+std::vector<extent_list::segment>& extent_list::layout::edit_prefix() {
+    if (!prefix) {
+        if (metrics::enabled) ++metrics::extent_alloc.calls;
+        prefix=std::make_shared<std::vector<segment>>();
+    } else if (!prefix.unique()) {
+        if (metrics::enabled) {
+            ++metrics::extent_alloc.calls;
+            metrics::extent_refs.calls+=prefix->size();
+            metrics::extent_copy.bytes+=prefix->size()*sizeof(segment);
+        }
+        auto next=std::make_shared<std::vector<segment>>();
+        next->reserve(prefix->size()+1);
+        next->assign(prefix->begin(),prefix->end());
+        prefix=std::move(next);
+    }
+    return *prefix;
+}
+
 void extent_list::link(const std::shared_ptr<leaf>& data) {
     auto& l=edit();
-    l.segments.push_back({l.bytes,l.count,data});
+    if (l.tail.data) l.edit_prefix().push_back(std::move(l.tail));
+    l.tail={l.bytes,l.count,data};
     l.count+=data->items.size();
     l.bytes+=data->bytes;
     l.inline_bytes+=data->inline_bytes;
 }
 
 size_t extent_list::locate(size_t index) const {
-    const auto& segments=root->segments;
-    if (index>=segments.back().first) return segments.size()-1;
+    if (index>=root->tail.first) return root->completed();
+    const auto& segments=*root->prefix;
     auto next=std::upper_bound(segments.begin(),segments.end(),index,
         [](size_t i,const segment& s){return i<s.first;});
     return static_cast<size_t>(next-segments.begin()-1);
 }
 
 const extent& extent_list::operator[](size_t index) const {
-    const auto& s=root->segments[locate(index)];
+    const auto& s=root->at(locate(index));
     return s.data->items[index-s.first];
 }
 
 uint64_t extent_list::offset(size_t index) const {
     if (index==size()) return root?root->bytes:0;
-    const auto& s=root->segments[locate(index)];
+    const auto& s=root->at(locate(index));
     return s.offset+s.data->items[index-s.first].logical;
 }
 
 extent& extent_list::writable(size_t index) {
     edit();
-    auto& s=root->segments[locate(index)];
+    const auto i=locate(index);
+    auto& s=i==root->completed()?root->tail:root->edit_prefix()[i];
     if (!s.data.unique()) {
-        if (metrics::enabled) metrics::extent_copy.bytes+=s.data->items.size()*sizeof(extent);
-        s.data=std::make_shared<leaf>(*s.data);
+        if (metrics::enabled) {
+            ++metrics::extent_alloc.calls;
+            metrics::extent_refs.calls+=s.data->items.size();
+            metrics::extent_copy.bytes+=s.data->items.size()*sizeof(extent);
+        }
+        auto next=std::make_shared<leaf>();
+        next->items.reserve(s.data->items.size()+1);
+        *next=*s.data;
+        s.data=std::move(next);
     }
     return s.data->items[index-s.first];
 }
 
 void extent_list::push_back(extent item) {
     auto& l=edit();
-    if (l.segments.empty() || l.segments.back().data->items.size()>=64) link(std::make_shared<leaf>());
-    auto& page=l.segments.back().data;
+    if (!l.tail.data || l.tail.data->items.size()>=64) {
+        if (metrics::enabled) ++metrics::extent_alloc.calls;
+        link(std::make_shared<leaf>());
+    }
+    auto& page=l.tail.data;
     if (!page.unique()) writable(size()-1);
     item.logical=page->bytes;
     page->bytes+=item.size;
@@ -73,7 +110,7 @@ void extent_list::push_back(extent item) {
 
 void extent_list::extend(uint64_t bytes) {
     auto& last=writable(size()-1);
-    auto& page=*root->segments.back().data;
+    auto& page=*root->tail.data;
     last.size+=bytes;
     root->bytes+=bytes;
     page.bytes+=bytes;
@@ -85,7 +122,8 @@ void extent_list::extend(uint64_t bytes) {
 
 void extent_list::append(const extent_list& other) {
     if (other.empty()) return;
-    for (const auto& s:other.root->segments) {
+    for (size_t i=0;i<=other.root->completed();++i) {
+        const auto& s=other.root->at(i);
         if (s.data->items.size()>=16) link(s.data);
         else for (const auto& item:s.data->items) push_back(item);
     }
@@ -94,10 +132,12 @@ void extent_list::append(const extent_list& other) {
 size_t extent_list::shared_prefix(const extent_list& other) const {
     if (root==other.root) return size();
     if (!root || !other.root) return 0;
+    if (root->prefix==other.root->prefix)
+        return root->tail.data==other.root->tail.data?size():root->tail.first;
     size_t count=0;
-    for (size_t i=0;i<std::min(root->segments.size(),other.root->segments.size());++i) {
-        const auto& page=root->segments[i].data;
-        if (page!=other.root->segments[i].data) break;
+    for (size_t i=0;i<=std::min(root->completed(),other.root->completed());++i) {
+        const auto& page=root->at(i).data;
+        if (page!=other.root->at(i).data) break;
         count+=page->items.size();
     }
     return count;
@@ -106,22 +146,28 @@ size_t extent_list::shared_prefix(const extent_list& other) const {
 extent_list extent_list::range(uint64_t start,uint64_t length) const {
     extent_list result;
     if (!length || !root || start>=root->bytes) return result;
-    const auto& segments=root->segments;
-    auto it=std::prev(std::upper_bound(segments.begin(),segments.end(),start,
-        [](uint64_t pos,const segment& s){return pos<s.offset;}));
-    for (;length && it!=segments.end();++it) {
-        const auto& page=*it->data;
-        if (it->offset==start && length>=page.bytes) {
-            result.link(it->data);
+    if (!start && length>=root->bytes) return *this;
+    size_t i=root->completed();
+    if (start<root->tail.offset) {
+        const auto& segments=*root->prefix;
+        const auto next=std::upper_bound(segments.begin(),segments.end(),start,
+            [](uint64_t pos,const segment& s){return pos<s.offset;});
+        i=static_cast<size_t>(next-segments.begin()-1);
+    }
+    for (;length && i<=root->completed();++i) {
+        const auto& s=root->at(i);
+        const auto& page=*s.data;
+        if (s.offset==start && length>=page.bytes) {
+            result.link(s.data);
             start+=page.bytes;
             length-=page.bytes;
             continue;
         }
         const auto& items=page.items;
-        auto pos=std::prev(std::upper_bound(items.begin(),items.end(),start-it->offset,
+        auto pos=std::prev(std::upper_bound(items.begin(),items.end(),start-s.offset,
             [](uint64_t byte,const extent& e){return byte<e.logical;}));
         for (;length && pos!=items.end();++pos) {
-            const auto skip=start-it->offset-pos->logical;
+            const auto skip=start-s.offset-pos->logical;
             const auto take=std::min(length,pos->size-skip);
             if (metrics::enabled) {
                 ++metrics::extent_scan.calls;

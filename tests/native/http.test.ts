@@ -7,7 +7,7 @@
 import { afterAll, beforeAll, test, expect } from 'vitest';
 import { connect } from 'node:net';
 import { once } from 'node:events';
-import { setImmediate } from 'node:timers/promises';
+import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import { startServer } from '../server.ts';
 
 let server: Awaited<ReturnType<typeof startServer>>;
@@ -99,4 +99,33 @@ test('disconnect does not interrupt concurrent transfers', async () => {
   );
   for (const reply of replies)
     expect(reply.endsWith('\r\n\r\n' + data)).toBe(true);
+});
+
+test('idle expiry allows reuse just after the advertised five seconds', async () => {
+  const idle = connect(server.port, '127.0.0.1');
+  const reused = connect(server.port, '127.0.0.1');
+  try {
+    await Promise.all(
+      [idle, reused].map(async (socket) => {
+        socket.write(post + 'Content-Length: 0\r\n\r\n');
+        let header = '';
+        while (!header.includes('\r\n\r\n'))
+          header += (await once(socket, 'data'))[0];
+        expect(header).toContain('Keep-Alive: timeout=5\r\n');
+      })
+    );
+    const expired = once(idle, 'end');
+    await delay(5250);
+    expect(reused.readableEnded).toBe(false);
+    reused.write(post + 'Content-Length: 4\r\n' + last + 'bo');
+    // One socket stays idle. The other is now transferring a body.
+    await expired;
+    reused.write('dy');
+    let reply = '';
+    for await (const data of reused) reply += data;
+    expect(reply.endsWith('\r\n\r\nbody')).toBe(true);
+  } finally {
+    idle.destroy();
+    reused.destroy();
+  }
 });
