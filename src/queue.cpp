@@ -165,7 +165,7 @@ static promise<void> serve_queue(storage& store,queue_indexes& queues,const cont
     record payload;
     if (enqueue || (update && !body.empty())) {
         auto text=parse_message(body);
-        co_await store.append(payload,text);
+        if (!store.embed(payload,text)) co_await store.append(payload,text);
     }
     int status=200;
     string response;

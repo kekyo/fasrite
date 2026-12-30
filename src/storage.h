@@ -15,7 +15,7 @@ using free_ranges = std::map<uint64_t,uint64_t>;
 /// One immutable slice of a payload.
 struct extent {
     static constexpr uint64_t hole = UINT64_MAX; ///< Sparse, zero-filled page offset.
-    std::shared_ptr<const string> memory; ///< Shared backing bytes in memory mode.
+    std::shared_ptr<const string> memory; ///< Shared memory payload or inline journal data.
     uint64_t offset; ///< First byte within the backing store.
     uint64_t size;   ///< Number of referenced bytes.
     std::shared_ptr<allocation> pin{}; ///< Keep the original disk allocation alive across slices.
@@ -107,12 +107,18 @@ public:
     /// @param cancel Optional cooperative cancellation flag valid until completion.
     /// @return Write completion.
     promise<void> append(record& row, string_view bytes,const bool* cancel=nullptr);
+    /// Move a complete small file-mode payload into its journal record.
+    /// @param row Empty, unpublished record.
+    /// @param bytes Payload, consumed only on success.
+    /// @return Whether a separate extent write can be omitted.
+    bool embed(record& row,string& bytes) const;
     /// Receive a body into a private record, preserving byte order.
     /// @param row Unpublished destination.
     /// @param in Bounded HTTP input.
+    /// @param allow_inline Consider embedding the entire body in the journal.
     /// @param consume Synchronous checksum callback before ownership transfer.
     /// @return Completion of all payload writes.
-    promise<void> upload(record& row,body_reader& in,const std::function<void(string_view)>& consume);
+    promise<void> upload(record& row,body_reader& in,bool allow_inline,const std::function<void(string_view)>& consume);
     /// Stream the logical contents of a pinned record.
     /// @param row Stable copy of the record.
     /// @param out HTTP output stream.

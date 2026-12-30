@@ -23,7 +23,9 @@ test('only newly written extents need syncing before a durable snapshot', async 
     const c = container(server.port);
     await c.create();
     const blob = c.getBlockBlobClient('foo');
-    await blob.upload('first', 5);
+    const first = 'first'.repeat(1024),
+      next = 'next'.repeat(1024);
+    await blob.upload(first, first.length);
     expect(await sample(server.port)).toMatchObject({ dataSync: { calls: 1 } });
     await blob.setMetadata({ color: 'red' });
     const id = (await blob.createSnapshot()).snapshot!;
@@ -31,14 +33,14 @@ test('only newly written extents need syncing before a durable snapshot', async 
       dataSync: { calls: 0 },
       journalSync: { calls: 2 },
     });
-    await blob.upload('next', 4);
+    await blob.upload(next, next.length);
     expect(await sample(server.port)).toMatchObject({ dataSync: { calls: 1 } });
     await server.stop();
     server = await start();
     const saved = container(server.port).getBlockBlobClient('foo');
-    expect((await saved.downloadToBuffer()).toString()).toBe('next');
+    expect((await saved.downloadToBuffer()).toString()).toBe(next);
     expect((await saved.withSnapshot(id).downloadToBuffer()).toString()).toBe(
-      'first'
+      first
     );
     await saved.setMetadata({ color: 'blue' });
     expect(await sample(server.port)).toMatchObject({
@@ -59,8 +61,12 @@ test('durable receipt updates sync the journal once and preserve visibility on r
   try {
     const q = queues(server.port).getQueueClient('receipt');
     await q.create();
-    await q.sendMessage('one');
     await sample(server.port);
+    await q.sendMessage('one');
+    expect(await sample(server.port)).toMatchObject({
+      dataSync: { calls: 0 },
+      journalSync: { calls: 1 },
+    });
     const [item] = (await q.receiveMessages()).receivedMessageItems;
     expect(await sample(server.port)).toMatchObject({
       dataSync: { calls: 0 },
@@ -70,7 +76,30 @@ test('durable receipt updates sync the journal once and preserve visibility on r
     server = await start();
     const restored = queues(server.port).getQueueClient('receipt');
     expect((await restored.peekMessages()).peekedMessageItems).toHaveLength(0);
-    await restored.deleteMessage(item.messageId, item.popReceipt);
+    const updated = await restored.updateMessage(
+      item.messageId,
+      item.popReceipt,
+      'x'.repeat(1024),
+      0
+    );
+    expect(await sample(server.port)).toMatchObject({
+      dataSync: { calls: 0 },
+      journalSync: { calls: 1 },
+    });
+    expect(
+      (await restored.peekMessages()).peekedMessageItems[0].messageText
+    ).toBe('x'.repeat(1024));
+    const changed = await restored.updateMessage(
+      item.messageId,
+      updated.popReceipt!,
+      'x'.repeat(1025),
+      0
+    );
+    expect(await sample(server.port)).toMatchObject({
+      dataSync: { calls: 1 },
+      journalSync: { calls: 1 },
+    });
+    await restored.deleteMessage(item.messageId, changed.popReceipt!);
   } finally {
     await server.stop();
     await rm(root, { recursive: true });
@@ -138,7 +167,12 @@ for (const durability of ['strict', 'group'])
             delete process.env.FASRITE_BINARY;
           }
           const blob = container(server.port).getBlockBlobClient('object');
-          await expect(blob.upload('changed', 7)).rejects.toMatchObject({
+          const changed = 'changed'.repeat(
+            point.startsWith('journal') ? 1 : 1024
+          );
+          await expect(
+            blob.upload(changed, changed.length)
+          ).rejects.toMatchObject({
             statusCode: 500,
           });
           expect((await blob.downloadToBuffer()).toString()).toBe('prior');
@@ -149,7 +183,7 @@ for (const durability of ['strict', 'group'])
             .downloadToBuffer();
           // The write may survive a reported sync failure, but it must be whole.
           expect(
-            point === 'journal-sync' ? ['prior', 'changed'] : ['prior']
+            point === 'journal-sync' ? ['prior', changed] : ['prior']
           ).toContain(body.toString());
         } finally {
           await server.stop();
@@ -234,3 +268,111 @@ test.skipIf(process.env.FASRITE_WINE === '1')(
     }
   }
 );
+
+for (const durability of ['strict', 'group']) {
+  test(
+    durability + ' embeds at most 1 KiB and preserves versions across restart',
+    async () => {
+      const root = await mkdtemp('build/embedded-');
+      const start = () =>
+        startServer(
+          '--location',
+          root,
+          '--durability',
+          durability,
+          '--metrics',
+          '--versioning'
+        );
+      let server = await start();
+      try {
+        const c = container(server.port);
+        await c.create();
+        const b = c.getBlockBlobClient('mixed');
+        await sample(server.port);
+        const saved = [];
+        for (const size of [0, 1023, 1024, 1025]) {
+          const body = Buffer.alloc(size, size % 251);
+          const upload = await b.upload(body, size);
+          saved.push({ body, version: upload.versionId! });
+          expect(await sample(server.port)).toMatchObject({
+            dataSync: { calls: size > 1024 ? 1 : 0 },
+            journalSync: { calls: 1 },
+          });
+        }
+        const copy = c.getBlockBlobClient('copied');
+        await copy.syncCopyFromURL(b.withVersion(saved[2].version).url);
+        const snapshot = (await copy.createSnapshot()).snapshot!;
+        await copy.upload('new', 3);
+        await server.stop();
+        server = await start();
+        const restored = container(server.port);
+        for (const { version, body } of saved) {
+          const data = await restored
+            .getBlockBlobClient('mixed')
+            .withVersion(version)
+            .downloadToBuffer();
+          expect(data.equals(body)).toBe(true);
+        }
+        const data = await restored
+          .getBlockBlobClient('copied')
+          .withSnapshot(snapshot)
+          .downloadToBuffer();
+        expect(data.equals(saved[2].body)).toBe(true);
+      } finally {
+        await server.stop();
+        await rm(root, { recursive: true, force: true });
+      }
+    }
+  );
+  test(
+    durability +
+      ' spills chunked bodies in order only after crossing the limit',
+    async () => {
+      const root = await mkdtemp('build/chunked-');
+      const server = await startServer(
+        '--location',
+        root,
+        '--durability',
+        durability,
+        '--buffers',
+        '1',
+        '--metrics'
+      );
+      try {
+        const c = container(server.port);
+        await c.create();
+        const b = c.getBlockBlobClient('chunks');
+        const url = await b.generateSasUrl({
+          permissions: blobSdk.BlobSASPermissions.parse('cw'),
+          expiresOn: new Date(Date.now() + 60000),
+        });
+        await sample(server.port);
+        for (const last of [24, 25, 4096]) {
+          const chunks = ['a'.repeat(500), 'b'.repeat(500), 'c'.repeat(last)];
+          const body = new ReadableStream({
+            start(control) {
+              for (const chunk of chunks) control.enqueue(Buffer.from(chunk));
+              control.close();
+            },
+          });
+          const options = {
+            method: 'PUT',
+            duplex: 'half',
+            headers: { 'x-ms-blob-type': 'BlockBlob' },
+            body,
+          };
+          const response = await fetch(url, options);
+          expect(response.status).toBe(201);
+          expect((await b.downloadToBuffer()).toString()).toBe(chunks.join(''));
+          expect(await sample(server.port)).toMatchObject({
+            dataSync: { calls: last > 24 ? 1 : 0 },
+            journalSync: { calls: 1 },
+          });
+        }
+      } finally {
+        await server.stop();
+        await rm(root, { recursive: true, force: true });
+      }
+    }
+  );
+}

@@ -56,7 +56,7 @@ void storage::restore_ranges() {
     std::vector<extent*> used;
     for (auto& [key,row]:rows)
         for (auto& chunk:row.chunks)
-            if (chunk.offset!=extent::hole) used.push_back(&chunk);
+            if (!chunk.memory && chunk.offset!=extent::hole) used.push_back(&chunk);
     std::sort(used.begin(),used.end(),[](auto a,auto b){return a->offset<b->offset;});
     uint64_t cursor=0;
     std::shared_ptr<allocation> group;
@@ -95,6 +95,10 @@ static string read_field(string_view& src) {
     return result;
 }
 
+// Distinct from both a physical file offset and the all-ones sparse marker.
+static constexpr uint64_t embedded=extent::hole-1;
+static constexpr size_t inline_limit=1024;
+
 static void encode(string& payload, string_view key, const record* row) {
     field(payload, key);
     number(payload, row != nullptr);
@@ -107,8 +111,9 @@ static void encode(string& payload, string_view key, const record* row) {
     }
     number(payload,row->chunks.size());
     for (auto& chunk : row->chunks) {
-        number(payload,chunk.offset);
+        number(payload,chunk.memory?embedded:chunk.offset);
         number(payload,chunk.size);
+        if (chunk.memory) payload.append(*chunk.memory,chunk.offset,chunk.size);
     }
 }
 
@@ -155,10 +160,18 @@ void storage::replay(string_view bytes, bool snapshot) {
             for (auto count = read_number(payload); count; --count) {
                 auto offset = read_number(payload);
                 auto size = read_number(payload);
-                if ((offset != extent::hole && (offset > tail || size > tail-offset)) || size > remaining)
-                    throw std::runtime_error("Missing payload extent");
-                row.chunks.push_back({nullptr,offset,size});
-                remaining -= size;
+                if (size>remaining) throw std::runtime_error("Invalid payload length");
+                remaining-=size;
+                if (offset==embedded) {
+                    if (!size || size>inline_limit || size>payload.size())
+                        throw std::runtime_error("Invalid inline payload");
+                    row.chunks.push_back({std::make_shared<string>(payload.substr(0,size)),0,size});
+                    payload.remove_prefix(size);
+                } else {
+                    if (offset!=extent::hole && (offset>tail || size>tail-offset))
+                        throw std::runtime_error("Missing payload extent");
+                    row.chunks.push_back({nullptr,offset,size});
+                }
             }
             if (remaining) throw std::runtime_error("Incomplete payload");
             rows.insert_or_assign(std::move(key), std::move(row));
@@ -519,10 +532,34 @@ static void join(record& row,record& piece) {
     piece.size=0;
 }
 
-promise<void> storage::upload(record& row,body_reader& in,const std::function<void(string_view)>& consume) {
+bool storage::embed(record& row,string& bytes) const {
+    if (directory.empty() || bytes.size()>inline_limit) return false;
+    row.size=bytes.size();
+    if (row.size) row.chunks.push_back({std::make_shared<string>(std::move(bytes)),0,row.size});
+    return true;
+}
+
+promise<void> storage::upload(record& row,body_reader& in,bool allow_inline,const std::function<void(string_view)>& consume) {
+    string_view first;
+    if (allow_inline && !directory.empty()) {
+        string prefix;
+        for (;;) {
+            first=co_await in.next();
+            if (first.empty()) {
+                embed(row,prefix);
+                co_return;
+            }
+            if (first.size()>inline_limit-prefix.size()) break;
+            consume(first);
+            prefix.append(first);
+        }
+        // The reader owns first until the next read. Flush only a split prefix.
+        if (!prefix.empty()) co_await append(row,prefix);
+    }
     if (directory.empty() || buffers==1) {
         for (;;) {
-            auto part=co_await in.next();
+            auto part=std::exchange(first,{});
+            if (part.empty()) part=co_await in.next();
             if (part.empty()) co_return;
             consume(part);
             if (directory.empty() && in.retain) {
@@ -545,7 +582,8 @@ promise<void> storage::upload(record& row,body_reader& in,const std::function<vo
     std::exception_ptr failure;
     try {
         for (;;) {
-            auto part=co_await in.next();
+            auto part=std::exchange(first,{});
+            if (part.empty()) part=co_await in.next();
             if (!part.empty()) consume(part);
             if (count==slots.size() || part.empty()) {
                 do {

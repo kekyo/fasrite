@@ -118,7 +118,7 @@ static promise<string> transfer(storage& store,const http_request& req,body_read
         response_writer consumer{{},[&](string_view bytes)->promise<void>{hash.add(bytes);co_return;}};
         co_await store.send(row,consumer);
     } else {
-        co_await store.upload(row,in,[&](string_view part) { hash.add(part); });
+        co_await store.upload(row,in,comp.empty(),[&](string_view part) { hash.add(part); });
     }
     auto [md5,crc]=hash.finish(req,copy);
     if (comp.empty()) row.fields["Content-MD5"]=md5;
