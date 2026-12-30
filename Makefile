@@ -286,3 +286,7 @@ windows-test-package: windows-tests deps/azurite/dist/tests/blob/apis/blockblob.
 
 test-windows-rover: windows-test-package
 	node tests/rover/run.ts
+
+.PHONY: bench-allocator
+bench-allocator: $(OUT)/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js node_modules/.package-lock.json
+	node benchmarks/allocator.ts
