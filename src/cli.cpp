@@ -9,6 +9,10 @@
 #include "metrics.h"
 #include <charconv>
 #include <iostream>
+#include <cmath>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 namespace fasrite {
 static void usage() {
@@ -16,9 +20,10 @@ static void usage() {
 Azurite 3.38.0 compatible options
   -h, --help, help                 Show this help
   -v, --version, version           Show the compatibility target
-  -l, --location DIR               Persistent workspace
+  -l, --location DIR               Persistent workspace (current directory)
       --inMemoryPersistence        Volatile data, incompatible with --location
-  -s, --silent                     Suppress access logs
+      --extentMemoryLimit MB       Blob and Queue payloads in memory (half of RAM)
+  -s, --silent                     Suppress access logs (enabled by default)
       --blobPort N                 Blob port (10000), 0 assigns a free port
       --queuePort N                Queue port (10001)
       --tablePort N                Table port (10002)
@@ -55,7 +60,20 @@ static unsigned number(string_view option,string_view text,unsigned max) {
     return n;
 }
 
+static uint64_t default_limit() {
+#ifdef _WIN32
+    MEMORYSTATUSEX status{};
+    status.dwLength=sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) return status.ullTotalPhys/2;
+#else
+    const auto pages=sysconf(_SC_PHYS_PAGES), size=sysconf(_SC_PAGESIZE);
+    if (pages>0 && size>0) return uint64_t(pages)*size/2;
+#endif
+    throw std::runtime_error("Cannot determine physical memory, specify --extentMemoryLimit");
+}
+
 bool command_line::parse(int argc,char** argv) {
+    bool limit_set=false;
     const string names[]={"blob","queue","table"};
     bool configured[3]{};
     for (int i=1;i<argc;++i) {
@@ -95,6 +113,18 @@ bool command_line::parse(int argc,char** argv) {
         } else if (option=="--accessLog") options.access_log=true;
         else if (option=="--silent") silent=true;
         else if (option=="--inMemoryPersistence") memory=true;
+        else if (option=="--extentMemoryLimit") {
+            const auto text=value();
+            double mb{};
+            const auto end=text.data()+text.size();
+            auto parsed=std::from_chars(text.data(),end,mb);
+            const auto bytes=std::round(mb*1048576);
+            if (parsed.ec!=std::errc{} || parsed.ptr!=end || !std::isfinite(bytes) ||
+                mb<0 || bytes>9007199254740991.0)
+                throw std::invalid_argument("Invalid --extentMemoryLimit");
+            extent_limit=static_cast<uint64_t>(bytes);
+            limit_set=true;
+        }
         else if (option=="--disableTelemetry") { /* No telemetry is sent. */ }
         else if (option=="--echo") benchmark=true;
         else if (option=="--metrics") metrics::enabled=true;
@@ -147,6 +177,10 @@ bool command_line::parse(int argc,char** argv) {
     if (silent && options.access_log) throw std::invalid_argument("--silent conflicts with --accessLog");
     if (options.cert.empty()!=options.key.empty() || (options.oauth && options.cert.empty()))
         throw std::invalid_argument("TLS requires --cert and --key. Basic OAuth requires TLS.");
+    if (limit_set && !memory) throw std::invalid_argument("--extentMemoryLimit requires --inMemoryPersistence");
+    if (memory && !limit_set) extent_limit=default_limit();
+    if (!memory && location.empty()) location=".";
+    options.access_log=!silent;
     const auto* env=std::getenv("AZURITE_SKIP_API_VERSION_CHECK");
     skip_check=skip_version_check(skip_check,env?env:"");
     return true;

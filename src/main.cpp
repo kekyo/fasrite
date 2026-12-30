@@ -9,6 +9,7 @@
 #include "cli.h"
 #include <array>
 #include <iostream>
+#include <filesystem>
 #include <thread>
 #ifdef _WIN32
 #include <io.h>
@@ -52,6 +53,21 @@ int main(int argc, char** argv) {
         auto settings=initialize(dispatcher,parse_accounts(reader,cli.config,cli.documents));
         for (const auto& item:settings.versions)
             if (!accounts().contains(item.first)) throw std::invalid_argument("Unknown storage account");
+        if (cli.account_path.empty() && !cli.location.empty()) {
+            cli.account_path=cli.location+"/__azurite_db_account_models__.json";
+            if (cli.debug) std::clog<<"No account model store provided, using "<<cli.account_path<<std::endl;
+        }
+        // Reject incompatible account data before creating any service files.
+        if (!cli.location.empty()) {
+            for (const auto* name:{"blob","queue","table"})
+                if (std::filesystem::exists(cli.location+"/__azurite_db_"+name+"__.json"))
+                    throw std::invalid_argument("Azurite workspace detected. Choose a separate --location.");
+        }
+        if (!cli.account_path.empty() && std::filesystem::exists(cli.account_path)) {
+            account_store existing{cli.account_path,false,{},std::nullopt};
+            initialize(dispatcher,existing.persisted(reader));
+        }
+        auto remaining=cli.memory?std::make_shared<uint64_t>(cli.extent_limit):nullptr;
         const string names[]={"blob","queue","table"};
         std::vector<std::unique_ptr<storage>> stores;
         std::array<storage::registry,3> registries;
@@ -62,6 +78,7 @@ int main(int argc, char** argv) {
             for (const auto& [owner,keys]:accounts()) {
                 auto& store=*stores.emplace_back(std::make_unique<storage>(io,cli.grouped,cli.buffers));
                 store.owner=owner;
+                if (i!=2) store.remaining_bytes=remaining;
                 store.skip_api_version_check=cli.skip_check;
 #ifndef _WIN32
                 if (i==0 && digests) store.digests=&*digests;
@@ -78,10 +95,6 @@ int main(int argc, char** argv) {
         if (stores.empty()) throw std::invalid_argument("Unknown service");
         std::optional<account_store> effective;
         if (!registries[0].empty()) {
-            if (cli.account_path.empty() && !cli.location.empty()) {
-                cli.account_path=cli.location+"/__azurite_db_account_models__.json";
-                if (cli.debug) std::clog<<"No account model store provided, using "<<cli.account_path<<std::endl;
-            }
             effective.emplace(cli.account_path,cli.account_path.empty(),std::move(settings.versions),std::nullopt);
             initialize(dispatcher,effective->open(reader));
         }

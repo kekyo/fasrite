@@ -5,8 +5,11 @@
 //
 
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
+import { resolve } from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { testPath } from './paths.ts';
 
 /** Check the same argument contract on native Windows, Wine and Linux. */
@@ -40,6 +43,10 @@ export const checkArguments = async () => {
     }
     for (const args of [
       ['--unknown'],
+      ['--extentMemoryLimit', '1'],
+      ['--inMemoryPersistence', '--extentMemoryLimit=-1'],
+      ['--inMemoryPersistence', '--extentMemoryLimit=nan'],
+      ['--inMemoryPersistence', '--extentMemoryLimit=1e42'],
       ['--port', '65536'],
       ['--queuePort', '-2'],
       ['--blobPort=abc'],
@@ -59,7 +66,73 @@ export const checkArguments = async () => {
       assert(!result.stdout.includes('listening'));
     }
     assert.deepEqual(await readdir(cwd), []);
+    const file = resolve(cwd, '__azurite_db_account_models__.json');
+    const original = '{"collections":[],"databaseVersion":1.5}';
+    await writeFile(file, original);
+    const conflict = run('--port', '0');
+    assert.equal(conflict.status, 1);
+    assert.match(conflict.stderr, /--location/);
+    assert.equal(await readFile(file, 'utf8'), original);
+    assert.deepEqual(await readdir(cwd), [
+      '__azurite_db_account_models__.json',
+    ]);
   } finally {
     await rm(cwd, { recursive: true });
   }
+};
+
+/** Start all three services in an isolated directory using the unified command.
+ * @param cwd Working directory used for all relative paths.
+ * @param args Common CLI arguments.
+ * @param reference Launch the pinned Azurite CLI.
+ * @param exercise Check the announced ports in service order.
+ * @returns Captured diagnostics.
+ */
+export const withUnifiedCLI = async (
+  cwd: string,
+  args: string[],
+  reference: boolean,
+  exercise: (ports: number[]) => Promise<void>
+) => {
+  const wine = process.env.FASRITE_WINE === '1' && !reference;
+  const binary =
+    wine || process.platform === 'win32'
+      ? testPath('windows/fasrite.exe')
+      : testPath('fasrite');
+  const cmd = reference ? process.execPath : wine ? 'wine' : binary;
+  const prefix = reference
+    ? [resolve(import.meta.dirname, '../deps/azurite/dist/src/azurite.js')]
+    : wine
+      ? [binary]
+      : [];
+  const child = spawn(cmd, [...prefix, ...args], {
+    cwd,
+    timeout: 25000,
+    env: { ...process.env, AZURITE_ACCOUNTS: undefined },
+  });
+  let errors = '';
+  child.stderr.on('data', (b) => {
+    errors += b;
+  });
+  const closed = once(child, 'close');
+  try {
+    const ports: number[] = [];
+    for await (const line of createInterface({ input: child.stdout })) {
+      const match =
+        /^Azurite (Blob|Queue|Table) service is successfully listening at https?:\/\/[^:]+:(\d+)$/.exec(
+          line
+        );
+      if (!match) continue;
+      assert.equal(match[1], ['Blob', 'Queue', 'Table'][ports.length]);
+      ports.push(Number(match[2]));
+      if (ports.length === 3) break;
+    }
+    assert.equal(new Set(ports).size, 3, errors);
+    assert(ports.every((p) => p > 0));
+    await exercise(ports);
+  } finally {
+    child.kill(reference ? 'SIGINT' : 'SIGTERM');
+    await closed;
+  }
+  return errors;
 };

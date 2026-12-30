@@ -684,6 +684,10 @@ handler azure_service(storage& store,std::function<promise<void>(const context&,
             co_await out.reply(failure.status,table_error(failure,ctx.id),ctx.common+"Content-Type: application/json;odata=minimalmetadata;charset=utf-8\r\nx-ms-error-code: "+failure.code+"\r\n");
             co_return;
         }
+        // Drain an upload that is already in flight. Closing a socket with
+        // unread bytes can turn the quota response into a TCP reset.
+        if (failure.code=="MemoryExtentStoreAtSizeLimit" && req.get("expect").empty())
+            while (!(co_await in.next()).empty()) {}
         auto message=failure.code;
         if (failure.code=="CannotVerifyCopySource" && failure.status==403)
             message="This request is not authorized to perform this operation using this permission.";

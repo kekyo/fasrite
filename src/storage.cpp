@@ -12,6 +12,7 @@
 #include "metrics.h"
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <filesystem>
 #if defined(FASRITE_TEST) && !defined(_WIN32)
 #include <iostream>
@@ -820,12 +821,48 @@ static size_t transferred(cardio::io_uring_completion event) {
 }
 #endif
 
+// A shared page may outlive its row through snapshots, copies and active reads.
+// Charge logical payload bytes on the I/O dispatcher until its last slice dies.
+struct memory_payload {
+    std::shared_ptr<const string> page;
+    std::shared_ptr<uint64_t> remaining;
+    uint64_t charged=0;
+
+    void reserve(size_t size) {
+        if (!remaining) return;
+        if (size>*remaining) throw http_error{409,"MemoryExtentStoreAtSizeLimit"};
+        *remaining-=size;
+        charged+=size;
+    }
+    void release(size_t size) {
+        if (!charged) return;
+        const auto count=std::min<uint64_t>(size,charged);
+        *remaining+=count;
+        charged-=count;
+    }
+    ~memory_payload() {
+        if (remaining) *remaining+=charged;
+    }
+};
+
+static std::shared_ptr<const string> retain_payload(std::shared_ptr<memory_payload>& owner,
+        const std::shared_ptr<uint64_t>& remaining,std::shared_ptr<const string> page,size_t bytes) {
+    if (!remaining) return page;
+    owner=std::make_shared<memory_payload>();
+    owner->page=std::move(page);
+    owner->remaining=remaining;
+    owner->reserve(bytes);
+    return {owner,owner->page.get()};
+}
+
 promise<void> storage::append(record& row, string_view bytes,const bool* cancel) {
     if (bytes.empty()) co_return;
     row.size += bytes.size();
     if (directory.empty()) {
         metrics::timer elapsed(metrics::copy);
-        row.chunks.push_back({std::make_shared<string>(bytes),0,bytes.size()});
+        std::shared_ptr<memory_payload> owner;
+        auto payload=retain_payload(owner,remaining_bytes,std::make_shared<string>(bytes),bytes.size());
+        row.chunks.push_back({std::move(payload),0,bytes.size()});
         if (metrics::enabled) ++metrics::allocations.calls;
         elapsed.finish(bytes.size());
         co_return;
@@ -917,7 +954,7 @@ bool storage::embed(record& row,string& bytes) const {
     return true;
 }
 
-promise<void> storage::upload(record& row,body_reader& in,bool allow_inline,const observer& consume) {
+promise<void> storage::upload(record& row,body_reader& in,bool allow_inline,const observer& consume,string_view length) {
     string_view first;
     if (allow_inline && !directory.empty()) {
         string prefix;
@@ -935,17 +972,34 @@ promise<void> storage::upload(record& row,body_reader& in,bool allow_inline,cons
         if (!prefix.empty()) co_await append(row,prefix);
     }
     if (directory.empty() || buffers==1) {
+        // A known-size write must not strand capacity in two half-finished
+        // uploads. Transfer its reservation to each retained page as it arrives.
+        memory_payload reservation{nullptr,remaining_bytes};
+        if (remaining_bytes && !length.empty()) {
+            uint64_t size{};
+            auto end=length.data()+length.size();
+            auto parsed=std::from_chars(length.data(),end,size);
+            if (parsed.ec!=std::errc{} || parsed.ptr!=end) throw http_error{400,"InvalidHeaderValue"};
+            reservation.reserve(size);
+        }
+        std::shared_ptr<memory_payload> retained;
         for (;;) {
             auto part=std::exchange(first,{});
             if (part.empty()) part=co_await in.next();
             if (part.empty()) co_return;
             if (auto pending=consume(part)) co_await *pending;
+            reservation.release(part.size());
             if (directory.empty() && in.retain) {
                 if (auto page=in.retain()) {
                     const auto offset=static_cast<size_t>(part.data()-page->data());
                     if (!row.chunks.empty() && row.chunks.back().memory==page &&
-                        row.chunks.back().offset+row.chunks.back().size==offset) row.chunks.extend(part.size());
-                    else row.chunks.push_back({std::move(page),offset,part.size()});
+                        row.chunks.back().offset+row.chunks.back().size==offset) {
+                        if (retained) retained->reserve(part.size());
+                        row.chunks.extend(part.size());
+                    } else {
+                        auto owned=retain_payload(retained,remaining_bytes,std::move(page),part.size());
+                        row.chunks.push_back({std::move(owned),offset,part.size()});
+                    }
                     row.size+=part.size();
                     continue;
                 }

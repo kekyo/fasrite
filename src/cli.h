@@ -16,6 +16,7 @@ struct command_line {
     bool specified_port=false,per_service=false,benchmark=false,versioning=false;
     bool grouped=false,debug=false,skip_check=false,memory=false,silent=false;
     size_t buffers=2;
+    uint64_t extent_limit=0;
 #ifndef _WIN32
     unsigned hash_workers=0;
 #endif
