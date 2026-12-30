@@ -1,6 +1,23 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
+import { isAbsolute } from 'node:path';
+
+/** Start a native or cross-compiled test process.
+ * @param args Native server arguments.
+ * @returns Child with its startup stream.
+ */
+export const launchServer = (args: string[]) => {
+  const wine = process.env.FASRITE_WINE === '1';
+  const command = wine ? 'wine' : 'build/fasrite';
+  const argv = wine
+    ? [
+        'build/windows/fasrite.exe',
+        ...args.map((x) => (isAbsolute(x) ? 'Z:' + x : x)),
+      ]
+    : args;
+  return spawn(command, argv, { stdio: ['ignore', 'pipe', 'inherit'] });
+};
 
 /**
  * Start a test server on loopback.
@@ -9,9 +26,7 @@ import { createInterface } from 'node:readline';
  * @returns Listening port and an asynchronous stop function.
  */
 export const startServerAt = async (port: number, ...args: string[]) => {
-  const child = spawn('build/fasrite', [...args, '--port', String(port)], {
-    stdio: ['ignore', 'pipe', 'inherit'],
-  });
+  const child = launchServer([...args, '--port', String(port)]);
   const exited = once(child, 'exit');
   const lines = createInterface({ input: child.stdout });
   try {

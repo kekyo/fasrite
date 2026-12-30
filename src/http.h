@@ -1,5 +1,10 @@
 #pragma once
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <mswsock.h>
+#include <ws2tcpip.h>
+#endif
 #include <cardio.h>
 #include <cstdint>
 #include <functional>
@@ -9,6 +14,13 @@
 #include <vector>
 
 namespace fasrite {
+#ifdef _WIN32
+using io_engine=cardio::io_completion_port;
+using socket_id=SOCKET;
+#else
+using io_engine=cardio::io_uring;
+using socket_id=int;
+#endif
 using cardio::promise;
 using std::string;
 using std::string_view;
@@ -78,5 +90,5 @@ struct security {
 /// @param handle Handler retained for all accepted connections.
 /// @param options Transport configuration.
 /// @return A root promise which runs for the lifetime of the server.
-promise<void> listen_http(cardio::io_uring& io, uint16_t port, handler handle, security options = {});
+promise<void> listen_http(io_engine& io, uint16_t port, handler handle, security options = {});
 } // namespace fasrite

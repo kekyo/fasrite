@@ -32,7 +32,7 @@ bench-http: build/fasrite
 	node benchmarks/http.ts
 
 clean:
-	$(RM) $(OBJECTS) $(OBJECTS:.o=.d) build/fasrite
+	$(RM) $(OBJECTS) $(OBJECTS:.o=.d) build/fasrite $(WIN_OBJECTS) $(WIN_OBJECTS:.o=.d) build/windows/fasrite.exe
 
 -include $(OBJECTS:.o=.d)
 
@@ -58,3 +58,35 @@ bench-stream: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 .PHONY: compatibility-all
 compatibility-all: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js inventory
 	SERVICE=all SUITE=all node tests/compatibility/runner/official.ts
+
+# Cross compile against the mingw64 OpenSSL and libxml2 development packages.
+WIN_PREFIX ?= build/cross/mingw64
+WIN_CXX ?= x86_64-w64-mingw32-g++-posix
+WIN_CC ?= x86_64-w64-mingw32-gcc-posix
+WIN_CPPFLAGS = -Isrc -isystem deps/cardio/include -isystem deps/llhttp/include -isystem deps/json/single_include \
+	-isystem $(WIN_PREFIX)/include -isystem $(WIN_PREFIX)/include/libxml2 -D_WIN32_WINNT=0x0A00 -DWIN32_LEAN_AND_MEAN -DNOMINMAX
+WIN_OBJECTS = $(OBJECTS:build/%=build/windows/%)
+.PHONY: windows
+windows: build/windows/fasrite.exe
+
+build/windows/%.o: src/%.cpp
+	@mkdir -p $(@D)
+	$(WIN_CXX) $(WIN_CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+build/windows/llhttp/%.o: deps/llhttp/src/%.c deps/llhttp/include/llhttp.h
+	@mkdir -p $(@D)
+	$(WIN_CC) $(WIN_CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+build/windows/fasrite.exe: $(WIN_OBJECTS)
+	$(WIN_CXX) -static-libstdc++ -static-libgcc $^ -L$(WIN_PREFIX)/lib -lssl -lcrypto -lxml2 -lmswsock -lws2_32 -luser32 -o $@
+
+-include $(WIN_OBJECTS:.o=.d)
+
+.PHONY: windows-runtime test-wine
+windows-runtime: windows
+	cp "$$($(WIN_CXX) -print-file-name=libwinpthread-1.dll)" build/windows/
+	cp $(addprefix $(WIN_PREFIX)/bin/,libcrypto-3-x64.dll libssl-3-x64.dll libxml2-2.dll liblzma-5.dll libiconv-2.dll zlib1.dll) build/windows/
+
+test-wine: windows-runtime node_modules/.package-lock.json deps/azurite/dist/tests/blob/apis/blockblob.test.js
+	npm run check
+	WINEARCH=win64 WINEPREFIX="$(CURDIR)/build/wine" WINEDEBUG=-all FASRITE_WINE=1 npm test

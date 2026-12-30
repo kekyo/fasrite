@@ -2,9 +2,11 @@
 #include <llhttp.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
+#ifndef _WIN32
 #include <arpa/inet.h>
 #include <netinet/tcp.h>
 #include <unistd.h>
+#endif
 #include <array>
 #include <chrono>
 #include <iostream>
@@ -54,6 +56,17 @@ static const char* reason(int status) {
     }
 }
 
+#ifdef _WIN32
+static void checked(int value) {
+    if (value==SOCKET_ERROR) throw std::system_error(WSAGetLastError(),std::system_category());
+}
+
+static socket_id create_socket() {
+    auto s=WSASocketW(AF_INET,SOCK_STREAM,IPPROTO_TCP,nullptr,0,WSA_FLAG_OVERLAPPED);
+    if (s==INVALID_SOCKET) checked(SOCKET_ERROR);
+    return s;
+}
+#else
 static int checked(int value) {
     if (value < 0) throw std::system_error(errno, std::generic_category());
     return value;
@@ -63,17 +76,24 @@ static int completed(cardio::io_uring_completion result) {
     if (result.result < 0) throw std::system_error(-result.result, std::generic_category());
     return result.result;
 }
+#endif
 
 struct socket_handle {
-    int fd;
-    explicit socket_handle(int value) : fd(value) {}
+    socket_id fd;
+    explicit socket_handle(socket_id value) : fd(value) {}
     socket_handle(const socket_handle&) = delete;
     socket_handle& operator=(const socket_handle&) = delete;
-    ~socket_handle() { ::close(fd); }
+    ~socket_handle() {
+#ifdef _WIN32
+        if (fd!=INVALID_SOCKET) closesocket(fd);
+#else
+        ::close(fd);
+#endif
+    }
 };
 
 struct activity {
-    int fd;
+    socket_id fd;
     std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
 };
 
@@ -88,7 +108,11 @@ static promise<void> watch(std::weak_ptr<activity> weak) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - active->last).count();
         if (elapsed >= 60000) {
+#ifdef _WIN32
+            ::shutdown(active->fd, SD_BOTH);
+#else
             ::shutdown(active->fd, SHUT_RDWR);
+#endif
             co_return;
         }
         delay = 60000 - elapsed;
@@ -96,7 +120,7 @@ static promise<void> watch(std::weak_ptr<activity> weak) {
 }
 
 class connection {
-    cardio::io_uring& io;
+    io_engine& io;
     socket_handle socket;
     std::unique_ptr<SSL,decltype(&SSL_free)> tls{nullptr,SSL_free};
     bool oauth;
@@ -155,9 +179,22 @@ class connection {
     }
 
     promise<int> receive_raw(std::span<char> bytes) {
+#ifdef _WIN32
+        // Client sockets can be closed and reused. Keep them off the port's
+        // persistent association list and use a per-operation event instead.
+        WSABUF buffer{static_cast<ULONG>(bytes.size()),bytes.data()};
+        DWORD flags=0;
+        auto result=co_await cardio::win32::submit(reinterpret_cast<HANDLE>(socket.fd),
+            [&](HANDLE,OVERLAPPED& op)->DWORD {
+                if (WSARecv(socket.fd,&buffer,1,nullptr,&flags,&op,nullptr)==0) return ERROR_SUCCESS;
+                return WSAGetLastError();
+            });
+        int n=static_cast<int>(result.bytes_transferred);
+#else
         const int n = co_await io.submit<int>([this,bytes](io_uring_sqe* sqe) {
             io_uring_prep_recv(sqe, socket.fd, bytes.data(), bytes.size(), 0);
         }, completed);
+#endif
         if (!n) throw std::system_error(ECONNRESET, std::generic_category());
         active->last = std::chrono::steady_clock::now();
         co_return n;
@@ -166,16 +203,26 @@ class connection {
     promise<void> send_raw(string_view data) {
         while (!data.empty()) {
             auto part = data.substr(0, 1024 * 1024);
+#ifdef _WIN32
+            WSABUF buffer{static_cast<ULONG>(part.size()),const_cast<char*>(part.data())};
+            auto result=co_await cardio::win32::submit(reinterpret_cast<HANDLE>(socket.fd),
+                [&](HANDLE,OVERLAPPED& op)->DWORD {
+                    if (WSASend(socket.fd,&buffer,1,nullptr,0,&op,nullptr)==0) return ERROR_SUCCESS;
+                    return WSAGetLastError();
+                });
+            int n=static_cast<int>(result.bytes_transferred);
+#else
             int n = co_await io.submit<int>([this, part](io_uring_sqe* sqe) {
                 io_uring_prep_send(sqe, socket.fd, part.data(), part.size(), MSG_NOSIGNAL);
             }, completed);
+#endif
             if (n == 0) throw std::system_error(EPIPE, std::generic_category());
             active->last = std::chrono::steady_clock::now();
             data.remove_prefix(n);
         }
     }
 
-    // The TLS engine owns only memory BIOs. All socket I/O stays on the ring.
+    // The TLS engine owns only memory BIOs. All socket I/O stays on cardio.
     promise<void> exchange_tls(int error) {
         auto output=SSL_get_wbio(tls.get());
         std::array<char,16384> block;
@@ -294,7 +341,7 @@ class connection {
         } while (keep);
     }
 
-    connection(cardio::io_uring& queue, int fd, SSL_CTX* context, bool basic)
+    connection(io_engine& queue, socket_id fd, SSL_CTX* context, bool basic)
         : io(queue), socket(fd), oauth(basic), active(std::make_shared<activity>(activity{fd})) {
         if (context) {
             tls.reset(SSL_new(context));
@@ -307,7 +354,7 @@ class connection {
     }
 
 public:
-    static promise<void> serve(cardio::io_uring& io, int fd, handler handle, SSL_CTX* context, bool basic) {
+    static promise<void> serve(io_engine& io, socket_id fd, handler handle, SSL_CTX* context, bool basic) {
         connection client(io, fd,context,basic);
         cardio::fire_and_forget(watch(client.active));
         int status = 0;
@@ -334,7 +381,7 @@ public:
     }
 };
 
-promise<void> listen_http(cardio::io_uring& io, uint16_t port, handler handle, security options) {
+promise<void> listen_http(io_engine& io, uint16_t port, handler handle, security options) {
     std::unique_ptr<SSL_CTX,decltype(&SSL_CTX_free)> context(nullptr,SSL_CTX_free);
     if (!options.cert.empty()) {
         context.reset(SSL_CTX_new(TLS_server_method()));
@@ -344,10 +391,15 @@ promise<void> listen_http(cardio::io_uring& io, uint16_t port, handler handle, s
             SSL_CTX_check_private_key(context.get())!=1)
             throw std::runtime_error("Unable to load TLS certificate and private key");
     }
-    socket_handle listener(checked(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)));
     const int yes = 1;
+#ifdef _WIN32
+    socket_handle listener(create_socket());
+    checked(setsockopt(listener.fd,SOL_SOCKET,SO_EXCLUSIVEADDRUSE,reinterpret_cast<const char*>(&yes),sizeof(yes)));
+#else
+    socket_handle listener(checked(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)));
     checked(setsockopt(listener.fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)));
     checked(setsockopt(listener.fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes)));
+#endif
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -359,9 +411,27 @@ promise<void> listen_http(cardio::io_uring& io, uint16_t port, handler handle, s
     checked(::getsockname(listener.fd, addr, &length));
     std::cout << "Listening on 127.0.0.1:" << ntohs(address.sin_port) << std::endl;
     for (;;) {
-        int fd = co_await io.submit<int>([&listener](io_uring_sqe* sqe) {
+#ifdef _WIN32
+        // Only the listener has a stable handle for the lifetime of the port.
+        socket_handle client(create_socket());
+        constexpr DWORD space=sizeof(sockaddr_in)+16;
+        std::array<char,space*2> buffer{};
+        auto event=co_await cardio::iocps::submit(io,reinterpret_cast<HANDLE>(listener.fd),
+            [&](HANDLE,OVERLAPPED& op)->DWORD {
+                DWORD received=0;
+                if (AcceptEx(listener.fd,client.fd,buffer.data(),0,space,space,&received,&op)) return ERROR_SUCCESS;
+                return WSAGetLastError();
+            });
+        if (event.error==ERROR_NETNAME_DELETED || event.error==WSAECONNRESET) continue;
+        if (event.error) throw std::system_error(event.error,std::system_category());
+        checked(setsockopt(client.fd,SOL_SOCKET,SO_UPDATE_ACCEPT_CONTEXT,reinterpret_cast<const char*>(&listener.fd),sizeof(listener.fd)));
+        checked(setsockopt(client.fd,IPPROTO_TCP,TCP_NODELAY,reinterpret_cast<const char*>(&yes),sizeof(yes)));
+        auto fd=std::exchange(client.fd,INVALID_SOCKET);
+#else
+        socket_id fd = co_await io.submit<int>([&listener](io_uring_sqe* sqe) {
             io_uring_prep_accept(sqe, listener.fd, nullptr, nullptr, SOCK_CLOEXEC);
         }, completed);
+#endif
         cardio::fire_and_forget(connection::serve(io, fd, handle,context.get(),options.oauth));
     }
 }

@@ -2,13 +2,17 @@
 #include <algorithm>
 #include <array>
 #include <filesystem>
+#ifndef _WIN32
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 namespace fasrite {
+#ifndef _WIN32
 namespace fs = cardio::io_urings;
+#endif
 
 // Each allocation owns [first,end). Publication only drops the old reference
 // after the replacing transaction is durable. Readers and snapshots also pin it.
@@ -159,7 +163,63 @@ void storage::replay(string_view bytes, bool snapshot) {
     }
 }
 
-static promise<void> make_directory(cardio::io_uring& io, string path) {
+#ifdef _WIN32
+static void checked_file(BOOL ok) {
+    if (!ok) throw std::system_error(GetLastError(),std::system_category());
+}
+
+static HANDLE open_file(const string& path,DWORD disposition) {
+    HANDLE file=CreateFileW(std::filesystem::path(path).c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,
+        disposition,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OVERLAPPED,nullptr);
+    checked_file(file!=INVALID_HANDLE_VALUE);
+    return file;
+}
+
+static uint64_t file_length(HANDLE handle) {
+    LARGE_INTEGER size{};
+    checked_file(GetFileSizeEx(handle,&size));
+    return size.QuadPart;
+}
+
+struct local_file {
+    HANDLE handle;
+    explicit local_file(HANDLE file):handle(file) {}
+    local_file(const local_file&)=delete;
+    local_file& operator=(const local_file&)=delete;
+    ~local_file(){CloseHandle(handle);}
+};
+
+static promise<string> load(string path) {
+    if (!std::filesystem::exists(path)) co_return string{};
+    local_file file(open_file(path,OPEN_EXISTING));
+    string content(file_length(file.handle),'\0');
+    auto bytes=std::as_writable_bytes(std::span(content));
+    while (!bytes.empty()) {
+        auto n=co_await cardio::win32::read(file.handle,bytes.first(std::min<size_t>(bytes.size(),1<<20)),content.size()-bytes.size());
+        if (!n) throw std::runtime_error("Short metadata read");
+        bytes=bytes.subspan(n);
+    }
+    co_return content;
+}
+
+static promise<void> save(HANDLE file,string content,uint64_t& offset) {
+    auto bytes=std::as_bytes(std::span(content));
+    while (!bytes.empty()) {
+        auto n=co_await cardio::win32::write(file,bytes.first(std::min<size_t>(bytes.size(),1<<20)),offset);
+        if (!n) throw std::runtime_error("Short metadata write");
+        offset+=n;
+        bytes=bytes.subspan(n);
+    }
+    checked_file(FlushFileBuffers(file));
+}
+
+storage::~storage() {
+    if (journal!=INVALID_HANDLE_VALUE) CloseHandle(journal);
+    if (data!=INVALID_HANDLE_VALUE) CloseHandle(data);
+    if (folder!=INVALID_HANDLE_VALUE) CloseHandle(folder);
+}
+#else
+static promise<void> make_directory(io_engine& io, string path) {
     try {
         co_await fs::mkdir(io, path, 0700);
     } catch (const std::system_error& e) {
@@ -167,7 +227,7 @@ static promise<void> make_directory(cardio::io_uring& io, string path) {
     }
 }
 
-static promise<string> load(cardio::io_uring& io, string path) {
+static promise<string> load(io_engine& io, string path) {
     int fd;
     try {
         fd = co_await fs::open(io, path, O_RDONLY | O_CLOEXEC);
@@ -191,7 +251,7 @@ static promise<string> load(cardio::io_uring& io, string path) {
     co_return content;
 }
 
-static promise<void> save(cardio::io_uring& io, int fd, string content) {
+static promise<void> save(io_engine& io, int fd, string content) {
     auto bytes = std::as_bytes(std::span(content));
     while (!bytes.empty()) {
         auto n = co_await fs::write(io, fd, bytes.first(std::min<size_t>(bytes.size(), 1<<20)));
@@ -206,10 +266,22 @@ storage::~storage() {
     if (data >= 0) ::close(data);
     if (folder >= 0) ::close(folder);
 }
+#endif
 
 promise<void> storage::restore(string root, string service) {
     if (root.empty()) co_return;
     directory = root + "/" + service + "/";
+#ifdef _WIN32
+    std::filesystem::create_directories(directory);
+    folder=open_file(directory+".lock",OPEN_ALWAYS);
+    if (service!="table") {
+        std::filesystem::create_directories(directory+"extents");
+        data=open_file(directory+"extents/00000001.dat",OPEN_ALWAYS);
+        tail=file_length(data);
+    }
+    auto snapshot=co_await load(directory+"metadata.snapshot");
+    auto log=co_await load(directory+"metadata.journal");
+#else
     std::filesystem::path current;
     for (auto& part : std::filesystem::path(directory)) {
         current /= part;
@@ -229,6 +301,7 @@ promise<void> storage::restore(string root, string service) {
     }
     auto snapshot = co_await load(io,directory + "metadata.snapshot");
     auto log = co_await load(io,directory + "metadata.journal");
+#endif
     replay(snapshot, true);
     replay(log, false);
     restore_ranges();
@@ -239,6 +312,18 @@ promise<void> storage::checkpoint() {
     string payload;
     for (auto& [key,row] : rows) encode(payload,key,&row);
     const auto next = directory + "metadata.next";
+#ifdef _WIN32
+    {
+        local_file file(open_file(next,CREATE_ALWAYS));
+        uint64_t offset=0;
+        co_await save(file.handle,frame(sequence,std::move(payload)),offset);
+    }
+    checked_file(MoveFileExW(std::filesystem::path(next).c_str(),std::filesystem::path(directory+"metadata.snapshot").c_str(),
+        MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH));
+    if (journal!=INVALID_HANDLE_VALUE) checked_file(CloseHandle(std::exchange(journal,INVALID_HANDLE_VALUE)));
+    journal=open_file(directory+"metadata.journal",CREATE_ALWAYS);
+    journal_offset=0;
+#else
     auto fd = co_await fs::open(io,next,O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC,0600);
     try {
         co_await save(io,fd,frame(sequence,std::move(payload)));
@@ -252,18 +337,21 @@ promise<void> storage::checkpoint() {
     if (journal >= 0) co_await fs::close(io,std::exchange(journal,-1));
     journal = co_await fs::open(io,directory+"metadata.journal",O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC,0600);
     co_await fs::fsync(io,folder);
+#endif
 }
 
+#ifndef _WIN32
 static size_t transferred(cardio::io_uring_completion event) {
     if (event.result < 0) throw std::system_error(-event.result,std::generic_category());
     if (event.result == 0) throw std::runtime_error("Short extent transfer");
     return event.result;
 }
+#endif
 
 promise<void> storage::append(record& row, string_view bytes) {
     if (bytes.empty()) co_return;
     row.size += bytes.size();
-    if (data < 0) {
+    if (directory.empty()) {
         row.chunks.push_back({std::make_shared<string>(bytes),0,bytes.size()});
         co_return;
     }
@@ -283,9 +371,15 @@ promise<void> storage::append(record& row, string_view bytes) {
             row.chunks.back().pin->end+=length;
         } else row.chunks.push_back({nullptr,pos,length,std::make_shared<allocation>(available,pos,pos+length)});
         while (length) {
+#ifdef _WIN32
+            auto chunk=std::as_bytes(std::span(bytes.data(),std::min<uint64_t>(65536,length)));
+            auto n=co_await cardio::iocps::write(io,data,chunk,pos);
+            if (!n) throw std::runtime_error("Short extent write");
+#else
             auto n = co_await io.submit<size_t>([this,bytes,pos,length](io_uring_sqe* sqe) {
                 io_uring_prep_write(sqe, data, bytes.data(), std::min<uint64_t>(65536,length), pos);
             }, transferred);
+#endif
             pos += n;
             length -= n;
             bytes.remove_prefix(n);
@@ -312,9 +406,14 @@ promise<void> storage::send(const record& row, response_writer& out) {
         buffer.resize(65536);
         for (uint64_t done = 0; done < chunk.size;) {
             auto length = std::min<uint64_t>(buffer.size(),chunk.size - done);
+#ifdef _WIN32
+            auto n=co_await cardio::iocps::read(io,data,std::as_writable_bytes(std::span(buffer).first(length)),chunk.offset+done);
+            if (!n) throw std::runtime_error("Short extent read");
+#else
             auto n = co_await io.submit<size_t>([this, &buffer,length,pos=chunk.offset+done](io_uring_sqe* sqe) {
                 io_uring_prep_read(sqe,data,buffer.data(),length,pos);
             },transferred);
+#endif
             co_await out.write(string_view(buffer).substr(0,n));
             done += n;
         }
@@ -323,7 +422,7 @@ promise<void> storage::send(const record& row, response_writer& out) {
 
 promise<void> storage::commit(changes batch) {
     if (failed) throw std::runtime_error("Storage needs recovery");
-    if (journal >= 0) {
+    if (!directory.empty()) {
         try {
             if (sequence && sequence % 128 == 0) co_await checkpoint();
             string payload;
@@ -332,8 +431,13 @@ promise<void> storage::commit(changes batch) {
                 encode(payload,key,row ? &*row : nullptr);
                 sync |= row && !row->chunks.empty();
             }
+#ifdef _WIN32
+            if (sync) checked_file(FlushFileBuffers(data));
+            co_await save(journal,frame(++sequence,std::move(payload)),journal_offset);
+#else
             if (sync) co_await fs::fsync(io,data);
             co_await save(io,journal,frame(++sequence,std::move(payload)));
+#endif
         } catch (...) {
             // Never append after an uncertain or partial transaction.
             failed = true;

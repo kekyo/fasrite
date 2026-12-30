@@ -42,8 +42,15 @@ int main(int argc, char** argv) {
         }
         if (options.cert.empty()!=options.key.empty() || (options.oauth && options.cert.empty()))
             throw std::invalid_argument("TLS requires --cert and --key. Basic OAuth requires TLS.");
+#ifdef _WIN32
+        WSADATA winsock{};
+        if (WSAStartup(MAKEWORD(2,2),&winsock)) throw std::runtime_error("Winsock initialization failed");
+        struct cleanup { ~cleanup(){WSACleanup();} } winsock_cleanup;
+        cardio::dispatcher_host_win32 dispatcher(cardio::dispatcher_thread_policy::current_thread);
+#else
         cardio::dispatcher_host dispatcher;
-        cardio::io_uring io(1024);
+#endif
+        io_engine io(1024);
         if (service.empty()) service=specified_port || benchmark?"blob":"all";
         if (service=="all" && port>65533) throw std::invalid_argument("Insufficient port range");
         if (benchmark && service!="blob") throw std::invalid_argument("Echo requires a single listener");

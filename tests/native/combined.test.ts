@@ -1,5 +1,5 @@
 import { test, expect } from 'vitest';
-import { spawn } from 'node:child_process';
+import { launchServer } from '../server.ts';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import {
@@ -10,9 +10,7 @@ import {
 } from '../compatibility/adapter/account.ts';
 
 test('serve all three protocols in one process with independent stores', async () => {
-  const process = spawn('build/fasrite', ['--service', 'all', '--port', '0'], {
-    stdio: ['ignore', 'pipe', 'inherit'],
-  });
+  const process = launchServer(['--service', 'all', '--port', '0']);
   const exit = once(process, 'exit');
   try {
     const ports = [];

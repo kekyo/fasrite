@@ -1,8 +1,34 @@
 #pragma once
 #include "storage.h"
 #include <ctime>
+#ifdef _WIN32
+#include <iomanip>
+#include <sstream>
+#endif
 
 namespace fasrite {
+#ifdef _WIN32
+/// Convert epoch seconds to UTC using the Windows runtime.
+/// @param stamp Epoch time.
+/// @param out Broken-down UTC output.
+inline void gmtime_r(const time_t* stamp,std::tm* out) { gmtime_s(out,stamp); }
+/// Convert a UTC time to epoch seconds.
+/// @param value Broken-down time.
+/// @return Unix time.
+inline time_t timegm(std::tm* value) {return _mkgmtime(value);}
+/// Parse a UTC date, preserving its unconsumed suffix.
+/// @param input Date string.
+/// @param format Date format.
+/// @param out Parsed fields.
+/// @return Suffix or null for a malformed input.
+inline const char* strptime(const char* input,const char* format,std::tm* out) {
+    std::istringstream stream(input);
+    stream.imbue(std::locale::classic());
+    stream>>std::get_time(out,format);
+    if (stream.fail()) return nullptr;
+    return input+(stream.eof()?std::char_traits<char>::length(input):static_cast<size_t>(stream.tellg()));
+}
+#endif
 /// Development account used by the official emulator and SDK.
 inline constexpr string_view account = "devstoreaccount1";
 

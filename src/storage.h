@@ -37,9 +37,14 @@ uint64_t crc64(string_view input, uint64_t previous = 0);
 
 /// Service-local index with optional journal and immutable file extents.
 class storage {
-    cardio::io_uring& io;
+    io_engine& io;
     string directory;
+#ifdef _WIN32
+    HANDLE data = INVALID_HANDLE_VALUE, journal = INVALID_HANDLE_VALUE, folder = INVALID_HANDLE_VALUE;
+    uint64_t journal_offset = 0;
+#else
     int data = -1, journal = -1, folder = -1;
+#endif
     uint64_t tail = 0, sequence = 0;
     std::shared_ptr<free_ranges> available = std::make_shared<free_ranges>();
     void restore_ranges();
@@ -49,7 +54,7 @@ class storage {
 public:
     /// Create an empty store.
     /// @param queue Shared dispatcher ring.
-    explicit storage(cardio::io_uring& queue) : io(queue) {}
+    explicit storage(io_engine& queue) : io(queue) {}
     storage(const storage&) = delete;
     storage& operator=(const storage&) = delete;
     ~storage();
