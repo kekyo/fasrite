@@ -3,12 +3,13 @@ import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 
 /**
- * Start a test server with a kernel-assigned loopback port.
+ * Start a test server on loopback.
+ * @param port Desired port or zero for an ephemeral port.
  * @param args Command-line options before the port option.
  * @returns Listening port and an asynchronous stop function.
  */
-export const startServer = async (...args: string[]) => {
-  const child = spawn('build/fasrite', [...args, '--port', '0'], {
+export const startServerAt = async (port: number, ...args: string[]) => {
+  const child = spawn('build/fasrite', [...args, '--port', String(port)], {
     stdio: ['ignore', 'pipe', 'inherit'],
   });
   const exited = once(child, 'exit');
@@ -31,3 +32,9 @@ export const startServer = async (...args: string[]) => {
     throw error;
   }
 };
+
+/** Start a server on a kernel-assigned port.
+ * @param args Server flags.
+ * @returns Disposable server.
+ */
+export const startServer = (...args: string[]) => startServerAt(0, ...args);

@@ -46,7 +46,7 @@ inventory: node_modules/.package-lock.json
 	node tests/compatibility/runner/inventory.ts
 
 compatibility: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js inventory
-	node tests/compatibility/runner/blob.ts
+	node tests/compatibility/runner/official.ts
 
 .PHONY: bench-blob
 bench-blob: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
@@ -55,3 +55,6 @@ bench-blob: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 .PHONY: bench-stream
 bench-stream: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	node benchmarks/stream.ts
+.PHONY: compatibility-all
+compatibility-all: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js inventory
+	SERVICE=all SUITE=all node tests/compatibility/runner/official.ts
