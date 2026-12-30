@@ -97,3 +97,33 @@ for (const phase of ['before', 'during'])
       }
     }
   );
+
+test('large memory uploads retain only the decoded slices and reuse their original storage', async () => {
+  const server = await startServer('--metrics');
+  try {
+    const c = container(server.port);
+    await c.create();
+    const blob = c.getBlockBlobClient('shared');
+    const sample = async () =>
+      await (
+        await fetch('http://127.0.0.1:' + server.port + '/__fasrite/metrics')
+      ).json();
+    const data = randomBytes(4 * 1024 * 1024 + 17);
+    await sample();
+    await blob.upload(data, data.length);
+    const stats = await sample();
+    expect(stats.copy.bytes).toBeLessThan(data.length);
+    expect(stats.allocations.calls).toBeLessThan(64);
+    const id = (await blob.createSnapshot()).snapshot!;
+    await blob.upload('replacement', 11);
+    const saved = blob.withSnapshot(id);
+    expect((await saved.downloadToBuffer()).equals(data)).toBe(true);
+    expect(
+      (await saved.downloadToBuffer(12345, 654321)).equals(
+        data.subarray(12345, 666666)
+      )
+    ).toBe(true);
+  } finally {
+    await server.stop();
+  }
+});

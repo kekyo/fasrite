@@ -465,6 +465,16 @@ promise<void> storage::upload(record& row,body_reader& in,const std::function<vo
             auto part=co_await in.next();
             if (part.empty()) co_return;
             consume(part);
+            if (directory.empty() && in.retain) {
+                if (auto page=in.retain()) {
+                    const auto offset=static_cast<size_t>(part.data()-page->data());
+                    if (!row.chunks.empty() && row.chunks.back().memory==page &&
+                        row.chunks.back().offset+row.chunks.back().size==offset) row.chunks.back().size+=part.size();
+                    else row.chunks.push_back({std::move(page),offset,part.size()});
+                    row.size+=part.size();
+                    continue;
+                }
+            }
             co_await append(row,part);
         }
     }
@@ -489,9 +499,11 @@ promise<void> storage::upload(record& row,body_reader& in,const std::function<vo
             }
             if (part.empty()) break;
             auto& slot=slots[(head+count)%slots.size()];
-            if (in.take) in.take(slot.buffer);
+            auto size=part.size();
+            size_t offset=0;
+            if (in.take) offset=in.take(slot.buffer);
             else slot.buffer.assign(part);
-            slot.operation.emplace(append(slot.payload,slot.buffer,&cancel));
+            slot.operation.emplace(append(slot.payload,string_view(slot.buffer).substr(offset,size),&cancel));
             ++count;
         }
     } catch (...) { failure=std::current_exception(); }
