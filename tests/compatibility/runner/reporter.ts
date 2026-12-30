@@ -1,3 +1,4 @@
+import { registered, verifiedTarget } from './registration.ts';
 import { takeCalls } from '../adapter/native.ts';
 import { writeFileSync } from 'node:fs';
 import type { EventEmitter } from 'node:events';
@@ -7,6 +8,7 @@ type Result = {
   title: string;
   fullTitle: string;
   duration?: number;
+  line?: number;
   port?: number;
   driver?: string;
   calls?: string[];
@@ -23,6 +25,11 @@ class Reporter {
     runner: EventEmitter,
     options: { reporterOption: { output: string } }
   ) {
+    const cases = [...registered.values()];
+    writeFileSync(
+      options.reporterOption.output,
+      JSON.stringify({ registered: cases }, null, 2)
+    );
     const passes: Result[] = [],
       failures: Result[] = [],
       pending: Result[] = [];
@@ -36,13 +43,20 @@ class Reporter {
           response?: { status?: number; headers?: Record<string, string> };
         }
       ) => {
+        const source = registered.get(test);
+        if (source?.unsupported && dest === pending) return;
         const calls = takeCalls();
+        let target = dest;
         if (
           dest === passes &&
           process.env.FASRITE_NATIVE_SUITE &&
-          !calls.length
+          !verifiedTarget(
+            process.env.FASRITE_NATIVE_SUITE,
+            calls,
+            source?.line ?? 0
+          )
         ) {
-          dest = failures;
+          target = failures;
           error = Error('Missing native operation');
         }
         const status = error?.statusCode ?? error?.response?.status;
@@ -51,7 +65,8 @@ class Reporter {
         const summary = [status, code, error?.message]
           .filter(Boolean)
           .join(' ');
-        dest.push({
+        target.push({
+          line: source?.line,
           title: test.title,
           fullTitle: test.fullTitle(),
           duration: test.duration,
@@ -73,7 +88,11 @@ class Reporter {
       };
       writeFileSync(
         options.reporterOption.output,
-        JSON.stringify({ stats, passes, failures, pending }, null, 2)
+        JSON.stringify(
+          { registered: cases, stats, passes, failures, pending },
+          null,
+          2
+        )
       );
     });
   }

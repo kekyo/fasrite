@@ -9,6 +9,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { unsupportedReason, type Registration } from './registration.ts';
 import { startConfiguredServerAt } from '../../server.ts';
 import {
   account,
@@ -31,6 +32,8 @@ const selection =
       ? 'messages'
       : 'table');
 const all = selection === 'all';
+if (all && process.env.CASES)
+  throw Error('Select a single suite to filter cases');
 const extra = new Set([
   'blob/authentication',
   'blob/blobCorsRequest',
@@ -54,6 +57,7 @@ const extra = new Set([
   'table/KeepAlive/tableKeepAliveTimeout',
 ]);
 const results: object[] = [];
+const registered: object[] = [];
 let executed = 0,
   passes = 0,
   failed = 0,
@@ -195,6 +199,7 @@ for (const suite of inventory) {
       HOME: path,
       NO_PROXY: '*',
       AZURITE_RUN_VERSIONING_CONTRACT_TESTS: '1',
+      FASRITE_SUITE: name,
       FASRITE_NATIVE_DRIVER: native
         ? resolve('build/native-driver')
         : undefined,
@@ -223,6 +228,7 @@ for (const suite of inventory) {
     const child = spawn(
       process.execPath,
       [
+        '--enable-source-maps',
         '--import',
         resolve(
           'tests/compatibility/adapter/' +
@@ -246,7 +252,7 @@ for (const suite of inventory) {
         resolve('tests/compatibility/runner/reporter.ts'),
         '--reporter-option',
         'output=' + report,
-        resolve('deps/azurite/dist/tests/' + name + '.test.js'),
+        resolve('tests/compatibility/runner/suite.ts'),
       ],
       {
         cwd: path,
@@ -260,7 +266,46 @@ for (const suite of inventory) {
     const [code, signal] = await once(child, 'exit');
     if (signal) throw new Error('Test process stopped by ' + signal);
     const result = JSON.parse(await readFile(report, 'utf8'));
+    const cases: Registration[] = result.registered;
+    for (const item of cases) registered.push({ file: suite.path, ...item });
+    for (const declaration of suite.declarations) {
+      if (declaration.exclusion) continue;
+      const reason =
+        unsupportedReason(name, declaration.line) ??
+        (!cases.some((item) => item.line === declaration.line)
+          ? 'Not registered in this mode by the upstream fixture'
+          : undefined);
+      if (reason) {
+        ++unsupported;
+        results.push({
+          file: suite.path,
+          ...declaration,
+          status: 'unsupported',
+          reason,
+        });
+      }
+    }
     const stats = result.stats;
+    if (all && !process.env.CASES) {
+      const observed = [
+        ...result.passes,
+        ...result.failures,
+        ...result.pending,
+      ];
+      for (const item of cases) {
+        if (
+          item.unsupported ||
+          suite.declarations.some((d) => d.exclusion && d.line === item.line)
+        )
+          continue;
+        const index = observed.findIndex(
+          (x) => x.line === item.line && x.fullTitle === item.fullTitle
+        );
+        if (index < 0)
+          throw Error('Registered case has no result: ' + item.fullTitle);
+        observed.splice(index, 1);
+      }
+    }
     console.log(
       'fasrite',
       name,
@@ -288,6 +333,7 @@ for (const suite of inventory) {
         results.push({
           file: suite.path,
           title: item.fullTitle,
+          line: item.line,
           status,
           reason: item.err.message,
           calls: item.calls,
@@ -335,5 +381,5 @@ if (!executed || unsupported) process.exitCode = 1;
 if (all)
   await writeFile(
     'build/official-' + service + '-' + mode + '.json',
-    JSON.stringify({ ...summary, results }, null, 2)
+    JSON.stringify({ ...summary, registered, results }, null, 2)
   );

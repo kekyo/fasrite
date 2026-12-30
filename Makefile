@@ -27,7 +27,8 @@ node_modules/.package-lock.json: package-lock.json
 test: build/fasrite-test build/checksum deps/azurite/dist/tests/blob/apis/blockblob.test.js build/fasrite node_modules/.package-lock.json
 	build/checksum --verify
 	npm run check
-	npm test
+	npm test -- --reporter=default --reporter=json --outputFile.json=build/native-tests.json
+	node tests/compatibility/runner/ported.ts
 
 build/storage-test.o: src/storage.cpp
 	@mkdir -p $(@D)
