@@ -112,3 +112,37 @@ export const select = (
     );
   return selected;
 };
+
+/** Enumerate the files in a release. The npm launcher is shared across CPUs.
+ * @param builds Selected OS, CPU and distribution combinations.
+ * @param version Generated fasrite version.
+ * @returns Files and the build that supplies each executable.
+ */
+export const artifacts = (builds: Target[], version: string) => {
+  const files: { name: string; format: string; target: Target | null }[] = [];
+  for (const target of builds) {
+    const { dist, os, cpu, deb, npm, formats } = target;
+    const base = ['fasrite', version, os, cpu].join('-');
+    const release = {
+      trixie: 'debian13-trixie',
+      noble: 'ubuntu24.04-noble',
+      resolute: 'ubuntu26.04-resolute',
+    }[dist];
+    const names = {
+      deb: 'fasrite-' + release + '_' + version + '_' + deb + '.deb',
+      zip: base + '.zip',
+      appimage: base + '.AppImage',
+      nsis: base + '-setup.exe',
+      npm: '@fasrite-' + npm + '-' + version + '.tgz',
+    };
+    for (const [format, name] of Object.entries(names))
+      if (formats.includes(format)) files.push({ name, format, target });
+  }
+  if (files.some((f) => f.format === 'npm'))
+    files.push({
+      name: 'fasrite-' + version + '.tgz',
+      format: 'npm',
+      target: null,
+    });
+  return files;
+};

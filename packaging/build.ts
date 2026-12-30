@@ -8,6 +8,8 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import {
   cpSync,
   mkdirSync,
+  mkdtempSync,
+  renameSync,
   readFileSync,
   readdirSync,
   rmSync,
@@ -17,7 +19,8 @@ import { resolve } from 'node:path';
 import { availableParallelism } from 'node:os';
 import { runScriptOnceToText } from 'funcity';
 import { pack } from './npm.ts';
-import { select, type Target } from './targets.ts';
+import { inspectImages, recordRelease } from './release.ts';
+import { artifacts, select, type Target } from './targets.ts';
 
 const [, , goal, os, cpu, dist] = process.argv;
 const format = goal.replace(/^package-/, '');
@@ -121,6 +124,22 @@ const stageLinux = (t: Target) => {
     'CHECK_LEVEL=--suppress=normalCheckLevelMaxBranches'
   );
   inside(t, 'bash', 'packaging/stage.sh', triple);
+  // Cross-check ELF e_machine independently of the requested container platform.
+  const machine = { amd64: 62, i686: 3, arm64: 183, armv7l: 40, riscv64: 243 }[
+    t.cpu
+  ];
+  if (
+    readFileSync(directory(t) + '/stage/fasrite').readUInt16LE(18) !== machine
+  )
+    throw Error('Incorrect ELF machine in ' + t.id);
+  inside(
+    t,
+    'bash',
+    '-ec',
+    '[[ $(/out/stage/fasrite --version) == "fasrite $1 "* ]]',
+    '--',
+    version
+  );
   if (t.dist === 'trixie')
     inside(t, 'bash', '-ec', 'cd /out && ./checksum --verify && ./offset');
 };
@@ -264,15 +283,22 @@ const manifest = (images: Target[]) => {
   run('podman', 'tag', tag, 'localhost/fasrite:dev');
 };
 
-const distDir = resolve('build/dist');
+const destination = resolve('build/dist');
+const distDir =
+  format === 'all' ? mkdtempSync(resolve('build/release-')) : destination;
 mkdirSync(distDir, { recursive: true });
-const stem = (t: Target) => ['fasrite', version, t.os, t.cpu].join('-');
+const expected = artifacts(builds, version);
+const outputFile = (t: Target, kind: string) => {
+  const item = expected.find((f) => f.target === t && f.format === kind);
+  if (!item) throw Error('Unexpected ' + kind + ' for ' + t.id);
+  return distDir + '/' + item.name;
+};
 const zip = (t: Target) => {
-  const base = stem(t);
+  const archive = outputFile(t, 'zip');
+  const base = archive.slice(distDir.length + 1, -4);
   const root = directory(t) + '/portable';
   rmSync(root, { recursive: true, force: true });
   cpSync(directory(t) + '/stage', root + '/' + base, { recursive: true });
-  const archive = distDir + '/' + base + '.zip';
   rmSync(archive, { force: true });
   execFileSync('zip', ['-q', '-X', '-r', archive, base], { cwd: root });
 };
@@ -290,17 +316,12 @@ const deb = async (t: Target) => {
     dir + '/deb/DEBIAN/control',
     await render('control', { version, arch: t.deb, dependencies })
   );
-  const release = {
-    trixie: 'debian13-trixie',
-    noble: 'ubuntu24.04-noble',
-    resolute: 'ubuntu26.04-resolute',
-  }[t.dist];
   run(
     'dpkg-deb',
     '--root-owner-group',
     '--build',
     dir + '/deb',
-    distDir + '/fasrite-' + release + '_' + version + '_' + t.deb + '.deb'
+    outputFile(t, 'deb')
   );
 };
 
@@ -309,13 +330,7 @@ const appimage = (t: Target) => {
   const root = directory(t) + '/AppDir';
   rmSync(root, { recursive: true, force: true });
   cpSync(directory(t) + '/stage', root + '/usr/bin', { recursive: true });
-  run(
-    'bash',
-    'packaging/appimage.sh',
-    t.arch,
-    root,
-    distDir + '/' + stem(t) + '.AppImage'
-  );
+  run('bash', 'packaging/appimage.sh', t.arch, root, outputFile(t, 'appimage'));
 };
 
 const nsis = async (t: Target) => {
@@ -337,7 +352,7 @@ const nsis = async (t: Target) => {
     .reverse()
     .join('\n');
   const script = directory(t) + '/installer.nsi';
-  const output = distDir + '/' + stem(t) + '-setup.exe';
+  const output = outputFile(t, 'nsis');
   writeFileSync(
     script,
     await render('installer.nsi', {
@@ -351,13 +366,30 @@ const nsis = async (t: Target) => {
   run('makensis', '-WX', script);
 };
 
-for (const t of builds) {
-  await prepare(t);
-  if (format === 'image') image(t);
-  if (format === 'zip') zip(t);
-  if (format === 'nsis') await nsis(t);
-  if (format === 'appimage') appimage(t);
-  if (format === 'deb') await deb(t);
+const selected = (t: Target, kind: string) =>
+  (format === 'all' || format === kind) && t.formats.includes(kind);
+try {
+  for (const t of builds) {
+    await prepare(t);
+    if (selected(t, 'image')) image(t);
+    if (selected(t, 'zip')) zip(t);
+    if (selected(t, 'nsis')) await nsis(t);
+    if (selected(t, 'appimage')) appimage(t);
+    if (selected(t, 'deb')) await deb(t);
+  }
+  const npm = builds.filter((t) => selected(t, 'npm'));
+  if (npm.length) await pack(npm, version, distDir);
+  const images = builds.filter((t) => selected(t, 'image'));
+  if (images.length > 1) manifest(images);
+  const refs = inspectImages(images, version, revision);
+  if (format === 'all') {
+    if (readFileSync('build/generated/version.h', 'utf8') !== header)
+      throw Error('Version changed during packaging');
+    recordRelease(distDir, builds, version, revision, refs);
+    rmSync(destination, { recursive: true, force: true });
+    renameSync(distDir, destination);
+  }
+} finally {
+  if (distDir !== destination)
+    rmSync(distDir, { recursive: true, force: true });
 }
-if (format === 'npm') await pack(builds, version, distDir);
-if (format === 'image' && builds.length > 1) manifest(builds);
