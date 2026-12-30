@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { startReference } from './reference.ts';
 import { startServer } from '../server.ts';
 import {
+  account,
   blobSdk,
   connectionString,
   queues,
@@ -200,5 +201,26 @@ test('flat listing exposes staged blocks on request and decodes plus as space wi
       names: ['block blob/a'],
     });
     return result;
+  });
+});
+
+test('Table rejects bearer credentials over plain HTTP without SDK transport checks', async () => {
+  await compare('table', async (port) => {
+    const response = await fetch(
+      'http://127.0.0.1:' + port + '/' + account + '/Tables',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer emulator',
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'x-ms-version': '2019-02-02',
+        },
+        body: JSON.stringify({ TableName: 'PlainHTTP' }),
+      }
+    );
+    await response.arrayBuffer();
+    expect(response.status).toBe(403);
+    return response.status;
   });
 });

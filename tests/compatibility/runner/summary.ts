@@ -32,10 +32,19 @@ type Report = {
 // declaration. One declaration may generate many cases at run time.
 const dependency = (entry: Entry) => {
   const { file, status } = entry;
-  if (status === 'skipped')
-    return file.endsWith('/apis/blob.test.ts')
-      ? 'In-process Blob response stream unavailable in external connection mode'
-      : 'Skipped by upstream test';
+  if (status === 'skipped') {
+    if (file.endsWith('/apis/blob.test.ts'))
+      return 'In-process Blob response stream unavailable in external connection mode';
+    if (file.endsWith('/apis/container.test.ts') && entry.line === 731)
+      return 'Upstream SDK case for uncommitted blocks is disabled. Flat listing is tested separately';
+    if (file.endsWith('/apis/container.test.ts') && entry.line === 1845)
+      return 'Upstream shared-key SDK signs the plus literally. SAS prefix decoding is tested separately';
+    if (file.endsWith('/apis/pageblob.test.ts') && entry.line === 1977)
+      return 'Premium Page Blob tiers require a premium account';
+    if (file.endsWith('/table/auth/oauth.test.ts') && entry.line === 393)
+      return 'Upstream SDK refuses plain HTTP. Direct HTTP rejection is tested separately';
+    return 'Skipped by upstream test';
+  }
   if (status !== 'unsupported' || !entry.line) return entry.reason ?? '';
   if (entry.reason && !entry.reason.startsWith('Requires a separate'))
     return entry.reason;
