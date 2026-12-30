@@ -12,7 +12,7 @@ struct counter {
     uint64_t calls{}, bytes{}, ns{}, peak_ns{}; ///< Count, volume, elapsed and maximum elapsed nanoseconds.
 };
 inline counter md5, crc, copy, allocations, receive, transmit, read, write,
-    metadata_write, lock_wait, data_sync, journal_sync, transactions, snapshot;
+    metadata_write, commit_build, lock_wait, data_sync, journal_sync, transactions, snapshot;
 
 /// Measures elapsed time, including suspension. Never sum overlapping intervals.
 class timer {

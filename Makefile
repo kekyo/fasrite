@@ -151,3 +151,7 @@ bench-checkpoint: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test
 .PHONY: bench-compare
 bench-compare: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	node benchmarks/compare.ts
+
+.PHONY: bench-writes
+bench-writes: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
+	MODE=file node benchmarks/writes.ts

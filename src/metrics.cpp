@@ -20,6 +20,7 @@ std::string sample() {
     emit("send",transmit);
     emit("fileRead",read);
     emit("fileWrite",write);
+    emit("commitBuild",commit_build);
     emit("metadataWrite",metadata_write);
     emit("lock",lock_wait);
     emit("dataSync",data_sync);

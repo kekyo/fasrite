@@ -767,6 +767,7 @@ promise<void> storage::drain() {
             group.clear();
             const bool disk=!directory.empty();
             if (failed) throw std::runtime_error("Storage needs recovery");
+            metrics::timer build(metrics::commit_build);
             const size_t limit=grouped && disk?32:1;
             std::vector<changes> updates;
             std::vector<allocation*> dirty;
@@ -802,6 +803,7 @@ promise<void> storage::drain() {
 
             if (limit>1) for (auto it=updates.rbegin();it!=updates.rend();++it) exchange_rows(*this,*it);
             if (disk && !updates.empty()) {
+                build.finish(log.size());
                 // Each batch pins even intermediate payloads until sync. Only
                 // these allocations can be marked clean after this fsync.
                 if (!dirty.empty()) {

@@ -1,3 +1,4 @@
+import { statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { readFile, mkdtemp, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -7,8 +8,13 @@ import { measure } from './measure.ts';
 
 const mode = process.env.MODE ?? 'memory';
 if (mode !== 'memory' && mode !== 'file') throw new Error('Invalid MODE');
-const ticks = Number(execFileSync('getconf', ['CLK_TCK']));
-const sample = async (pid: number) => {
+/** Operating system CPU timer frequency. */
+export const ticks = Number(execFileSync('getconf', ['CLK_TCK']));
+/** Read process CPU time and peak RSS outside the measured loop.
+ * @param pid Local process ID.
+ * @returns CPU ticks and peak memory in KiB.
+ */
+export const sample = async (pid: number) => {
   const fields = (await readFile('/proc/' + pid + '/stat', 'utf8')).split(' ');
   const status = await readFile('/proc/' + pid + '/status', 'utf8');
   return {
@@ -26,10 +32,12 @@ type Scenario = (
 /** Exercise an identical workload on fresh isolated instances of both servers.
  * @param service Target service.
  * @param scenario Workload returning a read probe for recovery.
+ * @param nativeOnly Profile a native storage configuration without the reference server.
  */
 export const compare = async (
   service: 'blob' | 'queue' | 'table',
-  scenario: Scenario
+  scenario: Scenario,
+  nativeOnly = false
 ) => {
   const run = async (name: 'Azurite' | 'fasrite') => {
     const path = await mkdtemp(resolve('build', 'bench-'));
@@ -49,10 +57,17 @@ export const compare = async (
             service,
             ...(fileMode ? ['--location', path] : [])
           );
-    const rev = execFileSync('git', ['rev-parse', 'HEAD'], {
-      cwd: reference ? 'deps/azurite' : '.',
-      encoding: 'utf8',
-    }).trim();
+    const rev = execFileSync(
+      'git',
+      [
+        'rev-parse',
+        reference ? 'HEAD' : (process.env.FASRITE_REVISION ?? 'HEAD'),
+      ],
+      {
+        cwd: reference ? 'deps/azurite' : '.',
+        encoding: 'utf8',
+      }
+    ).trim();
     const results: Awaited<ReturnType<typeof measure>>[] = [];
     let server;
     try {
@@ -83,24 +98,18 @@ export const compare = async (
         return await r.json();
       };
       const probe = await scenario(server.port, async (op, bytes, work) => {
-        const before = await sample(pid);
-        const result = await measure(
-          name + ' ' + op,
-          bytes,
-          work,
-          metrics
-            ? async () => {
-                await counters();
-              }
-            : undefined
-        );
+        let before: Awaited<ReturnType<typeof sample>> | undefined;
+        const result = await measure(name + ' ' + op, bytes, work, async () => {
+          if (metrics) await counters();
+          before = await sample(pid);
+        });
         const after = await sample(pid);
         console.log(
           JSON.stringify({
             name,
             op,
             bytes,
-            serverCpuSeconds: (after.cpu - before.cpu) / ticks,
+            serverCpuSeconds: (after.cpu - before!.cpu) / ticks,
             serverPeakKiB: after.peakKiB,
             counters: metrics ? await counters() : undefined,
           })
@@ -109,6 +118,22 @@ export const compare = async (
       });
       if (fileMode) {
         await server.stop();
+        if (!reference) {
+          const bytes = (file: string) =>
+            statSync(path + '/' + service + '/' + file, {
+              throwIfNoEntry: false,
+            })?.size ?? 0;
+          console.log(
+            JSON.stringify({
+              name,
+              service,
+              journalBytes:
+                bytes('metadata.journal') + bytes('metadata.journal.1'),
+              snapshotBytes: bytes('metadata.snapshot'),
+              extentBytes: bytes('extents/00000001.dat'),
+            })
+          );
+        }
         const startTime = performance.now();
         server = await start();
         await probe(server.port);
@@ -126,6 +151,10 @@ export const compare = async (
       await rm(path, { recursive: true, force: true });
     }
   };
+  if (nativeOnly) {
+    await run('fasrite');
+    return;
+  }
   const reference = await run('Azurite');
   const native = await run('fasrite');
   for (const [i, r] of native.entries()) {
