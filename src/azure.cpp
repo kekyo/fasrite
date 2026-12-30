@@ -1,6 +1,7 @@
 #include "azure.h"
 #include <openssl/evp.h>
 #include <openssl/rand.h>
+#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -148,7 +149,112 @@ static string sign(string_view text) {
     return base64({reinterpret_cast<const char*>(mac), n});
 }
 
+static void verify(string_view actual, string_view expected) {
+    if (actual.size() != expected.size() || CRYPTO_memcmp(actual.data(), expected.data(), actual.size()) != 0)
+        throw http_error{403,"AuthorizationFailure"};
+}
+
+static time_t sas_date(const string& date) {
+    std::tm tm{};
+    auto end=strptime(date.c_str(),"%Y-%m-%dT%H:%M:%S",&tm);
+    if (!end) throw http_error{403,"AuthenticationFailed"};
+    if (*end=='.') {
+        ++end;
+        while (*end>='0' && *end<='9') ++end;
+    }
+    if (string_view(end)!="Z") throw http_error{403,"AuthenticationFailed"};
+    return timegm(&tm);
+}
+
+static void check_sas(const context& ctx) {
+    const auto& q=ctx.query;
+    auto query=[&](string_view name){return get(q,name);};
+    auto version=query("sv");
+    auto permissions=query("sp");
+    auto resource=query("sr");
+    auto kind=query("restype");
+    auto comp=query("comp");
+    bool account_sas=q.contains("ss");
+    if (version.empty() || permissions.empty() || !q.contains("se") || q.contains("si"))
+        throw http_error{403,"AuthenticationFailed"};
+    string message;
+    if (account_sas) {
+        message=string(account)+"\n";
+        for (auto name: {"sp","ss","srt","st","se","sip","spr","sv"}) message+=query(name)+"\n";
+        if (version>="2020-12-06") message+=query("ses")+"\n";
+        auto type=ctx.path.empty()?'s':kind=="container"?'c':'o';
+        if (query("ss").find('b')==string::npos || query("srt").find(type)==string::npos)
+            throw http_error{403,"AuthorizationResourceTypeMismatch"};
+    } else {
+        if (resource!="c" && resource!="b" && resource!="bs" && resource!="bv")
+            throw http_error{403,"AuthenticationFailed"};
+        if (ctx.path.empty() || (resource!="c" && (kind=="container" || ctx.path.find('/')==string::npos)) ||
+            (resource=="bs" && !q.contains("snapshot")) || (resource=="bv" && !q.contains("versionid")))
+            throw http_error{403,"AuthorizationResourceTypeMismatch"};
+        auto path=resource=="c"?ctx.path.substr(0,ctx.path.find('/')):ctx.path;
+        message=permissions+"\n"+query("st")+"\n"+query("se")+"\n/blob/"+string(account)+"/"+path;
+        for (auto name: {"si","sip","spr","sv"}) message+="\n"+query(name);
+        if (version>="2018-11-09") message+="\n"+resource+"\n"+query(resource=="bv"?"versionid":"snapshot");
+        if (version>="2020-12-06") message+="\n"+query("ses");
+        for (auto name: {"rscc","rscd","rsce","rscl","rsct"}) message+="\n"+query(name);
+    }
+    verify(query("sig"),sign(message));
+    const auto now=std::time(nullptr);
+    if (now>=sas_date(q.at("se")) || (q.contains("st") && now<sas_date(q.at("st"))))
+        throw http_error{403,"AuthenticationFailed"};
+    if (q.contains("sip") && query("sip")!="127.0.0.1") throw http_error{403,"AuthorizationSourceIPMismatch"};
+    if (q.contains("spr") && query("spr")!="https,http" && !(ctx.req.encrypted && query("spr")=="https"))
+        throw http_error{403,"AuthorizationProtocolMismatch"};
+    const auto& method=ctx.req.method;
+    char operation='w';
+    if (method=="DELETE") operation=q.contains("versionid")?'x':'d';
+    else if (method=="GET" || method=="HEAD") operation=comp=="list"?'l':'r';
+    if (comp=="tags") operation='t';
+    if (comp=="appendblock" && permissions.find('a')!=string::npos) operation='a';
+    if ((!account_sas && (comp=="acl" || (kind=="container" && method!="GET" && method!="HEAD"))) ||
+        permissions.find(operation)==string::npos) throw http_error{403,"AuthorizationPermissionMismatch"};
+}
+
+// Only enabled explicitly on a TLS listener. Mirrors Azurite's basic, claims-only
+// emulator mode. Never use this for identity verification outside the emulator.
+static void check_bearer(string_view token) {
+    const auto first=token.find('.');
+    const auto last=token.rfind('.');
+    if (first==string_view::npos || first==last || !first || last+1>=token.size())
+        throw http_error{403,"AuthenticationFailed"};
+    string encoded(token.substr(first+1,last-first-1));
+    std::replace(encoded.begin(),encoded.end(),'-','+');
+    std::replace(encoded.begin(),encoded.end(),'_','/');
+    auto padding=(4-encoded.size()%4)%4;
+    encoded.append(padding,'=');
+    string raw(encoded.size(),'\0');
+    int n=EVP_DecodeBlock(reinterpret_cast<unsigned char*>(raw.data()),
+        reinterpret_cast<const unsigned char*>(encoded.data()),encoded.size());
+    if (n<=int(padding)) throw http_error{403,"AuthenticationFailed"};
+    raw.resize(n-padding);
+    const auto claims=nlohmann::json::parse(raw,nullptr,false);
+    for (auto key: {"iat","nbf","exp"})
+        if (!claims.contains(key) || !claims[key].is_number_integer()) throw http_error{403,"AuthenticationFailed"};
+    for (auto key: {"iss","aud"})
+        if (!claims.contains(key) || !claims[key].is_string()) throw http_error{403,"AuthenticationFailed"};
+    auto now=std::time(nullptr);
+    if (claims["nbf"]>now || claims["exp"]<=now) throw http_error{403,"AuthenticationFailed"};
+    auto issuer=claims["iss"].get<string>();
+    auto audience=claims["aud"].get<string>();
+    if (audience.ends_with('/')) audience.pop_back();
+    bool valid_issuer=false;
+    for (auto host: {"sts.windows.net","sts.microsoftonline.de","sts.chinacloudapi.cn","sts.windows-ppe.net"})
+        valid_issuer|=issuer.starts_with("https://"+string(host)+"/");
+    bool valid_audience=audience=="https://storage.azure.com" || audience=="e406a681-f3d4-42a8-90b6-c2b029497af1";
+    for (auto suffix: {"windows.net","chinacloudapi.cn","usgovcloudapi.net","cloudapi.de"})
+        valid_audience|=audience=="https://"+string(account)+".blob.core."+suffix;
+    if (!valid_issuer || !valid_audience) throw http_error{403,"AuthenticationFailed"};
+}
+
 void context::authenticate() const {
+    auto actual=req.get("authorization");
+    if (actual.empty() && query.contains("sig")) return check_sas(*this);
+    if (req.encrypted && req.oauth && actual.starts_with("Bearer ")) return check_bearer(actual.substr(7));
     auto date = req.get("x-ms-date");
     const string timestamp(date.empty() ? req.get("date") : date);
     std::tm tm{};
@@ -175,9 +281,7 @@ void context::authenticate() const {
     text += "/" + string(account) + raw_path;
     for (auto& [name,value] : query) text += "\n" + name + ":" + value;
     const string expected = "SharedKey " + string(account) + ":" + sign(text);
-    auto actual = req.get("authorization");
-    if (actual.size() != expected.size() || CRYPTO_memcmp(actual.data(), expected.data(), actual.size()) != 0)
-        throw http_error{403, "AuthorizationFailure"};
+    verify(actual,expected);
 }
 
 handler azure_service(std::function<promise<void>(const context&, body_reader&, response_writer&)> operation) {

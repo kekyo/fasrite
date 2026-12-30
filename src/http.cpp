@@ -1,5 +1,7 @@
 #include "http.h"
 #include <llhttp.h>
+#include <openssl/ssl.h>
+#include <openssl/err.h>
 #include <arpa/inet.h>
 #include <netinet/tcp.h>
 #include <unistd.h>
@@ -96,6 +98,8 @@ static promise<void> watch(std::weak_ptr<activity> weak) {
 class connection {
     cardio::io_uring& io;
     socket_handle socket;
+    std::unique_ptr<SSL,decltype(&SSL_free)> tls{nullptr,SSL_free};
+    bool oauth;
     std::shared_ptr<activity> active;
     std::array<char, 65536> buffer;
     size_t offset = 0, available = 0;
@@ -150,17 +154,16 @@ class connection {
         return callbacks;
     }
 
-    promise<void> receive() {
-        const int n = co_await io.submit<int>([this](io_uring_sqe* sqe) {
-            io_uring_prep_recv(sqe, socket.fd, buffer.data(), buffer.size(), 0);
+    promise<int> receive_raw(std::span<char> bytes) {
+        const int n = co_await io.submit<int>([this,bytes](io_uring_sqe* sqe) {
+            io_uring_prep_recv(sqe, socket.fd, bytes.data(), bytes.size(), 0);
         }, completed);
         if (!n) throw std::system_error(ECONNRESET, std::generic_category());
         active->last = std::chrono::steady_clock::now();
-        available = n;
-        offset = 0;
+        co_return n;
     }
 
-    promise<void> send(string_view data) {
+    promise<void> send_raw(string_view data) {
         while (!data.empty()) {
             auto part = data.substr(0, 1024 * 1024);
             int n = co_await io.submit<int>([this, part](io_uring_sqe* sqe) {
@@ -169,6 +172,54 @@ class connection {
             if (n == 0) throw std::system_error(EPIPE, std::generic_category());
             active->last = std::chrono::steady_clock::now();
             data.remove_prefix(n);
+        }
+    }
+
+    // The TLS engine owns only memory BIOs. All socket I/O stays on the ring.
+    promise<void> exchange_tls(int error) {
+        auto output=SSL_get_wbio(tls.get());
+        std::array<char,16384> block;
+        while (BIO_ctrl_pending(output)) {
+            size_t n=0;
+            if (!BIO_read_ex(output,block.data(),block.size(),&n) || !n)
+                throw std::runtime_error("TLS output failed");
+            co_await send_raw(string_view(block.data(),n));
+        }
+        if (error==SSL_ERROR_WANT_READ) {
+            auto n=co_await receive_raw(block);
+            size_t consumed=0;
+            if (!BIO_write_ex(SSL_get_rbio(tls.get()),block.data(),n,&consumed) || consumed!=size_t(n))
+                throw std::runtime_error("TLS input failed");
+        } else if (error!=SSL_ERROR_NONE && error!=SSL_ERROR_WANT_WRITE)
+            throw std::system_error(ECONNRESET,std::generic_category());
+    }
+
+    promise<void> receive() {
+        offset=0;
+        if (!tls) {
+            available=co_await receive_raw(buffer);
+            co_return;
+        }
+        do {
+            ERR_clear_error();
+            int result=SSL_read_ex(tls.get(),buffer.data(),buffer.size(),&available);
+            int error=result==1?SSL_ERROR_NONE:SSL_get_error(tls.get(),result);
+            co_await exchange_tls(error);
+        } while (!available);
+    }
+
+    promise<void> send(string_view bytes) {
+        if (!tls) {
+            co_await send_raw(bytes);
+            co_return;
+        }
+        while (!bytes.empty()) {
+            size_t n=0;
+            ERR_clear_error();
+            int result=SSL_write_ex(tls.get(),bytes.data(),std::min<size_t>(65536,bytes.size()),&n);
+            int error=result==1?SSL_ERROR_NONE:SSL_get_error(tls.get(),result);
+            co_await exchange_tls(error);
+            if (result==1) bytes.remove_prefix(n);
         }
     }
 
@@ -220,6 +271,8 @@ class connection {
             llhttp_init(&parser, HTTP_REQUEST, &callbacks);
             parser.data = this;
             req = {};
+            req.encrypted=bool(tls);
+            req.oauth=oauth;
             headers_done = done = keep = started = expect = false;
             size_t bytes = 0;
             while (!headers_done) {
@@ -241,12 +294,21 @@ class connection {
         } while (keep);
     }
 
-    connection(cardio::io_uring& queue, int fd)
-        : io(queue), socket(fd), active(std::make_shared<activity>(activity{fd})) {}
+    connection(cardio::io_uring& queue, int fd, SSL_CTX* context, bool basic)
+        : io(queue), socket(fd), oauth(basic), active(std::make_shared<activity>(activity{fd})) {
+        if (context) {
+            tls.reset(SSL_new(context));
+            if (!tls) throw std::runtime_error("TLS initialization failed");
+            SSL_set0_rbio(tls.get(),BIO_new(BIO_s_mem()));
+            SSL_set0_wbio(tls.get(),BIO_new(BIO_s_mem()));
+            if (!SSL_get_rbio(tls.get()) || !SSL_get_wbio(tls.get())) throw std::bad_alloc();
+            SSL_set_accept_state(tls.get());
+        }
+    }
 
 public:
-    static promise<void> serve(cardio::io_uring& io, int fd, const handler& handle) {
-        connection client(io, fd);
+    static promise<void> serve(cardio::io_uring& io, int fd, const handler& handle, SSL_CTX* context, bool basic) {
+        connection client(io, fd,context,basic);
         cardio::fire_and_forget(watch(client.active));
         int status = 0;
         try {
@@ -272,7 +334,16 @@ public:
     }
 };
 
-promise<void> listen_http(cardio::io_uring& io, uint16_t port, handler handle) {
+promise<void> listen_http(cardio::io_uring& io, uint16_t port, handler handle, security options) {
+    std::unique_ptr<SSL_CTX,decltype(&SSL_CTX_free)> context(nullptr,SSL_CTX_free);
+    if (!options.cert.empty()) {
+        context.reset(SSL_CTX_new(TLS_server_method()));
+        if (!context || !SSL_CTX_set_min_proto_version(context.get(),TLS1_2_VERSION) ||
+            SSL_CTX_use_certificate_chain_file(context.get(),options.cert.c_str())!=1 ||
+            SSL_CTX_use_PrivateKey_file(context.get(),options.key.c_str(),SSL_FILETYPE_PEM)!=1 ||
+            SSL_CTX_check_private_key(context.get())!=1)
+            throw std::runtime_error("Unable to load TLS certificate and private key");
+    }
     socket_handle listener(checked(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)));
     const int yes = 1;
     checked(setsockopt(listener.fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)));
@@ -291,7 +362,7 @@ promise<void> listen_http(cardio::io_uring& io, uint16_t port, handler handle) {
         int fd = co_await io.submit<int>([&listener](io_uring_sqe* sqe) {
             io_uring_prep_accept(sqe, listener.fd, nullptr, nullptr, SOCK_CLOEXEC);
         }, completed);
-        cardio::fire_and_forget(connection::serve(io, fd, handle));
+        cardio::fire_and_forget(connection::serve(io, fd, handle,context.get(),options.oauth));
     }
 }
 } // namespace fasrite

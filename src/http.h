@@ -26,6 +26,8 @@ struct http_request {
     string method;  ///< HTTP verb.
     string target;  ///< Original, escaped request target.
     headers fields; ///< Ordered header fields.
+    bool encrypted = false; ///< True on an authenticated TLS transport.
+    bool oauth = false; ///< Allow basic emulator claim validation.
 
     /// Look up the first field ignoring ASCII case.
     /// @param name Lowercase header name.
@@ -62,10 +64,18 @@ struct response_writer {
 /// Handler invoked once per request on the dispatcher thread.
 using handler = std::function<promise<void>(const http_request&, body_reader&, response_writer&)>;
 
+/// Optional server credentials and emulator authentication configuration.
+struct security {
+    string cert; ///< Certificate chain in PEM format.
+    string key; ///< PEM private key.
+    bool oauth = false; ///< Enable the emulator's basic OAuth check over TLS.
+};
+
 /// Serve HTTP/1.1 on loopback.
 /// @param io Dispatcher-owned shared ring.
 /// @param port Requested TCP port or zero for an ephemeral port.
 /// @param handle Handler retained for all accepted connections.
+/// @param options Transport configuration.
 /// @return A root promise which runs for the lifetime of the server.
-promise<void> listen_http(cardio::io_uring& io, uint16_t port, handler handle);
+promise<void> listen_http(cardio::io_uring& io, uint16_t port, handler handle, security options = {});
 } // namespace fasrite

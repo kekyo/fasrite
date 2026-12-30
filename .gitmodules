@@ -7,3 +7,6 @@
 [submodule "deps/azurite"]
 	path = deps/azurite
 	url = https://github.com/Azure/Azurite.git
+[submodule "deps/json"]
+	path = deps/json
+	url = https://github.com/nlohmann/json.git
