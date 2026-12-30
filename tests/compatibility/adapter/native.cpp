@@ -1,6 +1,8 @@
 #include "conditions.h"
 #include "blob.h"
 #include "multipart.h"
+#include "query.h"
+#include "tags.h"
 #include "table.h"
 #include <iostream>
 #include <nlohmann/json.hpp>
@@ -204,6 +206,14 @@ static json invoke(const string& op,const json& args) {
         auto message=blob_sas_message(args.at("account").get<string>(),args.at("path").get<string>(),q,op=="delegationSas");
         return json::array({signature(message,unbase64(args.at("key").get<string>())),message});
     }
+    if (op=="tagQuery") return describe_tags(args.at("query").get<string>(),!args.contains("header"));
+    if (op=="filterTokens") return filter_tokens(args.at("query").get<string>());
+    if (op=="filterTree") {
+        string tree;
+        compile_filter(args.at("query").get<string>(),&tree);
+        return tree;
+    }
+    if (op=="filterMatch") return compile_filter(args.at("query").get<string>()).matches(args.at("row"));
     if (op=="headers") {
         auto result=json::object();
         for (auto name:{"ifMatch","ifNoneMatch"}) {

@@ -28,6 +28,14 @@ export const verifiedTarget = (
     return calls.includes(line === 24 ? 'serviceSas' : 'delegationSas');
   if (suite.endsWith('TokenAuthenticator.unit'))
     return calls.includes('oauthLevel');
+  if (suite === 'blob/unit/query.parser.unit')
+    return calls.includes('tagQuery');
+  if (suite === 'table/unit/query.lexer.unit')
+    return calls.includes('filterTokens');
+  if (suite === 'table/unit/query.parser.unit')
+    return calls.includes('filterTree');
+  if (suite === 'table/unit/query.interpreter.unit')
+    return calls.includes('filterMatch');
   if (suite === 'blob/memoryStore.unit')
     return line < 204
       ? calls.includes('chunks')

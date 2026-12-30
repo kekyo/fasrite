@@ -457,3 +457,54 @@ if (nativeSuite === 'blob/unit/blobSASSignatureValues.unit') {
   m.generateBlobSASSignature = sign('serviceSas');
   m.generateBlobSASSignatureWithUDK = sign('delegationSas');
 }
+
+if (nativeSuite === 'blob/unit/query.parser.unit') {
+  const m = load('./dist/src/blob/persistence/QueryInterpreter/QueryParser.js');
+  m.default = (_ctx: unknown, query: string, header?: string) => {
+    const text = invoke('tagQuery', { query, header });
+    return { toString: () => text };
+  };
+}
+if (nativeSuite?.startsWith('table/unit/query.')) {
+  const module = (file: string) =>
+    load('./dist/src/table/persistence/QueryInterpreter/' + file + '.js');
+  if (nativeSuite.endsWith('lexer.unit')) {
+    const m = module('QueryLexer');
+    m.QueryLexer = new Proxy(m.QueryLexer, {
+      construct: (_target, [query]) => {
+        const tokens = invoke('filterTokens', { query });
+        let i = 0;
+        return {
+          next: () => (i < tokens.length ? { kind: tokens[i++] } : undefined),
+        };
+      },
+    });
+  } else if (nativeSuite.endsWith('parser.unit')) {
+    module('QueryParser').default = (query: string) => {
+      const text = invoke('filterTree', { query });
+      return { toString: () => text };
+    };
+  } else {
+    // The C++ evaluator compiles the original text, including its type hints.
+    module('QueryParser').default = (query: string) => query;
+    module('QueryInterpreter').default = (
+      ctx: {
+        table?: string;
+        properties?: object;
+        PartitionKey?: string;
+        RowKey?: string;
+      },
+      query: string
+    ) =>
+      invoke('filterMatch', {
+        query,
+        row: ctx.table
+          ? { TableName: ctx.table }
+          : {
+              ...ctx.properties,
+              PartitionKey: ctx.PartitionKey,
+              RowKey: ctx.RowKey,
+            },
+      });
+  }
+}
