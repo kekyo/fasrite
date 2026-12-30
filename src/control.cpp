@@ -149,7 +149,7 @@ promise<bool> handle_control(storage& store,context& ctx,body_reader& in,respons
         } else if (req.method=="PUT") {
             changes batch;
             batch["@service"]=service_config(std::move(text));
-            auto lock=std::move(co_await store.writer.lock());
+            auto lock=std::move(co_await store.lock());
             co_await store.commit(std::move(batch));
             lock.release();
             co_await out.reply(202,{},ctx.common);

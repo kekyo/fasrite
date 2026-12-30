@@ -34,11 +34,13 @@ export const compare = async (
   const run = async (name: 'Azurite' | 'fasrite') => {
     const path = await mkdtemp(resolve('build', 'bench-'));
     const fileMode = mode === 'file';
+    const metrics = name === 'fasrite' && process.env.METRICS === '1';
     const reference = name === 'Azurite';
     const start = async () =>
       reference
         ? startReference(path, fileMode, service)
         : startServer(
+            ...(metrics ? ['--metrics'] : []),
             '--service',
             service,
             ...(fileMode ? ['--location', path] : [])
@@ -70,9 +72,24 @@ export const compare = async (
             : undefined,
         })
       );
+      const url = 'http://127.0.0.1:' + server.port + '/__fasrite/metrics';
+      const counters = async () => {
+        const r = await fetch(url);
+        if (!r.ok) throw Error('Metrics unavailable');
+        return await r.json();
+      };
       const probe = await scenario(server.port, async (op, bytes, work) => {
         const before = await sample(pid);
-        const result = await measure(name + ' ' + op, bytes, work);
+        const result = await measure(
+          name + ' ' + op,
+          bytes,
+          work,
+          metrics
+            ? async () => {
+                await counters();
+              }
+            : undefined
+        );
         const after = await sample(pid);
         console.log(
           JSON.stringify({
@@ -81,6 +98,7 @@ export const compare = async (
             bytes,
             serverCpuSeconds: (after.cpu - before.cpu) / ticks,
             serverPeakKiB: after.peakKiB,
+            counters: metrics ? await counters() : undefined,
           })
         );
         results.push(result);

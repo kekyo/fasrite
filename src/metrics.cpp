@@ -1,0 +1,31 @@
+#include "metrics.h"
+#include <utility>
+
+namespace fasrite::metrics {
+std::string sample() {
+    std::string result="{";
+    auto emit=[&](const char* name,counter& current) {
+        const auto c=std::exchange(current,{});
+        if (result.size()>1) result+=',';
+        result+='"';
+        result+=name;
+        result+="\":{\"calls\":"+std::to_string(c.calls)+",\"bytes\":"+std::to_string(c.bytes)+
+            ",\"ns\":"+std::to_string(c.ns)+",\"maxNs\":"+std::to_string(c.peak_ns)+"}";
+    };
+    emit("md5",md5);
+    emit("crc64",crc);
+    emit("copy",copy);
+    emit("allocations",allocations);
+    emit("receive",receive);
+    emit("send",transmit);
+    emit("fileRead",read);
+    emit("fileWrite",write);
+    emit("metadataWrite",metadata_write);
+    emit("lock",lock_wait);
+    emit("dataSync",data_sync);
+    emit("journalSync",journal_sync);
+    emit("transactions",transactions);
+    emit("checkpoint",snapshot);
+    return result+"}";
+}
+} // namespace fasrite::metrics

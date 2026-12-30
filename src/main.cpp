@@ -1,4 +1,5 @@
 #include "azure.h"
+#include "metrics.h"
 #include <array>
 #include <charconv>
 #include <iostream>
@@ -27,6 +28,7 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
             const string_view option = argv[i];
             if (option == "--echo") benchmark = true;
+            else if (option == "--metrics") metrics::enabled=true;
             else if (option == "--versioning") versioning = true;
             else if (option == "--accountConfigFilePath" && i+1<argc) config=argv[++i];
             else if (option == "--service" && i+1 < argc) service = argv[++i];
@@ -40,7 +42,7 @@ int main(int argc, char** argv) {
                 auto end = arg.data() + arg.size();
                 auto result = std::from_chars(arg.data(), end, port);
                 if (result.ec != std::errc{} || result.ptr != end) throw std::invalid_argument("Invalid port");
-            } else throw std::invalid_argument("Usage: fasrite [--echo] [--service all|blob|queue|table] [--port PORT] [--location DIR] [--versioning | --accountConfigFilePath [ACCOUNT:]FILE,...] [--cert PEM --key PEM [--oauth basic]]");
+            } else throw std::invalid_argument("Usage: fasrite [--echo] [--metrics] [--service all|blob|queue|table] [--port PORT] [--location DIR] [--versioning | --accountConfigFilePath [ACCOUNT:]FILE,...] [--cert PEM --key PEM [--oauth basic]]");
         }
         if (options.cert.empty()!=options.key.empty() || (options.oauth && options.cert.empty()))
             throw std::invalid_argument("TLS requires --cert and --key. Basic OAuth requires TLS.");

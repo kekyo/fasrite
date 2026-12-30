@@ -1,4 +1,5 @@
 #include "http.h"
+#include "metrics.h"
 #include <llhttp.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -126,6 +127,7 @@ class connection {
     socket_handle socket;
     std::unique_ptr<SSL,decltype(&SSL_free)> tls{nullptr,SSL_free};
     bool oauth;
+    bool sampling=false;
     std::shared_ptr<activity> active;
     std::array<char, 65536> buffer;
     size_t offset = 0, available = 0;
@@ -170,7 +172,11 @@ class connection {
             return int(HPE_PAUSED);
         };
         callbacks.on_body = [](llhttp_t* p, const char* text, size_t n) {
-            from(p).body.append(text, n);
+            metrics::timer elapsed(metrics::copy);
+            auto& body=from(p).body;
+            if (metrics::enabled && body.size()+n>body.capacity()) ++metrics::allocations.calls;
+            body.append(text,n);
+            elapsed.finish(n);
             return 0;
         };
         callbacks.on_message_complete = [](llhttp_t* p) {
@@ -181,6 +187,7 @@ class connection {
     }
 
     promise<int> receive_raw(std::span<char> bytes) {
+        metrics::timer elapsed(metrics::receive);
 #ifdef _WIN32
         // Client sockets can be closed and reused. Keep them off the port's
         // persistent association list and use a per-operation event instead.
@@ -198,12 +205,15 @@ class connection {
         }, completed);
 #endif
         if (!n) throw std::system_error(ECONNRESET, std::generic_category());
+        // Idle time between keep-alive requests is not a transfer stall.
+        if (headers_done && !sampling) elapsed.finish(n);
         active->last = std::chrono::steady_clock::now();
         co_return n;
     }
 
     promise<void> send_raw(string_view data) {
         while (!data.empty()) {
+            metrics::timer elapsed(metrics::transmit);
             auto part = data.substr(0, 1024 * 1024);
 #ifdef _WIN32
             WSABUF buffer{static_cast<ULONG>(part.size()),const_cast<char*>(part.data())};
@@ -220,6 +230,7 @@ class connection {
 #endif
             if (n == 0) throw std::system_error(EPIPE, std::generic_category());
             active->last = std::chrono::steady_clock::now();
+            if (!sampling) elapsed.finish(n);
             data.remove_prefix(n);
         }
     }
@@ -340,7 +351,12 @@ class connection {
                 [this](int status, uint64_t n, string_view fields) { return begin(status, n, fields); },
                 [this](string_view data) { return send(omit_body ? string_view{} : data); }
             };
-            co_await handle(req, in, out);
+            sampling=metrics::enabled && req.method=="GET" && req.target=="/__fasrite/metrics";
+            if (sampling) {
+                co_await in.next();
+                const auto report=metrics::sample();
+                co_await out.reply(200,report,"Content-Type: application/json\r\n");
+            } else co_await handle(req, in, out);
             active->idle=true;
             active->last=std::chrono::steady_clock::now();
         } while (keep);

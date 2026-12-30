@@ -1,4 +1,5 @@
 #include "storage.h"
+#include "metrics.h"
 #include <algorithm>
 #include <array>
 #include <filesystem>
@@ -204,7 +205,8 @@ static promise<string> load(string path,size_t limit=SIZE_MAX) {
     co_return content;
 }
 
-static promise<void> save(HANDLE file,string content,uint64_t& offset) {
+static promise<void> save(HANDLE file,string content,uint64_t& offset,bool log=false) {
+    metrics::timer writing(metrics::metadata_write);
     auto bytes=std::as_bytes(std::span(content));
     while (!bytes.empty()) {
         auto n=co_await cardio::win32::write(file,bytes.first(std::min<size_t>(bytes.size(),1<<20)),offset);
@@ -212,7 +214,10 @@ static promise<void> save(HANDLE file,string content,uint64_t& offset) {
         offset+=n;
         bytes=bytes.subspan(n);
     }
+    writing.finish(content.size());
+    metrics::timer elapsed(metrics::journal_sync);
     checked_file(FlushFileBuffers(file));
+    if (log) elapsed.finish();
 }
 
 storage::~storage() {
@@ -254,14 +259,18 @@ static promise<string> load(io_engine& io, string path,size_t limit=SIZE_MAX) {
     co_return content;
 }
 
-static promise<void> save(io_engine& io, int fd, string content) {
+static promise<void> save(io_engine& io, int fd, string content,bool log=false) {
+    metrics::timer writing(metrics::metadata_write);
     auto bytes = std::as_bytes(std::span(content));
     while (!bytes.empty()) {
         auto n = co_await fs::write(io, fd, bytes.first(std::min<size_t>(bytes.size(), 1<<20)));
         if (!n) throw std::runtime_error("Short metadata write");
         bytes = bytes.subspan(n);
     }
+    writing.finish(content.size());
+    metrics::timer elapsed(metrics::journal_sync);
     co_await fs::fsync(io,fd);
+    if (log) elapsed.finish();
 }
 
 storage::~storage() {
@@ -320,8 +329,10 @@ promise<void> storage::restore(string root, string service) {
 }
 
 promise<void> storage::checkpoint() {
+    metrics::timer elapsed(metrics::snapshot);
     string payload;
     for (auto& [key,row] : rows) encode(payload,key,&row);
+    const auto size=payload.size()+32;
     const auto next = directory + "metadata.next";
 #ifdef _WIN32
     {
@@ -349,6 +360,7 @@ promise<void> storage::checkpoint() {
     journal = co_await fs::open(io,directory+"metadata.journal",O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC,0600);
     co_await fs::fsync(io,folder);
 #endif
+    elapsed.finish(size);
 }
 
 #ifndef _WIN32
@@ -363,7 +375,10 @@ promise<void> storage::append(record& row, string_view bytes) {
     if (bytes.empty()) co_return;
     row.size += bytes.size();
     if (directory.empty()) {
+        metrics::timer elapsed(metrics::copy);
         row.chunks.push_back({std::make_shared<string>(bytes),0,bytes.size()});
+        if (metrics::enabled) ++metrics::allocations.calls;
+        elapsed.finish(bytes.size());
         co_return;
     }
     // Reserve before suspension. Other requests can write disjoint offsets concurrently.
@@ -382,6 +397,7 @@ promise<void> storage::append(record& row, string_view bytes) {
             row.chunks.back().pin->end+=length;
         } else row.chunks.push_back({nullptr,pos,length,std::make_shared<allocation>(available,pos,pos+length)});
         while (length) {
+            metrics::timer elapsed(metrics::write);
 #ifdef _WIN32
             auto chunk=std::as_bytes(std::span(bytes.data(),std::min<uint64_t>(65536,length)));
             auto n=co_await cardio::iocps::write(io,data,chunk,pos);
@@ -391,6 +407,7 @@ promise<void> storage::append(record& row, string_view bytes) {
                 io_uring_prep_write(sqe, data, bytes.data(), std::min<uint64_t>(65536,length), pos);
             }, transferred);
 #endif
+            elapsed.finish(n);
             pos += n;
             length -= n;
             bytes.remove_prefix(n);
@@ -416,6 +433,7 @@ promise<void> storage::send(const record& row, response_writer& out) {
         }
         buffer.resize(65536);
         for (uint64_t done = 0; done < chunk.size;) {
+            metrics::timer elapsed(metrics::read);
             auto length = std::min<uint64_t>(buffer.size(),chunk.size - done);
 #ifdef _WIN32
             auto n=co_await cardio::iocps::read(io,data,std::as_writable_bytes(std::span(buffer).first(length)),chunk.offset+done);
@@ -425,10 +443,18 @@ promise<void> storage::send(const record& row, response_writer& out) {
                 io_uring_prep_read(sqe,data,buffer.data(),length,pos);
             },transferred);
 #endif
+            elapsed.finish(n);
             co_await out.write(string_view(buffer).substr(0,n));
             done += n;
         }
     }
+}
+
+promise<cardio::primitives::lock_handle> storage::lock() {
+    metrics::timer elapsed(metrics::lock_wait);
+    auto guard=std::move(co_await writer.lock());
+    elapsed.finish();
+    co_return std::move(guard);
 }
 
 promise<void> storage::commit(changes batch) {
@@ -442,12 +468,20 @@ promise<void> storage::commit(changes batch) {
                 encode(payload,key,row ? &*row : nullptr);
                 sync |= row && !row->chunks.empty();
             }
+            if (sync) {
+                metrics::timer elapsed(metrics::data_sync);
 #ifdef _WIN32
-            if (sync) checked_file(FlushFileBuffers(data));
-            co_await save(journal,frame(++sequence,std::move(payload)),journal_offset);
+                checked_file(FlushFileBuffers(data));
 #else
-            if (sync) co_await fs::fsync(io,data);
-            co_await save(io,journal,frame(++sequence,std::move(payload)));
+                co_await fs::fsync(io,data);
+#endif
+                elapsed.finish();
+            }
+            if (metrics::enabled) ++metrics::transactions.calls;
+#ifdef _WIN32
+            co_await save(journal,frame(++sequence,std::move(payload)),journal_offset,true);
+#else
+            co_await save(io,journal,frame(++sequence,std::move(payload)),true);
 #endif
         } catch (...) {
             // Never append after an uncertain or partial transaction.

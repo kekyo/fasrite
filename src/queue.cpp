@@ -95,7 +95,7 @@ static promise<void> collect(storage& store,std::weak_ptr<queue_indexes> weak) {
         co_await cardio::promises::delay(1000);
         auto all=weak.lock();
         if (!all) co_return;
-        auto lock=std::move(co_await store.writer.lock());
+        auto lock=std::move(co_await store.lock());
         auto now=clock_ms();
         for (auto& [name,idx]:*all)
             if (!idx.expires.empty() && idx.expires.begin()->first.first<=now) co_await idx.expire(store,now);
@@ -166,7 +166,7 @@ static promise<void> serve_queue(storage& store,queue_indexes& queues,const cont
         auto text=parse_message(body);
         co_await store.append(payload,text);
     }
-    auto lock=std::move(co_await store.writer.lock());
+    auto lock=std::move(co_await store.lock());
     auto now=clock_ms();
     auto found=store.rows.find(key);
     bool create=path.empty() && verb=="PUT" && comp.empty();

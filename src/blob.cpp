@@ -1,5 +1,6 @@
 #include <libxml/parser.h>
 #include "azure.h"
+#include "metrics.h"
 #include "lease.h"
 #include "tags.h"
 #include "multipart.h"
@@ -25,8 +26,12 @@ public:
         if (!md || !EVP_DigestInit_ex2(md.get(),EVP_md5(),nullptr)) throw std::runtime_error("MD5 unavailable");
     }
     void add(string_view bytes) {
+        metrics::timer digest(metrics::md5);
         if (!EVP_DigestUpdate(md.get(),bytes.data(),bytes.size())) throw std::runtime_error("MD5 update failed");
+        digest.finish(bytes.size());
+        metrics::timer checksum(metrics::crc);
         crc=crc64(bytes,crc);
+        checksum.finish(bytes.size());
     }
     void finish(const http_request& req,record& row,bool copy) {
         unsigned char digest[EVP_MAX_MD_SIZE];
@@ -657,7 +662,7 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
     if (read && (comp=="blobs" || comp=="list")) {
         // Take the listing after earlier queued mutations have committed. Disk
         // synchronization can suspend a writer after it has accepted a request.
-        auto guard=std::move(co_await store.writer.lock());
+        auto guard=std::move(co_await store.lock());
         if ((comp=="blobs"?!container.empty():directory) && !store.rows.contains(container_key))
             throw http_error{404,"ContainerNotFound"};
         auto body=comp=="blobs"?find_tags(store,container,ctx.query):list(store,ctx,directory?container:string{});
@@ -698,7 +703,7 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
         co_return;
     }
 
-    auto guard=std::move(co_await store.writer.lock());
+    auto guard=std::move(co_await store.lock());
     // A concurrent writer can turn a create into an overwrite during upload.
     if (ctx.query.contains("sig") && req.get("authorization").empty()) ctx.authenticate("blob",store);
     if (!directory && (!store.rows.contains(container_key) ||

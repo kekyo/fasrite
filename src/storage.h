@@ -67,6 +67,10 @@ public:
     std::map<string, record, std::less<>> rows; ///< Ordered record index.
     cardio::primitives::mutex writer; ///< Hold from validation through commit, never across network I/O.
 
+    /// Enter the writer critical section.
+    /// @return Guard for validation and publication.
+    promise<cardio::primitives::lock_handle> lock();
+
     /// Restore a service directory before accepting requests.
     /// @param root Local storage root, or empty for memory mode.
     /// @param service Service directory name.

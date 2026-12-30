@@ -41,6 +41,7 @@ const settings = Object.fromEntries(
     'BATCH',
     'MESSAGE_BYTES',
     'FASRITE_WINE',
+    'METRICS',
   ]
     .filter((k) => process.env[k] !== undefined)
     .map((k) => [k, process.env[k]])
