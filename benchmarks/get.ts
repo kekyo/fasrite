@@ -11,6 +11,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { startReference } from '../tests/differential/reference.ts';
+import { testPath } from '../tests/paths.ts';
 import { startServer } from '../tests/server.ts';
 import {
   blobSdk,
@@ -66,7 +67,7 @@ type Ready = () => Promise<void>;
 
 const native = async (url: URL, ready: Ready): Promise<Run> => {
   const child = spawn(
-    'build/get',
+    testPath('get'),
     [url.port, bytes, clients, requests, delayMs].map(String),
     { stdio: ['pipe', 'pipe', 'inherit'], timeout: 300000 }
   );

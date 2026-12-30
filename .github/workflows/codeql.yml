@@ -43,7 +43,7 @@ jobs:
         if: matrix.mode == 'manual'
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config liburing-dev libxml2-dev libssl-dev openssl cppcheck
+          sudo apt-get install -y build-essential pkg-config liburing-dev libxml2-dev libssl-dev libjemalloc-dev openssl cppcheck
       - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         with:
           languages: ${{ matrix.language }}

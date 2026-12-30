@@ -1,11 +1,11 @@
-ALLOCATOR ?= system
+ALLOCATOR ?= jemalloc
 ifeq ($(ALLOCATOR),jemalloc)
-OUT ?= build/jemalloc
+OUT ?= build
 JEMALLOC_LIBS ?= -ljemalloc
 SERVER_LIBS = $(JEMALLOC_LIBS)
 ALLOCATOR_CHECK = check-jemalloc
 else ifeq ($(ALLOCATOR),system)
-OUT ?= build
+OUT ?= build/system
 else
 $(error ALLOCATOR must be system or jemalloc)
 endif
@@ -57,10 +57,16 @@ check-win-storage:
 	$(call analyze,$(CHECK_WINDOWS) -DFASRITE_TEST,src/storage.cpp)
 
 $(OUT)/fasrite $(OUT)/fasrite-test $(OUT)/native-driver $(OUT)/batch-driver: | check-linux
-$(OUT)/fasrite $(OUT)/fasrite-test: | $(ALLOCATOR_CHECK)
+# Relink binaries left by the old default or a different allocator in the same OUT.
+$(OUT)/.allocator-$(ALLOCATOR):
+	@mkdir -p $(@D)
+	@$(RM) $(OUT)/.allocator-jemalloc $(OUT)/.allocator-system
+	@touch $@
+
+$(OUT)/fasrite $(OUT)/fasrite-test: $(OUT)/.allocator-$(ALLOCATOR) | $(ALLOCATOR_CHECK)
 .PHONY: check-jemalloc
 check-jemalloc:
-	@$(CC) -shared -x c /dev/null -x none $(JEMALLOC_LIBS) -o /dev/null || { echo "Install libjemalloc-dev or set JEMALLOC_LIBS for ALLOCATOR=jemalloc." >&2; exit 1; }
+	@$(CC) -shared -x c /dev/null -x none $(JEMALLOC_LIBS) -o /dev/null || { echo "Install libjemalloc-dev, set JEMALLOC_LIBS, or use ALLOCATOR=system." >&2; exit 1; }
 
 $(OUT)/fasrite-test: | check-storage
 $(OUT)/native-driver $(OUT)/batch-driver $(OUT)/checksum $(OUT)/get $(OUT)/extents-bench $(OUT)/sync-bench $(OUT)/splice-bench: | check-drivers
@@ -68,7 +74,7 @@ build/windows/fasrite.exe build/windows/fasrite-test.exe build/windows/native-dr
 build/windows/fasrite-test.exe: | check-win-storage
 
 $(OUT)/fasrite: $(OBJECTS)
-	$(CXX) $(LDFLAGS) $^ $(SERVER_LIBS) $(LDLIBS) -o $@
+	$(CXX) $(LDFLAGS) $(filter %.o,$^) $(SERVER_LIBS) $(LDLIBS) -o $@
 
 $(OUT)/%.o: src/%.cpp
 	@mkdir -p $(@D)
@@ -94,7 +100,7 @@ $(OUT)/storage-test.o: src/storage.cpp
 -include $(OUT)/storage-test.d
 
 $(OUT)/fasrite-test: $(OUT)/storage-test.o $(filter-out $(OUT)/storage.o,$(OBJECTS))
-	$(CXX) $(LDFLAGS) $^ $(SERVER_LIBS) $(LDLIBS) -o $@
+	$(CXX) $(LDFLAGS) $(filter %.o,$^) $(SERVER_LIBS) $(LDLIBS) -o $@
 
 $(OUT)/checksum: benchmarks/checksum.cpp $(OUT)/crc64.o
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
@@ -111,7 +117,8 @@ bench-idle: $(OUT)/fasrite
 	node benchmarks/idle.ts
 
 clean:
-	$(RM) -r build/check build/asan build/ubsan build/valgrind build/jemalloc
+	$(RM) -r build/check build/asan build/ubsan build/valgrind build/system
+	$(RM) $(OUT)/.allocator-jemalloc $(OUT)/.allocator-system
 	$(RM) $(OUT)/extents-bench $(OUT)/sync-bench $(OUT)/splice-bench
 	$(RM) $(OUT)/get $(OBJECTS) $(OBJECTS:.o=.d) $(OUT)/fasrite $(OUT)/batch-driver $(OUT)/native-driver $(OUT)/checksum $(OUT)/fasrite-test $(OUT)/storage-test.o $(OUT)/storage-test.d $(WIN_OBJECTS) $(WIN_OBJECTS:.o=.d) build/windows/fasrite.exe build/windows/storage-test.o build/windows/storage-test.d build/windows/fasrite-test.exe build/windows/native-driver.exe build/windows/checksum.exe
 
@@ -224,6 +231,7 @@ windows-runtime: windows
 	cp $(addprefix $(WIN_PREFIX)/bin/,libcrypto-3-x64.dll libssl-3-x64.dll libxml2-2.dll liblzma-5.dll libiconv-2.dll zlib1.dll) build/windows/
 
 test-wine: export WINEARCH = win64
+test-wine: export FASRITE_BUILD_DIR := $(abspath build)
 test-wine: export WINEPREFIX = $(CURDIR)/build/wine
 test-wine: export WINEDEBUG = -all
 test-wine: windows-runtime node_modules/.package-lock.json deps/azurite/dist/tests/blob/apis/blockblob.test.js
@@ -309,10 +317,15 @@ windows-test-package: windows-tests deps/azurite/dist/tests/blob/apis/blockblob.
 test-windows-rover: windows-test-package
 	node tests/rover/run.ts
 
-.PHONY: bench-allocator
+.PHONY: bench-allocator bench-allocator-report
+# The A/B benchmark needs an unmodified system malloc for its baseline.
+ifeq ($(ALLOCATOR),system)
 bench-allocator: $(OUT)/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js node_modules/.package-lock.json
 	node benchmarks/allocator.ts
 
-.PHONY: bench-allocator-report
 bench-allocator-report: node_modules/.package-lock.json
 	node benchmarks/allocator-report.ts
+else
+bench-allocator bench-allocator-report:
+	$(MAKE) ALLOCATOR=system $@
+endif

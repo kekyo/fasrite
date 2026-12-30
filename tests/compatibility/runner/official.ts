@@ -246,7 +246,9 @@ for (const suite of inventory) {
       NO_PROXY: '*',
       AZURITE_RUN_VERSIONING_CONTRACT_TESTS: '1',
       FASRITE_SUITE: name,
-      FASRITE_BUILD_DIR: process.env.FASRITE_BUILD_DIR,
+      // The Windows executable is independent of the Linux allocator.
+      FASRITE_BUILD_DIR:
+        name === 'exe' ? undefined : process.env.FASRITE_BUILD_DIR,
       ASAN_OPTIONS: process.env.ASAN_OPTIONS,
       UBSAN_OPTIONS: process.env.UBSAN_OPTIONS,
       FASRITE_NATIVE_DRIVER: native ? testPath('native-driver') : undefined,
