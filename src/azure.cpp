@@ -171,6 +171,7 @@ context::context(const http_request& request,string_view service) : req(request)
         if (raw_path != prefix) path = decode(string_view(raw_path).substr(prefix.size()+1));
     }
     if (service=="table" && path.ends_with('/')) path.pop_back();
+    if (service=="blob") std::replace(path.begin(),path.end(),'\\','/');
     if (q != string::npos) {
         target.remove_prefix(q+1);
         while (!target.empty()) {
@@ -351,7 +352,11 @@ static void check_sas(const context& ctx,string_view service,const storage& stor
     if (comp=="tags") operation='t';
     if (comp=="blobs") operation='f';
     if (comp=="appendblock" && permissions.find('a')!=string::npos) operation='a';
-    if ((!account_sas && (comp=="acl" || (kind=="container" && method!="GET" && method!="HEAD"))) ||
+    if (method=="PUT" && comp.empty() && permissions.find('c')!=string::npos &&
+        !store.rows.contains((kind=="container"?"c/":"b/")+ctx.path)) operation='c';
+    if (method=="PUT" && (!ctx.req.get("x-ms-tags").empty() || ctx.req.get("x-ms-copy-source-tag-option")=="COPY") &&
+        permissions.find('t')==string::npos) throw http_error{403,"AuthorizationPermissionMismatch"};
+    if ((!account_sas && (comp=="acl" || (kind=="container" && comp!="list" && comp!="blobs"))) ||
         permissions.find(operation)==string::npos) throw http_error{403,"AuthorizationPermissionMismatch"};
 }
 

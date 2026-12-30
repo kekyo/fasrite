@@ -421,6 +421,14 @@ static string update_headers(const record& row) {
 
 
 static promise<void> download(storage& store, const context& ctx, record row, response_writer& out) {
+    if (ctx.query.contains("sig") && ctx.req.get("authorization").empty()) {
+        for (auto [query,header]:std::initializer_list<std::pair<string_view,string_view>>{
+            {"rscc","cache-control"},{"rscd","content-disposition"},{"rsce","content-encoding"},
+            {"rscl","content-language"},{"rsct","Content-Type"}}) {
+            auto value=get(ctx.query,query);
+            if (!value.empty()) row.fields[string(header)]=value;
+        }
+    }
     auto range = range_of(ctx.req);
     int status = 200;
     if (row.fields.contains("Content-MD5")) row.fields["x-ms-blob-content-md5"]=row.fields.at("Content-MD5");
@@ -505,7 +513,17 @@ static record local_copy(const storage& store,const context& ctx) {
         } catch (const http_error&) {
             throw http_error{403,"CannotVerifyCopySource"};
         }
-    } else if (ctx.query.contains("sig") && ctx.req.get("authorization").empty()) {
+    } else if (auto auth=ctx.req.get("x-ms-copy-source-authorization");!auth.empty()) {
+        const auto space=auth.find_first_of(" \t");
+        if (lower(auth.substr(0,space))!="bearer") throw http_error{400,"InvalidHeaderValue"};
+        const auto token=auth.find_first_not_of(" \t",space);
+        if (token==string_view::npos) throw http_error{403,"CannotVerifyCopySource"};
+        request.oauth=ctx.req.oauth;
+        request.fields.emplace_back("Authorization","Bearer "+string(auth.substr(token)));
+        try { from.authenticate("blob",store); }
+        catch (const http_error&) { throw http_error{403,"CannotVerifyCopySource"}; }
+    } else if (ctx.query.contains("sig") && ctx.req.get("authorization").empty() &&
+               (!ctx.req.get("x-ms-blob-type").empty() || !get(ctx.query,"comp").empty())) {
         throw http_error{403,"CannotVerifyCopySource"};
     }
     string key="b/"+from.path;
@@ -555,6 +573,7 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
     auto version=get(ctx.query,"versionid");
     auto versions="v/"+ctx.path+'\0';
     if (!version.empty()) {
+        if (!req.get("x-ms-delete-snapshots").empty()) throw http_error{400,"InvalidHeaderValue"};
         if (!snapshot.empty()) throw http_error{400,"MutuallyExclusiveQueryParameters"};
         if (!valid_version(version)) throw http_error{400,"InvalidQueryParameterValue"};
         if (!store.rows.contains(base) || get(store.rows.at(base).fields,"x-ms-version-id")!=version) key=versions+version;
@@ -665,6 +684,8 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
     }
 
     auto guard=std::move(co_await store.writer.lock());
+    // A concurrent writer can turn a create into an overwrite during upload.
+    if (ctx.query.contains("sig") && req.get("authorization").empty()) ctx.authenticate("blob",store);
     if (!directory && (!store.rows.contains(container_key) ||
         get(store.rows.at(container_key).fields,"@identity")!=original)) throw http_error{404,"ContainerNotFound"};
     auto it=store.rows.find(key);
