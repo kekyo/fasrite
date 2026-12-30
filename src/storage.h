@@ -75,6 +75,7 @@ public:
 
 /// Configure the Blob handler.
 /// @param store Shared backing store for all connections.
+/// @param versioning Retain previous blob versions when enabled.
 /// @return Request handler for the Blob listener.
-handler blob_service(storage& store);
+handler blob_service(storage& store,bool versioning);
 } // namespace fasrite

@@ -1,6 +1,7 @@
 #include <libxml/parser.h>
 #include "azure.h"
 #include "lease.h"
+#include "tags.h"
 #include <algorithm>
 #include <charconv>
 #include <openssl/evp.h>
@@ -136,27 +137,61 @@ static string list(const storage& store, const context& ctx, const string& conta
         "</MaxResults><Delimiter>" + xml(delimiter) + "</Delimiter>";
     result += containers ? "<Containers>" : "<Blobs>";
     string next, last, directory;
-    for (auto it = store.rows.lower_bound(base+prefix); it != store.rows.end() && it->first.starts_with(base+prefix); ++it) {
-        auto name = it->first.substr(base.size());
+    std::map<std::pair<string,string>,const record*> items;
+    auto include=get(q,"include");
+    auto start=get(q,"startfrom");
+    for (string category : {"b/","s/","v/"}) {
+        if (category=="s/" && include.find("snapshots")==string::npos) continue;
+        if (category=="v/" && (","+include+",").find(",versions,")==string::npos) continue;
+        auto root=containers?base:category+container+"/";
+        auto begin=root+prefix;
+        for (auto it=store.rows.lower_bound(begin);it!=store.rows.end() && it->first.starts_with(begin);++it) {
+            auto name=it->first.substr(root.size());
+            auto sep=name.find('\0');
+            string suffix;
+            if (sep!=string::npos) {
+                suffix=name.substr(sep+1);
+                name.resize(sep);
+            } else suffix="~";
+            items[{name,suffix}]=&it->second;
+        }
+        if (containers) break;
+    }
+    for (auto& [tuple,item] : items) {
+        auto name=tuple.first;
+        if (name<start) continue;
         auto pos = delimiter.empty() ? string::npos : name.find(delimiter,prefix.size());
         if (pos != string::npos) {
             name.resize(pos+delimiter.size());
             if (name == directory) continue;
             directory = name;
         }
-        if (name <= marker) continue;
+        auto cursor=name+"\x01"+tuple.second;
+        if (!marker.empty() && (marker.starts_with("f:")?("f:"+base64(cursor)==marker):name<=marker)) {
+            if (marker.starts_with("f:")) marker.clear();
+            continue;
+        }
+        if (marker.starts_with("f:")) continue;
         if (!limit) { next = last; break; }
         --limit;
-        last = name;
+        last = "f:"+base64(cursor);
         if (pos != string::npos) {
             result += "<BlobPrefix><Name>"+xml(name)+"</Name></BlobPrefix>";
             continue;
         }
-        const auto& row = it->second;
+        const auto& row = *item;
         const auto& props = row.fields;
         result += containers ? "<Container>" : "<Blob>";
-        result += "<Name>" + xml(name) + "</Name><Properties><Last-Modified>" +
-            get(props,"Last-Modified") + "</Last-Modified><Etag>" + xml(get(props,"ETag")) +
+        result += "<Name>" + xml(name) + "</Name>";
+        if (props.contains("@snapshot")) result+="<Snapshot>"+props.at("@snapshot")+"</Snapshot>";
+        if (props.contains("x-ms-version-id")) {
+            result+="<VersionId>"+props.at("x-ms-version-id")+"</VersionId>";
+            if (tuple.second=="~") result+="<IsCurrentVersion>true</IsCurrentVersion>";
+        }
+        string etag=get(props,"ETag");
+        if (etag.size()>1 && etag.front()=='"') etag=etag.substr(1,etag.size()-2);
+        result+="<Properties><Last-Modified>" +
+            get(props,"Last-Modified") + "</Last-Modified><Etag>" + xml(etag) +
             "</Etag><LeaseStatus>" + get(props,"x-ms-lease-status") + "</LeaseStatus><LeaseState>" +
             get(props,"x-ms-lease-state") + "</LeaseState>";
         if (!containers) {
@@ -168,6 +203,7 @@ static string list(const storage& store, const context& ctx, const string& conta
         }
         result += "</Properties>";
         if (get(q,"include").find("metadata") != string::npos) result += metadata_xml(row);
+        if (include.find("tags")!=string::npos) result+=tags_xml(row);
         result += containers ? "</Container>" : "</Blob>";
     }
     result += containers ? "</Containers>" : "</Blobs>";
@@ -318,7 +354,7 @@ static void conditions(const http_request& req, const record* current, bool read
     if (!match.empty() && match!="*" && !match.starts_with("*,") && match!=tag) throw http_error{412,"ConditionNotMet"};
     if (!unmodified.empty() && parse_date(unmodified)<parse_date(current->fields.at("Last-Modified")))
         throw http_error{412,"ConditionNotMet"};
-    if (exclude=="*" || (!exclude.empty() && exclude==tag) ||
+    if ((exclude=="*" && req.method!="DELETE") || (!exclude.empty() && exclude==tag) ||
         (!modified.empty() && parse_date(modified)>=parse_date(current->fields.at("Last-Modified"))))
         throw http_error{read?304:412,"ConditionNotMet"};
 }
@@ -374,7 +410,61 @@ static promise<void> download(storage& store, const context& ctx, record row, re
     if (ctx.req.method=="GET") co_await store.send(row,out);
 }
 
-static promise<void> serve_blob(storage& store, const context& ctx, body_reader& in, response_writer& out) {
+static bool valid_version(const string& version) {
+    if (version.size()!=28 || version[19]!='.' || version[27]!='Z' ||
+        version.find_first_not_of("0123456789",20)!=27) return false;
+    std::tm tm{};
+    auto end=strptime(version.c_str(),"%Y-%m-%dT%H:%M:%S",&tm);
+    if (!end || end!=version.c_str()+19) return false;
+    auto time=timegm(&tm);
+    return iso_date(std::chrono::system_clock::from_time_t(time)).substr(0,19)==version.substr(0,19);
+}
+
+// A native copy is a new set of references to a pinned local source. Never
+// fetch a URL supplied by the request or resolve its host on the network.
+static record local_copy(const storage& store,const context& ctx) {
+    auto source=ctx.req.get("x-ms-copy-source");
+    auto scheme=source.find("://");
+    if (scheme==string_view::npos) throw http_error{400,"InvalidUri"};
+    source.remove_prefix(scheme+3);
+    auto slash=source.find('/');
+    if (slash==string_view::npos) throw http_error{400,"InvalidUri"};
+    auto host=lower(source.substr(0,slash));
+    auto self=lower(ctx.req.get("host"));
+    if (host!=self && !host.starts_with(string(account)+".blob."))
+        throw http_error{403,"CannotVerifyCopySource"};
+    http_request request{"GET",string(source.substr(slash)),{{"Host",host}}};
+    context from(request);
+    string key="b/"+from.path;
+    if (from.query.contains("snapshot")) key="s/"+from.path+'\0'+from.query.at("snapshot");
+    if (from.query.contains("versionid")) {
+        auto desired=from.query.at("versionid");
+        if (!store.rows.contains(key) || get(store.rows.at(key).fields,"x-ms-version-id")!=desired)
+            key="v/"+from.path+'\0'+desired;
+    }
+    auto it=store.rows.find(key);
+    if (it==store.rows.end()) throw http_error{404,"BlobNotFound"};
+    auto result=it->second;
+    auto expected=ctx.req.get("x-ms-source-if-match");
+    if (!expected.empty() && expected!="*" && expected!=result.fields["ETag"])
+        throw http_error{412,"SourceConditionNotMet"};
+    if (auto value=ctx.req.get("x-ms-source-range"); !value.empty()) {
+        request.fields.emplace_back("Range",value);
+        auto range=range_of(request);
+        if (!range) throw http_error{400,"InvalidHeaderValue"};
+        auto [start,end]=*range;
+        if (start>=result.size) throw http_error{416,"InvalidRange"};
+        uint64_t n=std::min(end,result.size-1)-start+1;
+        result.chunks=slice(result,start,n);
+        result.size=n;
+        result.fields.erase("Content-MD5");
+    }
+    for (auto name: {"@lease","@duration","@until","@snapshot","x-ms-lease-duration","x-ms-version-id","x-ms-is-current-version"})
+        result.fields.erase(name);
+    return result;
+}
+
+static promise<void> serve_blob(storage& store, bool versioning, const context& ctx, body_reader& in, response_writer& out) {
     auto& req=ctx.req;
     auto slash=ctx.path.find('/');
     auto container=ctx.path.substr(0,slash);
@@ -386,6 +476,13 @@ static promise<void> serve_blob(storage& store, const context& ctx, body_reader&
     string base="b/"+ctx.path;
     string snapshots="s/"+ctx.path+'\0';
     string key=directory?container_key:snapshot.empty()?base:snapshots+snapshot;
+    auto version=get(ctx.query,"versionid");
+    auto versions="v/"+ctx.path+'\0';
+    if (!version.empty()) {
+        if (!snapshot.empty()) throw http_error{400,"MutuallyExclusiveQueryParameters"};
+        if (!valid_version(version)) throw http_error{400,"InvalidQueryParameterValue"};
+        if (!store.rows.contains(base) || get(store.rows.at(base).fields,"x-ms-version-id")!=version) key=versions+version;
+    }
     record payload;
     string control;
     const auto type=req.get("x-ms-blob-type");
@@ -393,6 +490,9 @@ static promise<void> serve_blob(storage& store, const context& ctx, body_reader&
         ((comp.empty() && type=="BlockBlob") || comp=="block" || comp=="appendblock" || comp=="page");
     auto container_it=store.rows.find(container_key);
     auto original=container_it==store.rows.end()?string{}:get(container_it->second.fields,"@identity");
+    bool copying=!req.get("x-ms-copy-source").empty();
+    if (copying && req.get("content-length")!="0" && !req.get("content-length").empty())
+        throw http_error{400,"InvalidOperation"};
     if (writing) co_await upload(store,req,in,payload);
     else control=co_await read_text(in);
 
@@ -412,6 +512,7 @@ static promise<void> serve_blob(storage& store, const context& ctx, body_reader&
         if (current) {
             refresh_lease(*current);
             check_lease(req,*current,directory,false);
+            if (!tags_match(*current,req.get("x-ms-if-tags"))) throw http_error{412,"ConditionNotMet"};
         }
         if (comp=="blocklist") {
             auto body=block_list(store,ctx,current);
@@ -419,24 +520,29 @@ static promise<void> serve_blob(storage& store, const context& ctx, body_reader&
             co_return;
         }
         conditions(req,current,true);
-        if (comp=="pagelist") {
+        if (comp=="tags") {
+            co_await out.reply(200,tags_xml(*current),ctx.common+"Content-Type: application/xml\r\n");
+        } else if (comp=="pagelist") {
             co_await out.reply(200,page_ranges(*current),ctx.common+"Content-Type: application/xml\r\n"+
                 "x-ms-blob-content-length: "+std::to_string(current->size)+"\r\n");
         } else if (directory || comp=="metadata") {
             co_await out.reply(200,{},ctx.common+fields(*current));
         } else if (comp.empty()) {
+            if (get(current->fields,"x-ms-access-tier")=="Archive" && req.method=="GET") throw http_error{409,"BlobArchived"};
             co_await download(store,ctx,*current,out);
         } else throw http_error{501,"NotImplemented"};
         co_return;
     }
 
     auto guard=std::move(co_await store.writer.lock());
+    if (copying) payload=local_copy(store,ctx);
     if (!directory && (!store.rows.contains(container_key) ||
         get(store.rows.at(container_key).fields,"@identity")!=original)) throw http_error{404,"ContainerNotFound"};
     auto it=store.rows.find(key);
     auto current=it==store.rows.end()?nullptr:&it->second;
     if (current) {
         refresh_lease(*current);
+        if (!tags_match(*current,req.get("x-ms-if-tags"))) throw http_error{412,"ConditionNotMet"};
         if (comp!="lease") check_lease(req,*current,directory,!directory || req.method=="DELETE");
     }
     changes batch;
@@ -444,11 +550,12 @@ static promise<void> serve_blob(storage& store, const context& ctx, body_reader&
     string extra;
     if (req.method=="DELETE") {
         if (!current) throw http_error{404,directory?"ContainerNotFound":"BlobNotFound"};
+        if (key==base && !version.empty()) throw http_error{403,"OperationNotAllowedOnRootBlob"};
         conditions(req,current,false);
         batch[key]=std::nullopt;
         if (directory) {
-            for (string prefix: {"b/","s/","u/"}) erase_prefix(store,batch,prefix+container+"/");
-        } else if (snapshot.empty()) {
+            for (string prefix: {"b/","s/","u/","v/"}) erase_prefix(store,batch,prefix+container+"/");
+        } else if (snapshot.empty() && version.empty()) {
             auto mode=req.get("x-ms-delete-snapshots");
             auto found=store.rows.lower_bound(snapshots);
             if (mode.empty() && found!=store.rows.end() && found->first.starts_with(snapshots))
@@ -460,7 +567,19 @@ static promise<void> serve_blob(storage& store, const context& ctx, body_reader&
         status=202;
         if (!directory) extra="x-ms-delete-type-permanent: true\r\n";
     } else if (req.method!="PUT") throw http_error{405,"UnsupportedHttpVerb"};
-    else if (comp=="lease") {
+    else if (comp=="tags" || comp=="tier") {
+        if (!current) throw http_error{404,"BlobNotFound"};
+        auto row=*current;
+        if (comp=="tags") {
+            set_tags(row,control);
+            status=204;
+        } else {
+            if (get(row.fields,"x-ms-blob-type")!="BlockBlob") throw http_error{409,"InvalidBlobType"};
+            row.fields["x-ms-access-tier"]=req.get("x-ms-access-tier");
+            status=200;
+        }
+        batch[key]=std::move(row);
+    } else if (comp=="lease") {
         if (!current) throw http_error{404,directory?"ContainerNotFound":"BlobNotFound"};
         conditions(req,current,false);
         auto row=*current;
@@ -527,6 +646,8 @@ static promise<void> serve_blob(storage& store, const context& ctx, body_reader&
         conditions(req,current,false);
         auto time=iso_date();
         auto copy=*current;
+        copy.fields["@snapshot"]=time;
+        if (versioning) batch[base]=*current;
         if (std::any_of(req.fields.begin(),req.fields.end(),[](const auto& p){return lower(p.first).starts_with("x-ms-meta-");}))
             set_metadata(req,copy);
         batch[snapshots+time]=std::move(copy);
@@ -580,14 +701,28 @@ static promise<void> serve_blob(storage& store, const context& ctx, body_reader&
         conditions(req,current,false);
         auto row=std::move(payload);
         initialize(row);
+        inline_tags(row,req.get("x-ms-tags"));
         if (current) row.fields["x-ms-creation-time"]=current->fields.at("x-ms-creation-time");
         if (current && get(current->fields,"x-ms-lease-status")=="locked")
             for (auto name: {"@lease","@duration","@until","x-ms-lease-status","x-ms-lease-state","x-ms-lease-duration"})
                 if (current->fields.contains(name)) row.fields[name]=current->fields.at(name);
         set_properties(req,row);
-        content_properties(req,row);
-        row.fields["x-ms-blob-type"]=type;
-        if (comp=="blocklist") {
+        if (!copying || !type.empty()) {
+            content_properties(req,row);
+            row.fields["x-ms-blob-type"]=type;
+        }
+        if (copying) {
+            auto id=identifier();
+            row.fields["x-ms-copy-id"]=id;
+            row.fields["x-ms-copy-status"]="success";
+            row.fields["x-ms-copy-source"]=req.get("x-ms-copy-source");
+            row.fields["x-ms-copy-completion-time"]=http_date();
+            row.fields["x-ms-copy-progress"]=std::to_string(row.size)+"/"+std::to_string(row.size);
+            if (type.empty()) {
+                status=202;
+                extra="x-ms-copy-id: "+id+"\r\nx-ms-copy-status: success\r\n";
+            }
+        } else if (comp=="blocklist") {
             row.fields["x-ms-blob-type"]="BlockBlob";
             assemble(store,ctx,current,control,row);
         } else if (type=="PageBlob") {
@@ -608,6 +743,23 @@ static promise<void> serve_blob(storage& store, const context& ctx, body_reader&
         erase_prefix(store,batch,block_prefix(ctx));
         batch[key]=std::move(row);
     } else throw http_error{501,"NotImplemented"};
+    if (versioning && key==base && batch.contains(base) && version.empty() &&
+        (comp.empty() || comp=="blocklist" || comp=="metadata" || comp=="snapshot")) {
+        if (current && current->fields.contains("x-ms-version-id")) {
+            auto old=*current;
+            old.fields.erase("x-ms-is-current-version");
+            old.fields["x-ms-lease-state"]="available";
+            old.fields["x-ms-lease-status"]="unlocked";
+            batch[versions+current->fields.at("x-ms-version-id")]=std::move(old);
+        }
+        if (batch[base]) {
+            auto time=iso_date();
+            auto& fields=batch[base]->fields;
+            fields["x-ms-version-id"]=time;
+            fields["x-ms-is-current-version"]="true";
+            extra+="x-ms-version-id: "+time+"\r\n";
+        }
+    }
     if (comp!="lease" && batch.contains(key) && batch[key]) {
         auto& properties=batch[key]->fields;
         if (get(properties,"x-ms-lease-status")=="unlocked") {
@@ -621,9 +773,9 @@ static promise<void> serve_blob(storage& store, const context& ctx, body_reader&
     co_await out.reply(status,{},ctx.common+extra);
 }
 
-handler blob_service(storage& store) {
-    return azure_service([&store](const context& ctx, body_reader& in, response_writer& out) {
-        return serve_blob(store,ctx,in,out);
+handler blob_service(storage& store,bool versioning) {
+    return azure_service([&store,versioning](const context& ctx, body_reader& in, response_writer& out) {
+        return serve_blob(store,versioning,ctx,in,out);
     });
 }
 } // namespace fasrite

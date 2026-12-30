@@ -19,10 +19,12 @@ int main(int argc, char** argv) {
     try {
         uint16_t port = 10000;
         bool benchmark = false;
+        bool versioning = false;
         string location;
         for (int i = 1; i < argc; ++i) {
             const string_view option = argv[i];
             if (option == "--echo") benchmark = true;
+            else if (option == "--versioning") versioning = true;
             else if (option == "--location" && i+1 < argc) location = argv[++i];
             else if (option == "--port" && i + 1 < argc) {
                 const string_view arg = argv[++i];
@@ -37,7 +39,7 @@ int main(int argc, char** argv) {
         auto recovery = store.restore(location, "blob");
         dispatcher.park();
         if (!recovery.try_result()) throw std::runtime_error("Incomplete recovery");
-        auto server = listen_http(io, port, benchmark ? handler(echo) : blob_service(store));
+        auto server = listen_http(io, port, benchmark ? handler(echo) : blob_service(store,versioning));
         dispatcher.park();
         (void)server.try_result();
     } catch (const std::exception& error) {

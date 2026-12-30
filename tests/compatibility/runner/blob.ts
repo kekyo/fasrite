@@ -10,6 +10,7 @@ if (!/^[a-z0-9.]+$/i.test(file)) throw new Error('Invalid Blob suite');
 const mode = process.env.MODE ?? 'memory';
 const path = await mkdtemp(resolve('build', 'compat-'));
 const server = await startServer(
+  ...(file.includes('versioning') ? ['--versioning'] : []),
   ...(mode === 'file' ? ['--location', path] : [])
 );
 try {
@@ -39,6 +40,7 @@ try {
       stdio: 'inherit',
       env: {
         ...process.env,
+        AZURITE_RUN_VERSIONING_CONTRACT_TESTS: '1',
         FASRITE_TEST_PORT: String(server.port),
         FASRITE_TEST_SERVICE: 'blob',
         AZURITE_LIVE_TEST_CONNECTION_STRING: connectionString(server.port),

@@ -61,3 +61,41 @@ for (const mode of ['memory', 'file']) {
     }
   );
 }
+
+test('lease-protected writes, version selection and tag predicates', async () => {
+  const server = await startServer('--versioning');
+  try {
+    const container = blobSdk.BlobServiceClient.fromConnectionString(
+      connectionString(server.port),
+      { retryOptions: { maxTries: 1 } }
+    ).getContainerClient('history');
+    await container.create();
+    const blob = container.getBlockBlobClient('file');
+    const first = await blob.upload('old', 3);
+    expect(first.versionId).toBeTruthy();
+    const lease = blob.getBlobLeaseClient();
+    await lease.acquireLease(-1);
+    await expect(blob.upload('bad', 3)).rejects.toMatchObject({
+      statusCode: 412,
+    });
+    await blob.upload('new', 3, { conditions: { leaseId: lease.leaseId } });
+    await lease.releaseLease();
+    expect(
+      (await blob.withVersion(first.versionId!).downloadToBuffer()).toString()
+    ).toBe('old');
+    await blob.setTags({ city: 'Tokyo' });
+    expect((await blob.getTags()).tags).toEqual({ city: 'Tokyo' });
+    await expect(
+      blob.download(0, undefined, {
+        conditions: { tagConditions: "city = 'Paris'" },
+      })
+    ).rejects.toMatchObject({ statusCode: 412 });
+    const versions = [];
+    for await (const item of container.listBlobsFlat({ includeVersions: true }))
+      versions.push(item.versionId);
+    expect(versions).toHaveLength(2);
+    await container.delete();
+  } finally {
+    await server.stop();
+  }
+});
