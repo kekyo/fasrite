@@ -625,6 +625,18 @@ public:
             client.keep = false;
             try {
                 co_await client.begin(status, 0, {});
+#ifdef _WIN32
+                // Winsock may reset the connection on close if a failed
+                // upload still has unread bytes, hiding the HTTP error.
+                // Drain a bounded number of windows after sending the reply.
+                if (status==500 && client.headers_done && !client.expect &&
+                    !client.req.get("content-length").empty()) {
+                    client.active->idle=true;
+                    for (int i=0;!client.done && i<8;++i) co_await client.read_body();
+                }
+#endif
+            } catch (const http_error&) {
+                // A malformed remainder cannot change an error already sent.
             } catch (const std::system_error&) {
                 // The peer may have closed while the error was being sent.
             }

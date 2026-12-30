@@ -63,6 +63,7 @@ export const startConfiguredServerAt = async (
     return {
       port: Number(match[1]),
       pid: child.pid!,
+      exitCode: () => child.exitCode,
       running: () => child.exitCode === null && child.signalCode === null,
       stop: async () => {
         child.kill();

@@ -174,7 +174,7 @@ for (const durability of ['strict', 'group'])
           }
           const blob = container(server.port).getBlockBlobClient('object');
           const changed = 'changed'.repeat(
-            point.startsWith('journal') ? 1 : 1024
+            point.startsWith('journal') ? 1 : 8192
           );
           await expect(
             blob.upload(changed, changed.length)
