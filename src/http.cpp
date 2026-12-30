@@ -153,6 +153,14 @@ static promise<void> watch(std::weak_ptr<activity> weak) {
 // the IOCP association list because their handles can be reused after close.
 static thread_local cardio::primitives::semaphore client_slots(MAXIMUM_WAIT_OBJECTS-16);
 static thread_local size_t waiting_clients=0;
+
+// Only translate peer resets at the socket boundary. The same system error
+// from a file operation must still reach the HTTP error handler.
+static bool peer_reset(const std::system_error& error) {
+    const auto code=error.code();
+    return code.category()==std::system_category() &&
+        (code.value()==ERROR_NETNAME_DELETED || code.value()==WSAECONNRESET);
+}
 #endif
 
 class connection {
@@ -275,12 +283,17 @@ class connection {
         // persistent association list and use a per-operation event instead.
         WSABUF buffer{static_cast<ULONG>(bytes.size()),bytes.data()};
         DWORD flags=0;
-        auto result=co_await cardio::win32::submit(reinterpret_cast<HANDLE>(socket.fd),
-            [&](HANDLE,OVERLAPPED& op)->DWORD {
-                if (WSARecv(socket.fd,&buffer,1,nullptr,&flags,&op,nullptr)==0) return ERROR_SUCCESS;
-                return WSAGetLastError();
-            });
-        int n=static_cast<int>(result.bytes_transferred);
+        int n=0;
+        try {
+            auto result=co_await cardio::win32::submit(reinterpret_cast<HANDLE>(socket.fd),
+                [&](HANDLE,OVERLAPPED& op)->DWORD {
+                    if (WSARecv(socket.fd,&buffer,1,nullptr,&flags,&op,nullptr)==0) return ERROR_SUCCESS;
+                    return WSAGetLastError();
+                });
+            n=static_cast<int>(result.bytes_transferred);
+        } catch (const std::system_error& error) {
+            if (!peer_reset(error)) throw;
+        }
 #else
         const int n = co_await io.submit<int>([this,bytes](io_uring_sqe* sqe) {
             io_uring_prep_recv(sqe, socket.fd, bytes.data(), bytes.size(), 0);
@@ -348,12 +361,17 @@ class connection {
             auto part = data.substr(0, 1024 * 1024);
 #ifdef _WIN32
             WSABUF buffer{static_cast<ULONG>(part.size()),const_cast<char*>(part.data())};
-            auto result=co_await cardio::win32::submit(reinterpret_cast<HANDLE>(socket.fd),
-                [&](HANDLE,OVERLAPPED& op)->DWORD {
-                    if (WSASend(socket.fd,&buffer,1,nullptr,0,&op,nullptr)==0) return ERROR_SUCCESS;
-                    return WSAGetLastError();
-                });
-            int n=static_cast<int>(result.bytes_transferred);
+            int n=0;
+            try {
+                auto result=co_await cardio::win32::submit(reinterpret_cast<HANDLE>(socket.fd),
+                    [&](HANDLE,OVERLAPPED& op)->DWORD {
+                        if (WSASend(socket.fd,&buffer,1,nullptr,0,&op,nullptr)==0) return ERROR_SUCCESS;
+                        return WSAGetLastError();
+                    });
+                n=static_cast<int>(result.bytes_transferred);
+            } catch (const std::system_error& error) {
+                if (!peer_reset(error)) throw;
+            }
 #else
             int n = co_await io.submit<int>([this, part](io_uring_sqe* sqe) {
                 io_uring_prep_send(sqe, socket.fd, part.data(), part.size(), MSG_NOSIGNAL);

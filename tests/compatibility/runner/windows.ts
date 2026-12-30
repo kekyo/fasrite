@@ -5,9 +5,12 @@
 //
 
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { connect } from 'node:net';
 import { resolve } from 'node:path';
+import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { blobSdk, connectionString } from '../adapter/account.ts';
 import { startServerAt } from '../../server.ts';
@@ -87,6 +90,43 @@ const testServer = async (name: string, fault?: string, cut?: string) => {
     delete process.env.FASRITE_FAIL_AT;
     delete process.env.FASRITE_CUT_AT;
   }
+};
+
+const resetDuringUpload = async () => {
+  const child = spawn(binary, ['--echo', '--port', '0']);
+  const closed = once(child, 'close');
+  let errors = '';
+  child.stderr.on('data', (data) => {
+    errors += data;
+  });
+  try {
+    const lines = createInterface({ input: child.stdout });
+    const [line] = await Promise.race([once(lines, 'line'), closed]);
+    const port = Number(String(line).split(':').pop());
+    const socket = connect(port, '127.0.0.1');
+    try {
+      socket.write(
+        'POST / HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 512\r\n\r\n'
+      );
+      const [ready] = await once(socket, 'data');
+      assert.match(ready.toString(), /^HTTP\/1\.1 100 Continue/);
+      const done = once(socket, 'close');
+      socket.resetAndDestroy();
+      await done;
+    } finally {
+      socket.destroy();
+    }
+    const next = await fetch('http://127.0.0.1:' + port + '/', {
+      method: 'POST',
+      body: 'intact',
+    });
+    assert.equal(await next.text(), 'intact');
+  } finally {
+    child.kill();
+    await closed;
+  }
+  assert.equal(errors, '');
+  console.log('Winsock reset and subsequent request passed');
 };
 
 const recovery = async () => {
@@ -171,6 +211,7 @@ const recovery = async () => {
 };
 
 try {
+  await resetDuringUpload();
   await recovery();
   official('common/EnvironmentFunctions', 49);
   official('common/generatedSerializer', 3);
