@@ -67,6 +67,8 @@ std::string sample() {
     emit("tableParse",table_parse);
     emit("tableRows",table_rows);
     emit("transactions",transactions);
+    emit("checkpointDelta",snapshot_delta);
+    emit("checkpointMerge",snapshot_merge);
     emit("checkpointStart",snapshot_start);
     emit("checkpointEncode",snapshot_encode);
     emit("checkpointCrc",snapshot_crc);

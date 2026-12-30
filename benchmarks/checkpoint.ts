@@ -1,5 +1,5 @@
 import { sample as processSample, ticks } from './suite.ts';
-import { statSync } from 'node:fs';
+import { readdirSync, statSync } from 'node:fs';
 import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { startServer } from '../tests/server.ts';
@@ -9,12 +9,15 @@ const rows = Number(process.env.ROWS ?? 1000),
   count = Number(process.env.REQUESTS ?? 1280);
 if (![rows, count].every((n) => Number.isSafeInteger(n) && n > 0))
   throw Error('Invalid checkpoint load');
+const pattern = process.env.PATTERN ?? 'hot';
+if (!['hot', 'spread', 'delete'].includes(pattern))
+  throw Error('Invalid checkpoint pattern');
 const root = await mkdtemp('build/checkpoint-');
 const start = async () =>
   await startServer('--service', 'table', '--location', root, '--metrics');
 let server = await start();
 try {
-  const table = tableClient(server.port, 'Cycle');
+  let table = tableClient(server.port, 'Cycle');
   await table.createTable();
   const entity = (i: number) => ({
     partitionKey: 'p',
@@ -28,13 +31,20 @@ try {
         entity(i + j),
       ])
     );
+  // Start each workload with a complete persisted base and empty journals.
+  await server.stop();
+  server = await start();
+  table = tableClient(server.port, 'Cycle');
   const sample = async () =>
     await (
       await fetch('http://127.0.0.1:' + server.port + '/__fasrite/metrics')
     ).json();
   await sample();
   const before = await processSample(server.pid);
-  let maxBytes = 0;
+  let maxBytes = 0,
+    maxDiskBytes = 0,
+    written = 0;
+  const changed = new Map<number, number | undefined>();
   const time: number[] = [];
   const phases: Record<string, number>[] = [];
   const intervals: { first: number; last: number }[] = [];
@@ -44,9 +54,21 @@ try {
     events: unknown[] = [];
   for (let i = 0; i < count; ++i) {
     const startTime = performance.now();
-    await table.upsertEntity({ ...entity(0), Value: i }, 'Replace');
+    const id = pattern === 'hot' ? 0 : (i * 7919) % rows;
+    if (
+      pattern === 'delete' &&
+      i % 3 === 0 &&
+      (!changed.has(id) || changed.get(id) !== undefined)
+    ) {
+      await table.deleteEntity('p', String(id));
+      changed.set(id, undefined);
+    } else {
+      await table.upsertEntity({ ...entity(id), Value: rows + i }, 'Replace');
+      changed.set(id, rows + i);
+    }
     latencies.push(performance.now() - startTime);
     const stats = await sample();
+    written += stats.checkpointWrite.bytes + stats.metadataWrite.bytes;
     time.push(startTime);
     if (stats.checkpointStart?.calls) first = i;
     phases.push(
@@ -77,6 +99,11 @@ try {
       );
       events.push({
         i,
+        kind: stats.checkpointDelta?.calls
+          ? 'delta'
+          : stats.checkpointMerge?.calls
+            ? 'merge'
+            : 'full',
         elapsedNs: stats.checkpoint.ns,
         bytes: stats.checkpoint.bytes,
         first: start,
@@ -94,6 +121,16 @@ try {
       )
     );
     maxBytes = Math.max(maxBytes, sizes[0] + sizes[1]);
+    const disk = readdirSync(root + '/table')
+      .filter((x) => x.startsWith('metadata.'))
+      .reduce(
+        (n, name) =>
+          n +
+          (statSync(root + '/table/' + name, { throwIfNoEntry: false })?.size ??
+            0),
+        0
+      );
+    maxDiskBytes = Math.max(maxDiskBytes, disk);
   }
   for (const interval of intervals)
     windows.push(
@@ -108,12 +145,24 @@ try {
   await server.stop();
   const restart = performance.now();
   server = await start();
-  if (
-    (await tableClient(server.port, 'Cycle').getEntity('p', '0')).Value !==
-    count - 1
-  )
-    throw Error('Missing acknowledged update');
+  const recovered = tableClient(server.port, 'Cycle');
+  const probe = async (id: number, value: number | undefined) => {
+    try {
+      const row = await recovered.getEntity('p', String(id));
+      if (value === undefined || row.Value !== value)
+        throw Error('Incorrect restored value');
+    } catch (err) {
+      if (
+        value !== undefined ||
+        (err as { statusCode?: number }).statusCode !== 404
+      )
+        throw err;
+    }
+  };
+  const last = pattern === 'hot' ? 0 : ((count - 1) * 7919) % rows;
+  await probe(last, changed.get(last));
   const recoveryMs = performance.now() - restart;
+  for (const [id, value] of changed) if (id !== last) await probe(id, value);
   const p99 = (a: number[]) =>
     [...a].sort((a, b) => a - b)[Math.ceil(a.length * 0.99) - 1];
   console.log(
@@ -127,6 +176,9 @@ try {
       ).trim(),
       rows,
       count,
+      pattern,
+      maxDiskBytes,
+      written,
       events,
       peakKiB,
       serverCpuSeconds: (after.cpu - before.cpu) / ticks,

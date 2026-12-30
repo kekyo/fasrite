@@ -18,6 +18,7 @@ inline counter extent_scan, extent_copy;
 inline counter journal_crc, journal_delta;
 inline counter blob_scan, table_scan, tag_scan, tag_index;
 inline counter table_parse, table_rows;
+inline counter snapshot_delta, snapshot_merge;
 inline counter snapshot_start, snapshot_encode, snapshot_crc, snapshot_write, snapshot_sync, snapshot_publish;
 
 /// Record a bounded trace of commit preparation, including simultaneous limits.

@@ -133,12 +133,22 @@ class storage {
     struct checkpoint_view {
         std::optional<string> cursor;
         changes originals;
+        std::set<string> keys;
+        bool delta=false;
     };
     uint64_t index_bytes=0;
     std::optional<checkpoint_view> freezing;
     bool encode_piece(string& block);
     promise<void> checkpoint(bool rotating);
-    void replay(string_view bytes, bool snapshot);
+    void replay(string_view bytes,bool snapshot,bool delta=false);
+    static constexpr unsigned max_deltas=3;
+    std::set<string> changed_keys;
+    uint64_t saved_sequence=0,delta_bytes=0;
+    unsigned generations=0;
+    promise<void> publish(const string& name);
+    promise<void> publish_head(uint64_t seq,unsigned count);
+    promise<void> restore_deltas();
+    promise<void> retire(unsigned count);
 public:
     /// Create an empty store.
     /// @param queue Shared dispatcher ring.

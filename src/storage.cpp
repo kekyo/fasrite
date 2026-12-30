@@ -203,7 +203,8 @@ static string frame(uint64_t seq, string payload) {
     return result;
 }
 
-void storage::replay(string_view bytes, bool snapshot) {
+void storage::replay(string_view bytes,bool snapshot,bool delta) {
+    if (delta && bytes.empty()) throw std::runtime_error("Missing checkpoint generation");
     while (!bytes.empty()) {
         auto start = bytes;
         if (bytes.size() < 16 && !snapshot) return;
@@ -218,6 +219,8 @@ void storage::replay(string_view bytes, bool snapshot) {
         if (snapshot && !bytes.empty()) throw std::runtime_error("Invalid checkpoint length");
         if (!snapshot && seq <= sequence) continue; // Crash between checkpoint and journal replacement.
         if (!snapshot && seq != sequence + 1) throw std::runtime_error("Missing transaction");
+        if (delta && (seq<=sequence || read_number(payload)!=sequence))
+            throw std::runtime_error("Discontinuous checkpoint chain");
         sequence = seq;
         while (!payload.empty()) {
             const auto before=payload.size();
@@ -450,6 +453,7 @@ promise<void> storage::restore(string root, string service) {
     auto other=co_await load(io,directory+"metadata.journal.1");
 #endif
     replay(snapshot, true);
+    co_await restore_deltas();
     // Either journal can be newer. An incomplete first frame contributes
     // no transactions. replay checks sequence continuity and frame CRCs.
     auto first=[](string_view bytes) {
@@ -476,6 +480,91 @@ promise<void> storage::restore(string root, string service) {
 #endif
 }
 
+static string generation_name(unsigned n) {
+    return "metadata.delta."+std::to_string(n);
+}
+
+// The head is replaced only after its entire chain is durable. A newer
+// full snapshot supersedes a stale head left by interrupted reclamation.
+promise<void> storage::restore_deltas() {
+#ifdef _WIN32
+    auto head=co_await load(directory+"metadata.head",32);
+#else
+    auto head=co_await load(io,directory+"metadata.head",32);
+#endif
+    if (head.empty()) co_return;
+    string_view cursor=head;
+    auto count=read_number(cursor);
+    if (!count || count>max_deltas || read_number(cursor)!=~count)
+        throw std::runtime_error("Invalid checkpoint generation count");
+    auto last=read_number(cursor);
+    if (read_number(cursor)!=crc64(string_view(head).substr(0,24)))
+        throw std::runtime_error("Damaged checkpoint head");
+    generations=static_cast<unsigned>(count);
+    if (sequence>=last) co_return;
+    for (unsigned n=1;n<=generations;++n) {
+#ifdef _WIN32
+        auto bytes=co_await load(directory+generation_name(n));
+#else
+        auto bytes=co_await load(io,directory+generation_name(n));
+#endif
+        replay(bytes,true,true);
+    }
+    if (sequence!=last) throw std::runtime_error("Incomplete checkpoint chain");
+}
+
+promise<void> storage::publish(const string& name) {
+    const auto next=directory+"metadata.next";
+#ifdef _WIN32
+    checked_file(MoveFileExW(std::filesystem::path(next).c_str(),std::filesystem::path(directory+name).c_str(),
+        MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH));
+    co_return;
+#else
+    co_await fs::rename(io,next,directory+name);
+    co_await fs::fsync(io,folder);
+#endif
+}
+
+promise<void> storage::publish_head(uint64_t seq,unsigned count) {
+    string head;
+    number(head,count);
+    number(head,~uint64_t(count));
+    number(head,seq);
+    number(head,crc64(head));
+    const auto next=directory+"metadata.next";
+#ifdef _WIN32
+    {
+        local_file file(open_file(next,CREATE_ALWAYS));
+        uint64_t offset=0;
+        co_await save(file.handle,std::move(head),offset);
+    }
+#else
+    int fd=co_await fs::open(io,next,O_CREAT|O_TRUNC|O_WRONLY|O_CLOEXEC,0600);
+    try { co_await save(io,fd,std::move(head)); }
+    catch (...) { ::close(fd); throw; }
+    co_await fs::close(io,fd);
+#endif
+    co_await publish("metadata.head");
+}
+
+promise<void> storage::retire(unsigned count) {
+    for (unsigned n=0;n<=count;++n) {
+        auto path=directory+(n?generation_name(n):"metadata.head");
+#ifdef _WIN32
+        std::filesystem::remove(path);
+#else
+        try { co_await fs::unlink(io,path); }
+        catch (const std::system_error& error) {
+            if (error.code().value()!=ENOENT) throw;
+        }
+#endif
+    }
+#ifndef _WIN32
+    co_await fs::fsync(io,folder);
+#endif
+    co_return;
+}
+
 promise<void> storage::reset_spare() {
     auto path=directory+(alternate?"metadata.journal":"metadata.journal.1");
 #ifdef _WIN32
@@ -499,6 +588,7 @@ promise<void> storage::rotate() {
         journal_offset=0;
 #endif
         cut_power("switch");
+        const auto previous=generations;
         co_await checkpoint(true);
         cut_power("published");
         co_await reset_spare();
@@ -506,6 +596,8 @@ promise<void> storage::rotate() {
         if (auto phase=std::getenv("FASRITE_TRACE_STREAM"); phase && string_view(phase)=="slice")
             std::cout<<"retired"<<std::endl;
 #endif
+        if (generations) cut_power("delta-retired");
+        else if (previous) cut_power("merge-retired");
         cut_power("retired");
     } catch (...) {
         failed=true;
@@ -516,7 +608,21 @@ promise<void> storage::rotate() {
 // Resume from a key, never from an iterator across a suspension. A missing
 // original marks a later insert. Replacements and deletions retain old pins.
 bool storage::encode_piece(string& block) {
-    auto& [cursor,originals]=*freezing;
+    auto& [cursor,originals,keys,delta]=*freezing;
+    if (delta) {
+        while (!keys.empty() && block.size()<256*1024) {
+            auto key=keys.extract(keys.begin());
+            cursor=std::move(key.value());
+            if (auto old=originals.find(*cursor);old!=originals.end()) {
+                encode(block,*cursor,old->second?&*old->second:nullptr);
+                originals.erase(old);
+            } else {
+                auto live=rows.find(*cursor);
+                encode(block,*cursor,live==rows.end()?nullptr:&live->second);
+            }
+        }
+        return keys.empty();
+    }
     auto live=cursor?rows.upper_bound(*cursor):rows.begin();
     while (live!=rows.end() || !originals.empty()) {
         auto old=originals.begin();
@@ -544,12 +650,30 @@ promise<void> storage::checkpoint(bool rotating) {
     if (metrics::enabled) ++metrics::snapshot_start.calls;
     // The size maintained at commit time lets us stream the original single
     // frame, including the checksum, without copying a second full snapshot.
-    const auto size=index_bytes+32;
+    const auto seq=sequence;
+    const auto previous=generations;
+    // Include the predecessor sequence in the checksummed delta payload.
+    // Avoid walking the changed set for high-churn full replacements.
+    uint64_t bytes=index_bytes;
+    if (rotating && saved_sequence && generations<max_deltas && changed_keys.size()*4<rows.size()*3) {
+        uint64_t estimate=8;
+        for (const auto& key:changed_keys) {
+            auto row=rows.find(key);
+            estimate+=row==rows.end()?16+key.size():row->second.encoded_size;
+        }
+        if (estimate+delta_bytes<index_bytes) bytes=estimate;
+    }
+    const bool delta=bytes<index_bytes;
+    const auto size=bytes+32;
     freezing.emplace();
+    freezing->delta=delta;
+    if (delta) changed_keys.swap(freezing->keys);
+    else changed_keys.clear();
     string block;
-    number(block,index_bytes);
-    number(block,~index_bytes);
-    number(block,sequence);
+    number(block,bytes);
+    number(block,~bytes);
+    number(block,seq);
+    if (delta) number(block,saved_sequence);
     uint64_t crc=0,written=0;
     const auto next=directory+"metadata.next";
 #ifdef _WIN32
@@ -596,13 +720,34 @@ promise<void> storage::checkpoint(bool rotating) {
     if (written!=size) throw std::runtime_error("Inconsistent checkpoint length");
     if (rotating) cut_power("snapshot-ready");
     metrics::timer publication(metrics::snapshot_publish);
-#ifdef _WIN32
-    checked_file(MoveFileExW(std::filesystem::path(next).c_str(),std::filesystem::path(directory+"metadata.snapshot").c_str(),
-        MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH));
-#else
-    co_await fs::rename(io,next,directory+"metadata.snapshot");
-    co_await fs::fsync(io,folder);
-#endif
+    if (delta) {
+        cut_power("delta-ready");
+        co_await publish(generation_name(previous+1));
+        cut_power("delta-installed");
+        co_await publish_head(seq,previous+1);
+        cut_power("delta-published");
+        ++generations;
+        delta_bytes+=size;
+        if (metrics::enabled) {
+            ++metrics::snapshot_delta.calls;
+            metrics::snapshot_delta.bytes+=size;
+        }
+    } else {
+        if (rotating && previous) cut_power("merge-ready");
+        co_await publish("metadata.snapshot");
+        if (previous || (!rotating && seq)) {
+            if (rotating) cut_power("merge-published");
+            // Startup can also see a synced delta not yet named by the head.
+            co_await retire(rotating?previous:max_deltas);
+            if (metrics::enabled && previous) {
+                ++metrics::snapshot_merge.calls;
+                metrics::snapshot_merge.bytes+=size;
+            }
+        }
+        generations=0;
+        delta_bytes=0;
+    }
+    saved_sequence=seq;
     publication.finish();
     elapsed.finish(size);
 }
@@ -1042,10 +1187,11 @@ promise<void> storage::drain() {
             }
             for (auto& batch:updates) {
                 exchange_rows(*this,batch);
-                if (freezing) {
-                    for (auto& [key,old]:batch)
-                        if (!freezing->cursor || key>*freezing->cursor)
-                            freezing->originals.try_emplace(key,std::move(old));
+                if (disk) for (auto& [key,old]:batch) {
+                    changed_keys.insert(key);
+                    if (freezing && (!freezing->cursor || key>*freezing->cursor) &&
+                        (!freezing->delta || freezing->keys.contains(key)))
+                        freezing->originals.try_emplace(key,std::move(old));
                 }
             }
             uint64_t threshold=512;
