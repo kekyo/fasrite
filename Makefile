@@ -63,12 +63,34 @@ compatibility-all: build/fasrite build/batch-driver deps/azurite/dist/tests/blob
 	SERVICE=all SUITE=all node tests/compatibility/runner/official.ts
 
 # Cross compile against the mingw64 OpenSSL and libxml2 development packages.
-WIN_PREFIX ?= build/cross/mingw64
+# An explicit WIN_PREFIX selects an already provisioned development tree.
+WIN_CACHE ?= build/cross
+WIN_PREFIX ?= $(WIN_CACHE)/mingw64
+WIN_REPO = https://repo.msys2.org/mingw/mingw64
+.PHONY: windows-deps
+windows-deps: $(WIN_CACHE)/.installed
+
+$(WIN_CACHE)/.installed: windows-packages.sha256
+	@mkdir -p $(@D)
+	@set -eu; cd $(@D); \
+	while read -r digest package; do \
+		if test ! -f "$$package" || ! printf '%s  %s\n' "$$digest" "$$package" | sha256sum --check --status -; then \
+			curl --fail --silent --show-error --location --proto '=https' --retry 3 -o "$$package.tmp" "$(WIN_REPO)/$$package"; \
+			printf '%s  %s\n' "$$digest" "$$package.tmp" | sha256sum --check -; \
+			mv "$$package.tmp" "$$package"; \
+		fi; \
+		tar --zstd -xf "$$package" mingw64; \
+	done < "$(abspath $<)"
+	@touch $@
+
 WIN_CXX ?= x86_64-w64-mingw32-g++-posix
 WIN_CC ?= x86_64-w64-mingw32-gcc-posix
 WIN_CPPFLAGS = -Isrc -isystem deps/cardio/include -isystem deps/llhttp/include -isystem deps/json/single_include \
 	-isystem $(WIN_PREFIX)/include -isystem $(WIN_PREFIX)/include/libxml2 -D_WIN32_WINNT=0x0A00 -DWIN32_LEAN_AND_MEAN -DNOMINMAX
 WIN_OBJECTS = $(OBJECTS:build/%=build/windows/%)
+ifeq ($(WIN_PREFIX),$(WIN_CACHE)/mingw64)
+$(WIN_OBJECTS): $(WIN_CACHE)/.installed
+endif
 .PHONY: windows
 windows: build/windows/fasrite.exe
 
