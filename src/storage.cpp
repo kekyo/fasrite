@@ -1000,22 +1000,37 @@ promise<void> storage::send(const record& row,response_writer& out) {
                 else co_await out.write(parts[0]);
             } else {
                 if (slots.empty()) slots.resize(buffers);
-                uint64_t submitted=0;
+                // The record pins each allocation until all reads drain. Coalesce
+                // adjacent file ranges for this response only, keeping the pins
+                // independent. Inline bytes and sparse holes end the window.
+                constexpr uint64_t read_limit=256*1024;
+                uint64_t offset=chunk.offset,left=chunk.size;
                 size_t head=0,count=0;
-                while (submitted<chunk.size || count) {
-                    while (count<slots.size() && submitted<chunk.size) {
+                for (;;) {
+                    while (count<slots.size()) {
+                        while (left<read_limit && index<row.chunks.size()) {
+                            const auto& next=row.chunks[index];
+                            if (next.memory || next.offset==extent::hole) break;
+                            if (left && offset+left!=next.offset) break;
+                            if (!left) offset=next.offset;
+                            left+=next.size;
+                            ++index;
+                        }
+                        if (!left) break;
                         auto& slot=slots[(head+count)%slots.size()];
-                        slot.buffer.resize(std::min<uint64_t>(256*1024,chunk.size-submitted));
+                        slot.buffer.resize(std::min(read_limit,left));
                         if (metrics::enabled) {
                             if (trace.count==0) trace.start=std::chrono::steady_clock::now();
                             slot.part=trace.count++;
                             if (slot.part<512) trace.parts.push_back({slot.buffer.size(),trace.now()});
                         }
-                        slot.operation.emplace(read_at(std::span(slot.buffer),chunk.offset+submitted,cancel,
+                        slot.operation.emplace(read_at(std::span(slot.buffer),offset,cancel,
                             slot.part<trace.parts.size()?&trace:nullptr,slot.part));
-                        submitted+=slot.buffer.size();
+                        offset+=slot.buffer.size();
+                        left-=slot.buffer.size();
                         ++count;
                     }
+                    if (!count) break;
                     auto& slot=slots[head];
                     co_await slot.finish();
                     if (slot.part<trace.parts.size()) trace.parts[slot.part].sending=trace.now();

@@ -287,3 +287,41 @@ test.skipIf(process.env.FASRITE_WINE === '1')(
     }
   }
 );
+
+test('file GET combines adjacent slices and never reads across unrelated data', async () => {
+  const root = await mkdtemp('build/gaps-');
+  const s = await startServer(
+    '--location',
+    root,
+    '--buffers',
+    '4',
+    '--metrics'
+  );
+  try {
+    const c = container(s.port);
+    await c.create();
+    const sample = async () =>
+      (await fetch('http://127.0.0.1:' + s.port + '/__fasrite/metrics')).json();
+    const blob = c.getAppendBlobClient('segments');
+    const gap = c.getAppendBlobClient('other');
+    await blob.create();
+    await gap.create();
+    const parts: Buffer[] = [];
+    for (let i = 0; i < 36; ++i) {
+      const bytes = Buffer.alloc(4096, i);
+      await blob.appendBlock(bytes, bytes.length);
+      parts.push(bytes);
+      if (i % 4 === 3) await gap.appendBlock(bytes, bytes.length);
+    }
+    const content = Buffer.concat(parts);
+    await sample();
+    const actual = await blob.downloadToBuffer(123, content.length - 234);
+    const { fileRead } = await sample();
+    expect(actual.equals(content.subarray(123, -111))).toBe(true);
+    expect(fileRead.bytes).toBe(actual.length);
+    expect(fileRead.calls).toBeLessThan(parts.length);
+  } finally {
+    await s.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+});

@@ -29,10 +29,14 @@ const target = process.env.TARGET ?? 'both';
 const metrics = process.env.METRICS === '1';
 const buffers = option('BUFFERS', 4, 1, 8);
 const repeats = option('REPEATS', 1);
+const layout = process.env.LAYOUT ?? 'single';
+const partBytes = option('PART_BYTES', 65536, 1025, 4 << 20);
 if (
   !['memory', 'file'].includes(mode) ||
   !['both', 'fasrite', 'Azurite'].includes(target) ||
-  ![1, 2, 4, 8].includes(buffers)
+  ![1, 2, 4, 8].includes(buffers) ||
+  !['single', 'adjacent', 'separate'].includes(layout) ||
+  (layout !== 'single' && (bytes % partBytes || bytes / partBytes > 50000))
 )
   throw Error('Invalid GET scenario');
 const save = await report('get', {
@@ -45,6 +49,8 @@ const save = await report('get', {
   buffers,
   repeats,
   delayMs,
+  layout,
+  partBytes,
   warmup: 3,
   auth: 'SAS',
 });
@@ -172,8 +178,23 @@ for (const name of target === 'both' ? ['Azurite', 'fasrite'] : [target]) {
       { retryOptions: { maxTries: 1 } }
     ).getContainerClient('probe');
     await c.create();
-    const blob = c.getBlockBlobClient('data');
-    await blob.upload(contents, bytes);
+    const blob = c.getBlobClient('data');
+    if (layout === 'single') {
+      await c.getBlockBlobClient('data').upload(contents, bytes);
+    } else {
+      const append = c.getAppendBlobClient('data');
+      const other = c.getAppendBlobClient('interleaved');
+      const gap = Buffer.alloc(4096, 98);
+      await append.create();
+      if (layout === 'separate') await other.create();
+      for (let offset = 0; offset < bytes; offset += partBytes) {
+        await append.appendBlock(
+          contents.subarray(offset, offset + partBytes),
+          partBytes
+        );
+        if (layout === 'separate') await other.appendBlock(gap, gap.length);
+      }
+    }
     const url = new URL(
       await blob.generateSasUrl({
         permissions: blobSdk.BlobSASPermissions.parse('r'),
