@@ -79,19 +79,50 @@ public:
         if (compute_crc && !(verified_crc=get(source.fields,"@body-crc")).empty()) compute_crc=false;
     }
     bool required() const { return md || compute_crc; }
-    void add(string_view bytes) {
-        metrics::timer elapsed(metrics::hash);
+    struct timing { metrics::counter hash,md5,crc; };
+    void add(string_view bytes,timing* local=nullptr) {
+        metrics::timer elapsed(local?local->hash:metrics::hash);
         if (md) {
-            metrics::timer digest(metrics::md5);
+            metrics::timer digest(local?local->md5:metrics::md5);
             if (!EVP_DigestUpdate(md.get(),bytes.data(),bytes.size())) throw std::runtime_error("MD5 update failed");
             digest.finish(bytes.size());
         }
         if (compute_crc) {
-            metrics::timer checksum(metrics::crc);
+            metrics::timer checksum(local?local->crc:metrics::crc);
             crc=crc64(bytes,crc);
             checksum.finish(bytes.size());
         }
         elapsed.finish(bytes.size());
+    }
+    std::optional<promise<void>> submit(string_view bytes,digest_pool* pool) {
+        // At most one chunk per upload is outstanding. The reader holds it
+        // until completion, preserving the update order of both digests.
+        if (pool && bytes.size()>=65536 && bytes.size()<=131072) {
+            if (pool->active<pool->limit) return dispatch(bytes,*pool);
+            if (metrics::enabled) ++metrics::hash_fallback;
+        }
+        add(bytes);
+        return {};
+    }
+    promise<void> dispatch(string_view bytes,digest_pool& pool) {
+        ++pool.active;
+        if (metrics::enabled) metrics::hash_peak=std::max(metrics::hash_peak,++metrics::hash_active);
+        std::exception_ptr failure;
+        timing local;
+        metrics::timer elapsed(metrics::hash_handoff);
+        co_await cardio::switch_to(pool.workers);
+        try { add(bytes,&local); }
+        catch (...) { failure=std::current_exception(); }
+        co_await cardio::switch_to(pool.primary);
+        --pool.active;
+        if (metrics::enabled) {
+            --metrics::hash_active;
+            elapsed.finish(bytes.size(),local.hash.ns);
+            metrics::hash.merge(local.hash);
+            metrics::md5.merge(local.md5);
+            metrics::crc.merge(local.crc);
+        }
+        if (failure) std::rethrow_exception(failure);
     }
     std::pair<string,string> finish(const expected_checksums& expected) {
         auto hash=std::move(verified_md5);
@@ -139,7 +170,7 @@ static promise<string> transfer(storage& store,const context& ctx,body_reader& i
         row=co_await local_copy(store,ctx,&hash);
     } else {
         metrics::timer uploading(metrics::upload);
-        co_await store.upload(row,in,comp.empty(),[&](string_view part) { hash.add(part); });
+        co_await store.upload(row,in,comp.empty(),[&](string_view part) { return hash.submit(part,store.digests); });
         uploading.finish(row.size);
     }
     auto [md5,crc]=hash.finish(expected);

@@ -3,6 +3,7 @@
 #include <array>
 #include <charconv>
 #include <iostream>
+#include <thread>
 
 using namespace fasrite;
 
@@ -24,6 +25,9 @@ int main(int argc, char** argv) {
         bool versioning = false;
         bool grouped=false;
         size_t buffers=2;
+#ifndef _WIN32
+        unsigned hash_workers=0;
+#endif
         string location, service, config;
         bool specified_port = false;
         security options;
@@ -31,6 +35,14 @@ int main(int argc, char** argv) {
             const string_view option = argv[i];
             if (option == "--echo") benchmark = true;
             else if (option == "--metrics") metrics::enabled=true;
+#ifndef _WIN32
+            else if (option=="--hash-workers" && i+1<argc) {
+                const string_view count=argv[++i];
+                if (count!="0" && count!="1" && count!="2" && count!="4" && count!="8")
+                    throw std::invalid_argument("Invalid checksum worker count");
+                hash_workers=count.front()-'0';
+            }
+#endif
             else if (option=="--buffers" && i+1<argc) {
                 const string_view count=argv[++i];
                 if (count!="1" && count!="2" && count!="4" && count!="8") throw std::invalid_argument("Invalid buffer count");
@@ -54,7 +66,11 @@ int main(int argc, char** argv) {
                 auto end = arg.data() + arg.size();
                 auto result = std::from_chars(arg.data(), end, port);
                 if (result.ec != std::errc{} || result.ptr != end) throw std::invalid_argument("Invalid port");
-            } else throw std::invalid_argument("Usage: fasrite [--echo] [--metrics] [--service all|blob|queue|table] [--port PORT] [--location DIR] [--durability strict|group] [--buffers 1|2|4|8] [--versioning | --accountConfigFilePath [ACCOUNT:]FILE,...] [--cert PEM --key PEM [--oauth basic]]");
+            } else throw std::invalid_argument("Usage: fasrite [--echo] [--metrics] [--service all|blob|queue|table] [--port PORT] [--location DIR] [--durability strict|group] [--buffers 1|2|4|8]"
+#ifndef _WIN32
+                " [--hash-workers 0|1|2|4|8]"
+#endif
+                " [--versioning | --accountConfigFilePath [ACCOUNT:]FILE,...] [--cert PEM --key PEM [--oauth basic]]");
         }
         if (options.cert.empty()!=options.key.empty() || (options.oauth && options.cert.empty()))
             throw std::invalid_argument("TLS requires --cert and --key. Basic OAuth requires TLS.");
@@ -64,7 +80,11 @@ int main(int argc, char** argv) {
         struct cleanup { ~cleanup(){WSACleanup();} } winsock_cleanup;
         cardio::dispatcher_host_win32 dispatcher(cardio::dispatcher_thread_policy::current_thread);
 #else
-        cardio::dispatcher_host dispatcher;
+        cardio::dispatcher_group group;
+        cardio::dispatcher_host dispatcher(group);
+        std::optional<cardio::dispatcher_host> worker_dispatcher;
+        std::optional<digest_pool> digests;
+        if (hash_workers) digests.emplace(dispatcher,worker_dispatcher.emplace(group),2*hash_workers);
 #endif
         io_engine io(1024);
         if (service.empty()) service=specified_port || benchmark?"blob":"all";
@@ -96,6 +116,9 @@ int main(int argc, char** argv) {
             for (const auto& [owner,keys]:accounts()) {
                 auto& store=*stores.emplace_back(std::make_unique<storage>(io,grouped,buffers));
                 store.owner=owner;
+#ifndef _WIN32
+                if (i==0 && digests) store.digests=&*digests;
+#endif
                 store.peers=&registries[i];
                 registries[i][owner]=&store;
                 string root=location;
@@ -129,6 +152,20 @@ int main(int argc, char** argv) {
             servers.emplace_back(listen_http(io,selected,std::move(handle),options));
             (void)servers.back().try_result();
         }
+#ifndef _WIN32
+        // Recovery parks the primary dispatcher on its own. Start the workers
+        // only once the listeners keep the shared dispatcher group alive.
+        std::vector<std::jthread> threads;
+        try {
+            for (unsigned i=0;i<hash_workers;++i) threads.emplace_back([&] {
+                cardio::set_current_dispatcher(&*worker_dispatcher);
+                worker_dispatcher->park();
+            });
+        } catch (...) {
+            group.shutdown();
+            throw;
+        }
+#endif
         dispatcher.park();
         for (auto& server:servers) (void)server.try_result();
     } catch (const std::exception& error) {

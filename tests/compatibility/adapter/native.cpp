@@ -154,7 +154,7 @@ static promise<json> extent_operation(storage& store,const string& op,const json
             co_return string_view{};
         }};
         try {
-            co_await store.upload(row,in,false,[](string_view){});
+            co_await store.upload(row,in,false,[](string_view){return std::nullopt;});
         } catch (const http_error& e) {
             if (e.code!="InputInterrupted") throw;
             co_return json{{"interrupted",e.code}};

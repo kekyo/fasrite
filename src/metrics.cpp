@@ -40,6 +40,10 @@ std::string sample() {
             ",\"ns\":"+std::to_string(c.ns)+",\"maxNs\":"+std::to_string(c.peak_ns)+"}";
     };
     emit("hash",hash);
+    emit("hashHandoff",hash_handoff);
+    result+=",\"hashJobs\":{\"active\":"+std::to_string(hash_active)+",\"peak\":"+
+        std::to_string(std::exchange(hash_peak,hash_active))+",\"fallback\":"+
+        std::to_string(std::exchange(hash_fallback,0))+"}";
     emit("upload",upload);
     emit("md5",md5);
     emit("crc64",crc);

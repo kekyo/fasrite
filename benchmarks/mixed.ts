@@ -13,7 +13,7 @@ import {
   queues,
   tableClient,
 } from '../tests/compatibility/adapter/account.ts';
-import { sample, ticks } from './suite.ts';
+import { hashWorkers, sample, ticks } from './suite.ts';
 import { distribution, option, report } from './results.ts';
 
 const split = process.env.SPLIT ?? 'none';
@@ -45,6 +45,7 @@ if (
 const save = await report('mixed', {
   mode,
   buffers,
+  hashWorkers,
   bytes,
   duration,
   metrics,
@@ -66,6 +67,9 @@ const launch = async (service: string, count: number, owners?: string) => {
       '0',
       '--buffers',
       String(buffers),
+      ...(hashWorkers && (service === 'all' || service === 'blob')
+        ? ['--hash-workers', hashWorkers]
+        : []),
       ...(mode === 'file' ? ['--location', root] : []),
       ...(metrics ? ['--metrics'] : []),
     ],
@@ -87,8 +91,10 @@ const launch = async (service: string, count: number, owners?: string) => {
     if (ports.length === count) {
       if (cpus.length)
         execFileSync('taskset', [
-          '-pc',
-          String(cpus[(children.length - 1) % cpus.length]),
+          '-apc',
+          split === 'none'
+            ? cpus.join(',')
+            : String(cpus[(children.length - 1) % cpus.length]),
           String(child.pid),
         ]);
       return ports;

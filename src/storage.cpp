@@ -856,7 +856,7 @@ bool storage::embed(record& row,string& bytes) const {
     return true;
 }
 
-promise<void> storage::upload(record& row,body_reader& in,bool allow_inline,const std::function<void(string_view)>& consume) {
+promise<void> storage::upload(record& row,body_reader& in,bool allow_inline,const observer& consume) {
     string_view first;
     if (allow_inline && !directory.empty()) {
         string prefix;
@@ -867,7 +867,7 @@ promise<void> storage::upload(record& row,body_reader& in,bool allow_inline,cons
                 co_return;
             }
             if (first.size()>inline_limit-prefix.size()) break;
-            consume(first);
+            if (auto pending=consume(first)) co_await *pending;
             prefix.append(first);
         }
         // The reader owns first until the next read. Flush only a split prefix.
@@ -878,7 +878,7 @@ promise<void> storage::upload(record& row,body_reader& in,bool allow_inline,cons
             auto part=std::exchange(first,{});
             if (part.empty()) part=co_await in.next();
             if (part.empty()) co_return;
-            consume(part);
+            if (auto pending=consume(part)) co_await *pending;
             if (directory.empty() && in.retain) {
                 if (auto page=in.retain()) {
                     const auto offset=static_cast<size_t>(part.data()-page->data());
@@ -901,7 +901,9 @@ promise<void> storage::upload(record& row,body_reader& in,bool allow_inline,cons
         for (;;) {
             auto part=std::exchange(first,{});
             if (part.empty()) part=co_await in.next();
-            if (!part.empty()) consume(part);
+            if (!part.empty()) {
+                if (auto pending=consume(part)) co_await *pending;
+            }
             if (count==slots.size() || part.empty()) {
                 do {
                     if (!count) break;

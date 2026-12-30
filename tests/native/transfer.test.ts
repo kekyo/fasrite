@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { get } from 'node:http';
 import { createInterface } from 'node:readline';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { startServer } from '../server.ts';
 import { blobSdk, connectionString } from '../compatibility/adapter/account.ts';
 
@@ -215,3 +215,69 @@ test('short reads seek to the selected extents and pin only that version across 
     await s.stop();
   }
 });
+
+test.skipIf(process.env.FASRITE_WINE === '1')(
+  'bounded digest workers preserve order and release each upload before restart',
+  async () => {
+    const root = await mkdtemp('build/workers-');
+    const start = () =>
+      startServer('--metrics', '--hash-workers', '2', '--location', root);
+    let s = await start();
+    try {
+      const c = container(s.port);
+      await c.create();
+      const inputs = Array.from({ length: 8 }, (_, i) =>
+        randomBytes(1024 * 1024 + i)
+      );
+      await Promise.all(
+        inputs.map((body, i) =>
+          c.getBlockBlobClient('blob' + i).upload(body, body.length)
+        )
+      );
+      const sample = async () =>
+        (
+          await fetch('http://127.0.0.1:' + s.port + '/__fasrite/metrics')
+        ).json();
+      const stats = await sample();
+      expect(stats.hashHandoff.calls).toBeGreaterThan(0);
+      expect(stats.hashJobs.peak).toBeGreaterThan(0);
+      expect(stats.hashJobs.peak).toBeLessThanOrEqual(4);
+      expect(stats.hashJobs.active).toBe(0);
+      expect(stats.md5.bytes).toBe(inputs.reduce((n, b) => n + b.length, 0));
+      const blob = c.getBlockBlobClient('blob0');
+      const url = await blob.generateSasUrl({
+        permissions: blobSdk.BlobSASPermissions.parse('w'),
+        expiresOn: new Date(Date.now() + 60000),
+      });
+      const r = await fetch(url, {
+        method: 'PUT',
+        headers: {
+          'x-ms-version': '2023-11-03',
+          'x-ms-blob-type': 'BlockBlob',
+          'x-ms-content-crc64': 'AAAAAAAAAAA=',
+        },
+        body: inputs[1],
+      });
+      await r.arrayBuffer();
+      expect(r.headers.get('x-ms-error-code')).toBe('Crc64Mismatch');
+      expect((await sample()).hashJobs.active).toBe(0);
+      await s.stop();
+      s = await start();
+      const recovered = container(s.port);
+      await Promise.all(
+        inputs.map(async (body, i) => {
+          const target = recovered.getBlockBlobClient('blob' + i);
+          expect((await target.downloadToBuffer()).equals(body)).toBe(true);
+          expect(
+            Buffer.from((await target.getProperties()).contentMD5 ?? []).equals(
+              createHash('md5').update(body).digest()
+            )
+          ).toBe(true);
+        })
+      );
+    } finally {
+      await s.stop();
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+);

@@ -44,6 +44,7 @@ const settings = Object.fromEntries(
     'FASRITE_WINE',
     'METRICS',
     'BUFFERS',
+    'HASH_WORKERS',
     'DURABILITY',
     'CHECKSUMS',
     'WARMUP',

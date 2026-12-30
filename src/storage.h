@@ -102,6 +102,14 @@ using changes = std::map<string, std::optional<record>>;
 /// @return Finalized CRC64.
 uint64_t crc64(string_view input, uint64_t previous = 0);
 
+/// CPU capacity shared by Blob accounts. Only the I/O dispatcher reserves slots.
+struct digest_pool {
+    cardio::dispatcher& primary; ///< All I/O and publication stay here.
+    cardio::dispatcher& workers; ///< Independent checksum continuations.
+    size_t limit; ///< Maximum running and queued chunks combined.
+    size_t active=0; ///< Reserved on the I/O thread until the worker returns.
+};
+
 /// Service-local index with optional journal and immutable file extents.
 class storage {
     io_engine& io;
@@ -161,6 +169,7 @@ public:
 
     using registry=std::map<string,storage*,std::less<>>;
     string owner; ///< Account owning the metadata and extents.
+    digest_pool* digests=nullptr; ///< Optional process-wide checksum workers.
     const registry* peers=nullptr; ///< Service-local accounts available for authorized copies.
     std::map<string, record, std::less<>> rows; ///< Ordered record index.
 
@@ -197,13 +206,16 @@ public:
     /// @param bytes Payload, consumed only on success.
     /// @return Whether a separate extent write can be omitted.
     bool embed(record& row,string& bytes) const;
+    /// A synchronous observer can return an empty optional. A suspended one
+    /// must complete before the reader reuses or transfers its buffer.
+    using observer=std::function<std::optional<promise<void>>(string_view)>;
     /// Receive a body into a private record, preserving byte order.
     /// @param row Unpublished destination.
     /// @param in Bounded HTTP input.
     /// @param allow_inline Consider embedding the entire body in the journal.
-    /// @param consume Synchronous checksum callback before ownership transfer.
+    /// @param consume Checksum callback before ownership transfer.
     /// @return Completion of all payload writes.
-    promise<void> upload(record& row,body_reader& in,bool allow_inline,const std::function<void(string_view)>& consume);
+    promise<void> upload(record& row,body_reader& in,bool allow_inline,const observer& consume);
     /// Stream the logical contents of a pinned record.
     /// @param row Stable copy of the record.
     /// @param out HTTP output stream.
