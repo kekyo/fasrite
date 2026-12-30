@@ -10,7 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <filesystem>
-#ifdef FASRITE_TEST
+#if defined(FASRITE_TEST) && !defined(_WIN32)
 #include <iostream>
 #endif
 #ifndef _WIN32
@@ -550,6 +550,31 @@ promise<void> storage::publish(const string& name) {
 #endif
 }
 
+promise<void> storage::write_config(string path,string content) {
+    if (content.size()>65536) throw std::invalid_argument("Account settings exceed 64 KiB");
+    const auto next=path+".next";
+#ifdef _WIN32
+    {
+        local_file file(open_file(next,CREATE_ALWAYS));
+        uint64_t offset=0;
+        co_await save(file.handle,std::move(content),offset);
+    }
+    checked_file(MoveFileExW(std::filesystem::path(next).c_str(),std::filesystem::path(path).c_str(),
+        MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH));
+#else
+    const auto parent=std::filesystem::path(path).parent_path();
+    int fd=co_await fs::open(io,next,O_CREAT|O_TRUNC|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600);
+    try { co_await save(io,fd,std::move(content)); }
+    catch (...) { ::close(fd); throw; }
+    co_await fs::close(io,fd);
+    co_await fs::rename(io,next,path);
+    fd=co_await fs::open(io,parent.empty()?".":parent.string(),O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    try { co_await fs::fsync(io,fd); }
+    catch (...) { ::close(fd); throw; }
+    co_await fs::close(io,fd);
+#endif
+}
+
 promise<void> storage::publish_head(uint64_t seq,unsigned count) {
     string head;
     number(head,count);
@@ -617,7 +642,7 @@ promise<void> storage::rotate() {
         co_await checkpoint(true);
         cut_power("published");
         co_await reset_spare();
-#ifdef FASRITE_TEST
+#if defined(FASRITE_TEST) && !defined(_WIN32)
         if (auto phase=std::getenv("FASRITE_TRACE_STREAM"); phase && string_view(phase)=="slice")
             std::cout<<"retired"<<std::endl;
 #endif
@@ -666,7 +691,7 @@ bool storage::encode_piece(string& block) {
     return live==rows.end() && originals.empty();
 }
 
-#ifdef FASRITE_TEST
+#if defined(FASRITE_TEST) && !defined(_WIN32)
 static promise<void> stream_event(io_engine& io,string_view event);
 #endif
 
@@ -728,7 +753,7 @@ promise<void> storage::checkpoint(bool rotating) {
             co_await save(io,fd,std::move(block),false,last);
 #endif
             if (last) break;
-#ifdef FASRITE_TEST
+#if defined(FASRITE_TEST) && !defined(_WIN32)
             if (rotating && std::getenv("FASRITE_TRACE_STREAM") && written==block_size)
                 co_await stream_event(io,"slice");
 #endif
@@ -976,7 +1001,7 @@ promise<void> storage::read_at(std::span<char> dest,uint64_t offset,const bool& 
     if (trace) trace->parts[part].ready=trace->now();
 }
 
-#ifdef FASRITE_TEST
+#if defined(FASRITE_TEST) && !defined(_WIN32)
 static promise<void> stream_event(io_engine& io,string_view event) {
     auto selected=std::getenv("FASRITE_TRACE_STREAM");
     if (!selected) co_return;
@@ -993,7 +1018,7 @@ promise<void> storage::send(const record& row,response_writer& out) {
     metrics::download trace;
     bool cancel=false;
     std::exception_ptr failure;
-#ifdef FASRITE_TEST
+#if defined(FASRITE_TEST) && !defined(_WIN32)
     bool started=false;
     co_await stream_event(io,"before");
 #endif
@@ -1055,7 +1080,7 @@ promise<void> storage::send(const record& row,response_writer& out) {
                     if (slot.part<trace.parts.size()) trace.parts[slot.part].sending=trace.now();
                     co_await out.write(slot.buffer);
                     if (slot.part<trace.parts.size()) trace.parts[slot.part].sent=trace.now();
-#ifdef FASRITE_TEST
+#if defined(FASRITE_TEST) && !defined(_WIN32)
                     if (!started) {
                         started=true;
                         co_await stream_event(io,"during");
@@ -1069,12 +1094,12 @@ promise<void> storage::send(const record& row,response_writer& out) {
     } catch (...) { failure=std::current_exception(); }
     if (failure) {
         cancel=true;
-#ifdef FASRITE_TEST
+#if defined(FASRITE_TEST) && !defined(_WIN32)
         co_await stream_event(io,"aborted");
 #endif
         co_await drain_slots(slots);
     }
-#ifdef FASRITE_TEST
+#if defined(FASRITE_TEST) && !defined(_WIN32)
     else co_await stream_event(io,"complete");
     co_await stream_event(io,"drained");
 #endif

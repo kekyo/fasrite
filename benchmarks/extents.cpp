@@ -42,10 +42,35 @@ static void run(size_t count) {
     }
     const auto done=steady::now();
     if (bytes.use_count()!=pins) throw std::runtime_error("Range retained a reference");
+    auto replacement=std::make_shared<string>(unit,'b');
+    extent_list patch;
+    patch.push_back({replacement,0,unit});
+    metrics::extent_alloc=metrics::extent_refs=metrics::extent_copy=metrics::extent_scan={};
+    const auto begin_update=steady::now();
+    for (size_t i=0;i<iterations;++i) {
+        const size_t index=i*7919%count;
+        const size_t pos=index*unit;
+        // Mirror the two immutable slices and the join in update_pages().
+        auto next=initial.range(0,pos);
+        next.append(patch);
+        next.append(initial.range(pos+unit,count*unit-pos-unit));
+        if (next.size()!=count || next[index].memory!=replacement ||
+            next.offset(index)!=pos || initial[index].memory!=bytes)
+            throw std::runtime_error("Invalid page replacement");
+    }
+    const auto updated=steady::now();
+    if (bytes.use_count()!=pins || replacement.use_count()!=2)
+        throw std::runtime_error("Page replacement retained a reference");
+    auto per_update=[](uint64_t value){return double(value)/iterations;};
     auto ns=[](auto elapsed){return std::chrono::duration<double,std::nano>(elapsed).count()/iterations;};
     std::cout<<"{\"extents\":"<<count<<",\"appendNs\":"<<ns(added-start)
         <<",\"lookupNs\":"<<ns(done-added)<<",\"copyBytes\":"<<append/iterations
         <<",\"indexNodes\":"<<alloc/iterations<<",\"copiedRefs\":"<<refs/iterations
+        <<",\"updateNs\":"<<ns(updated-begin_update)
+        <<",\"updateCopyBytes\":"<<per_update(metrics::extent_copy.bytes)
+        <<",\"updateNodes\":"<<per_update(metrics::extent_alloc.calls)
+        <<",\"updateRefs\":"<<per_update(metrics::extent_refs.calls)
+        <<",\"slicedExtents\":"<<per_update(metrics::extent_scan.calls)
         <<",\"retainedRefs\":"<<bytes.use_count()-pins<<"}\n";
 }
 

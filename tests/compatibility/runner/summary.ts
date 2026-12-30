@@ -62,8 +62,16 @@ const dependency = (entry: Entry) => {
     return 'Visual Studio Code extension';
   if (/^tests\/(exe|linuxbinary)\./.test(file))
     return 'Azurite binary, CLI, startup messages and process lifecycle';
-  if (/eslintConfig|packageScripts|mochaTypes|cliVersion/.test(file))
-    return 'Azurite package, CLI or JavaScript toolchain';
+  if (file.endsWith('/common/cliVersion.test.ts'))
+    return entry.line === 29
+      ? 'Invokes the Azurite package helper without a main module. The native CLI is tested separately'
+      : 'Calls the JavaScript version helper with process exit disabled';
+  if (file.endsWith('/common/serializer.test.ts'))
+    return 'Inspects Node stream destruction, error listeners and a late construction error after disconnect';
+  if (file.endsWith('/gcErrorHandler.unit.test.ts'))
+    return 'Requires Azurite GC lifecycle events and an asynchronous JavaScript close callback';
+  if (/eslintConfig|packageScripts|mochaTypes/.test(file))
+    return 'Azurite package or JavaScript toolchain';
   if (/sqlBlob|BlobServerFactory\.unit/.test(file))
     return 'SQL metadata store and server factory';
   if (/lokidb|LokiAccountModelStore|memoryStore|fsStore/i.test(file))
@@ -170,7 +178,9 @@ for (const mode of modes) {
       (entry.driver === 'native-driver'
         ? !verifiedTarget(nativeSuite, entry.calls ?? [], entry.line ?? 0)
         : !entry.port ||
-          !['fasrite', 'batch-driver'].includes(entry.driver ?? ''))
+          !['fasrite', 'batch-driver'].includes(entry.driver ?? '') ||
+          (nativeSuite === 'blob/lokidb' &&
+            !verifiedTarget(nativeSuite, entry.calls ?? [], entry.line ?? 0)))
     )
       throw new Error('Missing execution target for ' + entry.title);
     if (declaration && !entry.line)

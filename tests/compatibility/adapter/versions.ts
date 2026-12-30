@@ -8,6 +8,7 @@ import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { rm, writeFile } from 'node:fs/promises';
 import { startServer } from '../../server.ts';
+import { recordStoreRequest } from './native.ts';
 import { blobSdk, connectionString, account } from './account.ts';
 
 const load = createRequire(
@@ -148,7 +149,11 @@ const versionStore = (database: string) => {
       conditions?: Conditions
     ) =>
       await operate(ctx, owner, container, name, sel, async (b) => {
-        if (!download) return model(await b.getProperties({ conditions }));
+        if (!download) {
+          const properties = await b.getProperties({ conditions });
+          recordStoreRequest('readBlob');
+          return model(properties);
+        }
         // Loki's downloadBlob returns a metadata record. Archived data cannot be
         // downloaded over HTTP; HEAD still exposes the requested version and tier.
         const result = await b
@@ -161,6 +166,7 @@ const versionStore = (database: string) => {
           for await (const _chunk of result.readableStreamBody) {
             /* drain */
           }
+        recordStoreRequest('readBlob');
         return model(result);
       });
   type Location = { account: string; container: string; blob: string };
@@ -207,9 +213,18 @@ const versionStore = (database: string) => {
             .getPageBlobClient(b.name)
             .create(contentLength, options);
         if (blobType !== 'BlockBlob') throw Error('Unmapped blob type');
-        return await client
+        const result = await client
           .getBlockBlobClient(b.name)
           .upload(Buffer.alloc(contentLength), contentLength, options);
+        recordStoreRequest('createBlob');
+        // A disabled base blob has no x-ms-version-id. Never fill in a
+        // missing version on a versioned write, or mask a returned ID.
+        if (
+          ctx.context.isBlobVersioningEnabled === false &&
+          result.versionId === undefined
+        )
+          return { ...result, versionId: '' };
+        return result;
       }),
     // These metadata fixtures supply only extent sizes. Allocate the indicated
     // data and let the service choose its own extents and version transitions.
@@ -251,14 +266,11 @@ const versionStore = (database: string) => {
       name: string,
       sel: Selector = {}
     ) =>
-      await operate(
-        ctx,
-        owner,
-        container,
-        name,
-        sel,
-        async (b) => await b.delete({ deleteSnapshots: sel.deleteSnapshots })
-      ),
+      await operate(ctx, owner, container, name, sel, async (b) => {
+        const result = await b.delete({ deleteSnapshots: sel.deleteSnapshots });
+        recordStoreRequest('deleteBlob');
+        return result;
+      }),
     createSnapshot: async (
       ctx: Context,
       owner: string,

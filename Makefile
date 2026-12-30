@@ -49,9 +49,13 @@ bench-checksum: build/checksum
 bench-http: build/fasrite
 	node benchmarks/http.ts
 
+.PHONY: bench-idle
+bench-idle: build/fasrite
+	node benchmarks/idle.ts
+
 clean:
-	$(RM) build/extents-bench build/sync-bench
-	$(RM) build/get $(OBJECTS) $(OBJECTS:.o=.d) build/fasrite build/batch-driver build/native-driver build/checksum build/fasrite-test build/storage-test.o build/storage-test.d $(WIN_OBJECTS) $(WIN_OBJECTS:.o=.d) build/windows/fasrite.exe
+	$(RM) build/extents-bench build/sync-bench build/splice-bench
+	$(RM) build/get $(OBJECTS) $(OBJECTS:.o=.d) build/fasrite build/batch-driver build/native-driver build/checksum build/fasrite-test build/storage-test.o build/storage-test.d $(WIN_OBJECTS) $(WIN_OBJECTS:.o=.d) build/windows/fasrite.exe build/windows/storage-test.o build/windows/storage-test.d build/windows/fasrite-test.exe build/windows/native-driver.exe
 
 -include $(OBJECTS:.o=.d)
 
@@ -115,7 +119,7 @@ WIN_CPPFLAGS = -Isrc -isystem deps/cardio/include -isystem deps/llhttp/include -
 	-isystem $(WIN_PREFIX)/include -isystem $(WIN_PREFIX)/include/libxml2 -D_WIN32_WINNT=0x0A00 -DWIN32_LEAN_AND_MEAN -DNOMINMAX
 WIN_OBJECTS = $(OBJECTS:build/%=build/windows/%)
 ifeq ($(WIN_PREFIX),$(WIN_CACHE)/mingw64)
-$(WIN_OBJECTS): $(WIN_CACHE)/.installed
+$(WIN_OBJECTS) build/windows/storage-test.o: $(WIN_CACHE)/.installed
 endif
 .PHONY: windows
 windows: build/windows/fasrite.exe
@@ -128,12 +132,26 @@ build/windows/llhttp/%.o: deps/llhttp/src/%.c deps/llhttp/include/llhttp.h
 	@mkdir -p $(@D)
 	$(WIN_CC) $(WIN_CPPFLAGS) $(CFLAGS) -c $< -o $@
 
+WIN_LDLIBS = -L$(WIN_PREFIX)/lib -lssl -lcrypto -lxml2 -lmswsock -lws2_32 -luser32
+
 build/windows/fasrite.exe: $(WIN_OBJECTS)
-	$(WIN_CXX) -static-libstdc++ -static-libgcc $^ -L$(WIN_PREFIX)/lib -lssl -lcrypto -lxml2 -lmswsock -lws2_32 -luser32 -o $@
+	$(WIN_CXX) -static-libstdc++ -static-libgcc $^ $(WIN_LDLIBS) -o $@
 
--include $(WIN_OBJECTS:.o=.d)
+build/windows/storage-test.o: src/storage.cpp
+	@mkdir -p $(@D)
+	$(WIN_CXX) $(WIN_CPPFLAGS) $(CXXFLAGS) -DFASRITE_TEST -MMD -MP -c $< -o $@
 
-.PHONY: windows-runtime test-wine
+build/windows/fasrite-test.exe: build/windows/storage-test.o $(filter-out build/windows/storage.o,$(WIN_OBJECTS))
+	$(WIN_CXX) -static-libstdc++ -static-libgcc $^ $(WIN_LDLIBS) -o $@
+
+build/windows/native-driver.exe: tests/compatibility/adapter/native.cpp $(filter-out build/windows/main.o,$(WIN_OBJECTS))
+	$(WIN_CXX) $(WIN_CPPFLAGS) $(CXXFLAGS) -static-libstdc++ -static-libgcc $^ $(WIN_LDLIBS) -o $@
+
+-include $(WIN_OBJECTS:.o=.d) build/windows/storage-test.d
+
+.PHONY: windows-runtime windows-tests test-wine
+windows-tests: windows-runtime build/windows/fasrite-test.exe build/windows/native-driver.exe
+
 windows-runtime: windows
 	cp "$$($(WIN_CXX) -print-file-name=libwinpthread-1.dll)" build/windows/
 	cp $(addprefix $(WIN_PREFIX)/bin/,libcrypto-3-x64.dll libssl-3-x64.dll libxml2-2.dll liblzma-5.dll libiconv-2.dll zlib1.dll) build/windows/
@@ -187,3 +205,11 @@ bench-sync: build/sync-bench
 build/sync-bench: benchmarks/sync.cpp
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $< -luring -pthread -o $@
+
+.PHONY: bench-splice
+bench-splice: build/splice-bench
+	build/splice-bench
+
+build/splice-bench: benchmarks/splice.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $< -luring -pthread -lcrypto -o $@

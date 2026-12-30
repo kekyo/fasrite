@@ -5,6 +5,7 @@
  */
 
 #include "conditions.h"
+#include "startup.h"
 #include "blob.h"
 #include "multipart.h"
 #include "query.h"
@@ -187,6 +188,68 @@ static promise<json> extent_operation(storage& store,const string& op,const json
 }
 
 static json invoke(const string& op,const json& args) {
+    if (op=="readText") {
+        std::vector<string> chunks;
+        for (const auto& part:args.at("chunks"))
+            chunks.push_back(unbase64(part.get<string>()));
+        size_t index=0;
+        body_reader in{[&]() -> promise<string_view> {
+            if (index==chunks.size()) co_return string_view{};
+            co_return string_view(chunks[index++]);
+        }};
+        cardio::dispatcher_host dispatcher;
+        auto body=initialize(dispatcher,read_text(in));
+        return json{{"body",body},{"value",json::parse(body).get<string>()}};
+    }
+    if (op=="accountStore") {
+        const auto action=args.at("action").get<string>();
+        account_store models{args.at("path").get<string>(),args.value("memory",false),
+            args.at("supplied").get<account_flags>(),std::nullopt};
+        if (args.contains("active")) models.active=args.at("active").get<account_flags>();
+        if (action=="init" || action=="persisted") {
+            cardio::dispatcher_host dispatcher;
+            io_engine io(16);
+            storage reader(io);
+            if (action=="init") {
+                initialize(dispatcher,models.open(reader));
+                return *models.active;
+            }
+            auto flags=initialize(dispatcher,models.persisted(reader));
+            json result=json::array();
+            for (const auto& [key,enabled]:flags) if (enabled) result.push_back(key);
+            return result;
+        }
+        if (action=="get") {
+            const auto key=lower(args.at("key").get<string>());
+            auto enabled=models.versioning(key);
+            if (!enabled) return nullptr;
+            return json{{"key",key},{"isBlobVersioningEnabled",*enabled}};
+        }
+        if (action=="has" || action=="configured") return models.any_enabled(action=="configured");
+        if (action=="clean") { models.clean(); return nullptr; }
+        if (action=="open") return models.initialized();
+        if (action=="close") { models.close(); return models.initialized(); }
+        if (action=="path") return models.path;
+        throw std::runtime_error("Unknown account operation");
+    }
+    if (op=="parseAccounts") {
+        cardio::dispatcher_host dispatcher;
+        io_engine io(16);
+        storage reader(io);
+        auto settings=initialize(dispatcher,parse_accounts(reader,args.value("accountConfigFilePath",""),args.value("accountConfigAsJson","")));
+        if (settings.versions.empty()) return nullptr;
+        json entries=json::array();
+        for (const auto& [key,enabled]:settings.versions)
+            entries.push_back({key,{{"key",key},{"isBlobVersioningEnabled",enabled}}});
+        return entries;
+    }
+    if (op=="environment") {
+        const auto value=args.value("value","");
+        if (args.value("oauth",false))
+            return value.empty() && !args.value("explicit",false) ? json(nullptr) :
+                json(startup_oauth(value)?"basic":"");
+        return skip_version_check(args.value("skipApiVersionCheck",false),value);
+    }
     if (op=="createAppend" || op=="appendBlock") {
         validate_append_length(args.at("length"),op=="createAppend",args.value("loose",false));
         if (op=="appendBlock") {
@@ -319,6 +382,8 @@ int main(int argc,char** argv) {
                         throw http_error{400,result->at("interrupted").get<string>()};
                     reply["result"]=*result;
                 } else reply["result"]=invoke(op,request.at("args"));
+            } catch (const std::invalid_argument& e) {
+                reply["error"]={{"storageErrorMessage",e.what()}};
             } catch (const http_error& e) {
                 reply["error"]={{"statusCode",e.status},{"storageErrorCode",e.code},
                     {"storageErrorMessage",e.detail.empty()?condition_message(e.code):e.detail}};

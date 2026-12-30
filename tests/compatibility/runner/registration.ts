@@ -26,6 +26,22 @@ export const verifiedTarget = (
   line: number
 ) => {
   if (!line || !calls.length) return false;
+  if (suite === 'blob/accessLog') return calls.includes('accessLog');
+  if (suite === 'linuxbinary' || suite === 'exe')
+    return calls.includes(suite === 'exe' ? 'windowsCli' : 'linuxCli');
+  if (suite === 'common/LokiAccountModelStore')
+    return calls.includes('accountStore');
+  if (suite === 'blob/BlobServer') return calls.includes('blobServer');
+  if (suite === 'common/EnvironmentFunctions')
+    return calls.includes('parseAccounts');
+  if (suite === 'common/generatedSerializer') return calls.includes('readText');
+  if (suite === 'common/environment' || suite.endsWith('Environment'))
+    return calls.includes('environment');
+  if (suite === 'blob/lokidb')
+    return (
+      calls.includes(line === 206 ? 'deleteBlob' : 'readBlob') &&
+      (line !== 128 || calls.includes('createBlob'))
+    );
   if (suite === 'blob/handlers/AppendBlobHandler')
     return calls.includes(line < 161 ? 'createAppend' : 'appendBlock');
   if (suite === 'blob/handlers/PageBlobRangesManager')
@@ -107,6 +123,14 @@ export const unsupportedReason = (
   line: number,
   mode = process.env.FASRITE_MODE
 ): string | undefined => {
+  if (name === 'common/LokiAccountModelStore' && line === 173)
+    return 'Injects a Loki database with duplicate account keys, covered separately in the native format';
+  if (
+    name === 'common/EnvironmentFunctions' &&
+    line === 583 &&
+    process.platform !== 'win32'
+  )
+    return 'The declaration only invokes the parser on Windows';
   if (name === 'queue/startupErrorRecovery' && line !== 51)
     return 'Constructs a corrupted Loki collection to test JavaScript GC initialization';
   if (name === 'blob/startupErrorRecovery' && line !== 104)
@@ -121,6 +145,8 @@ export const unsupportedReason = (
     if ([82, 151, 198].includes(line))
       return 'Intercepts Node readExtent, individual stream lifetime and late error events';
   }
+  if (name === 'blob/lokidb' && line === 128 && mode === 'memory')
+    return 'Reopens a persisted workspace with versioning disabled';
   if (name === 'blob/versioning.lokidb') {
     if ([77, 119, 182].includes(line))
       return 'Reads or writes a Loki collection, legacy JSON or its binary index';

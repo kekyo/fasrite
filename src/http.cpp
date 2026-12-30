@@ -17,6 +17,7 @@
 #include <array>
 #include <chrono>
 #include <iostream>
+#include <ctime>
 #include <memory>
 #include <system_error>
 
@@ -152,6 +153,14 @@ static promise<void> watch(std::weak_ptr<activity> weak) {
 // the IOCP association list because their handles can be reused after close.
 static thread_local cardio::primitives::semaphore client_slots(MAXIMUM_WAIT_OBJECTS-16);
 static thread_local size_t waiting_clients=0;
+
+// Only translate peer resets at the socket boundary. The same system error
+// from a file operation must still reach the HTTP error handler.
+static bool peer_reset(const std::system_error& error) {
+    const auto code=error.code();
+    return code.category()==std::system_category() &&
+        (code.value()==ERROR_NETNAME_DELETED || code.value()==WSAECONNRESET);
+}
 #endif
 
 class connection {
@@ -159,10 +168,12 @@ class connection {
     socket_handle socket;
     std::unique_ptr<SSL,decltype(&SSL_free)> tls{nullptr,SSL_free};
     bool oauth;
+    bool logging=false;
     bool sampling=false;
     std::shared_ptr<activity> active;
     static constexpr size_t header_limit=65536;
-    size_t capacity=header_limit;
+    static constexpr size_t initial_capacity=8*1024;
+    size_t capacity=initial_capacity;
     string buffer=string(capacity,'\0');
     string_view decoded;
     // Large memory uploads retain whole pages. Fill successive unused ranges
@@ -272,12 +283,17 @@ class connection {
         // persistent association list and use a per-operation event instead.
         WSABUF buffer{static_cast<ULONG>(bytes.size()),bytes.data()};
         DWORD flags=0;
-        auto result=co_await cardio::win32::submit(reinterpret_cast<HANDLE>(socket.fd),
-            [&](HANDLE,OVERLAPPED& op)->DWORD {
-                if (WSARecv(socket.fd,&buffer,1,nullptr,&flags,&op,nullptr)==0) return ERROR_SUCCESS;
-                return WSAGetLastError();
-            });
-        int n=static_cast<int>(result.bytes_transferred);
+        int n=0;
+        try {
+            auto result=co_await cardio::win32::submit(reinterpret_cast<HANDLE>(socket.fd),
+                [&](HANDLE,OVERLAPPED& op)->DWORD {
+                    if (WSARecv(socket.fd,&buffer,1,nullptr,&flags,&op,nullptr)==0) return ERROR_SUCCESS;
+                    return WSAGetLastError();
+                });
+            n=static_cast<int>(result.bytes_transferred);
+        } catch (const std::system_error& error) {
+            if (!peer_reset(error)) throw;
+        }
 #else
         const int n = co_await io.submit<int>([this,bytes](io_uring_sqe* sqe) {
             io_uring_prep_recv(sqe, socket.fd, bytes.data(), bytes.size(), 0);
@@ -345,12 +361,17 @@ class connection {
             auto part = data.substr(0, 1024 * 1024);
 #ifdef _WIN32
             WSABUF buffer{static_cast<ULONG>(part.size()),const_cast<char*>(part.data())};
-            auto result=co_await cardio::win32::submit(reinterpret_cast<HANDLE>(socket.fd),
-                [&](HANDLE,OVERLAPPED& op)->DWORD {
-                    if (WSASend(socket.fd,&buffer,1,nullptr,0,&op,nullptr)==0) return ERROR_SUCCESS;
-                    return WSAGetLastError();
-                });
-            int n=static_cast<int>(result.bytes_transferred);
+            int n=0;
+            try {
+                auto result=co_await cardio::win32::submit(reinterpret_cast<HANDLE>(socket.fd),
+                    [&](HANDLE,OVERLAPPED& op)->DWORD {
+                        if (WSASend(socket.fd,&buffer,1,nullptr,0,&op,nullptr)==0) return ERROR_SUCCESS;
+                        return WSAGetLastError();
+                    });
+                n=static_cast<int>(result.bytes_transferred);
+            } catch (const std::system_error& error) {
+                if (!peer_reset(error)) throw;
+            }
 #else
             int n = co_await io.submit<int>([this, part](io_uring_sqe* sqe) {
                 io_uring_prep_send(sqe, socket.fd, part.data(), part.size(), MSG_NOSIGNAL);
@@ -381,13 +402,21 @@ class connection {
     }
 
     promise<void> receive() {
+        // llhttp owns no bytes between calls. Grow only after the previous
+        // window was consumed, leaving pipelined input in its original buffer.
+        if (!active->idle && offset==capacity && capacity<header_limit)
+            capacity=std::min(capacity*2,header_limit);
+        if (headers_done && retaining) capacity=std::max(capacity,header_limit);
 #ifndef _WIN32
         // Pay for a larger receive window only on sustained plain uploads.
-        if (!tls && headers_done && capacity==header_limit && (retaining || offset==capacity)) {
+        if (!tls && headers_done && (retaining || offset>=initial_capacity)) {
             capacity=128*1024;
         }
 #endif
-        if (!retaining && buffer.size()!=capacity) buffer.resize(capacity);
+        if (!retaining && buffer.size()!=capacity) {
+            if (metrics::enabled && buffer.capacity()<capacity) ++metrics::allocations.calls;
+            buffer.resize(capacity);
+        }
         if (retaining) {
             if (!page || cursor+offset+capacity>page->size()) {
                 if (metrics::enabled) ++metrics::allocations.calls;
@@ -456,6 +485,37 @@ class connection {
         co_return decoded;
     }
 
+    void log_request(int status,uint64_t bytes) const {
+        const auto now=std::time(nullptr);
+        std::tm time{};
+#ifdef _WIN32
+        gmtime_s(&time,&now);
+#else
+        gmtime_r(&now,&time);
+#endif
+        char stamp[48];
+        std::strftime(stamp,sizeof(stamp),"%d/%b/%Y:%H:%M:%S +0000",&time);
+        string target;
+        string_view rest=req.target;
+        while (!rest.empty()) {
+            // Do not put a SAS signature in the access log.
+            if ((rest.front()=='?' || rest.front()=='&') && lower(rest.substr(1,4))=="sig=") {
+                target+=rest.front();
+                target+="sig=[redacted]";
+                rest.remove_prefix(5);
+                auto end=rest.find('&');
+                if (end==rest.npos) break;
+                rest.remove_prefix(end);
+                continue;
+            }
+            if (rest.front()=='"' || rest.front()=='\\') target+='\\';
+            target+=rest.front();
+            rest.remove_prefix(1);
+        }
+        std::clog<<"127.0.0.1 - - ["<<stamp<<"] \""<<req.method<<' '<<target<<" HTTP/"
+            <<unsigned(parser.http_major)<<'.'<<unsigned(parser.http_minor)<<"\" "<<status<<' '<<bytes<<std::endl;
+    }
+
     string header(int status, uint64_t size, string_view fields) {
         if (started) throw std::logic_error("Response already started");
         started = true;
@@ -463,6 +523,7 @@ class connection {
 #ifdef _WIN32
         if (waiting_clients) keep=false;
 #endif
+        if (logging) log_request(status,omit_body?0:size);
         keep = keep && done;
         string head = "HTTP/1.1 " + std::to_string(status) + " " + reason(status) + "\r\n";
         if (status != 204 && status != 304) head += "Content-Length: " + std::to_string(size) + "\r\n";
@@ -524,6 +585,19 @@ class connection {
                 const auto report=metrics::sample();
                 co_await out.reply(200,report,"Content-Type: application/json\r\n");
             } else co_await handle(req, in, out);
+            if (keep && !available && capacity>initial_capacity) {
+                // All handler I/O has drained. A retained page may still be
+                // owned by a Blob, so only drop the connection's reference.
+                decoded={};
+                page.reset();
+                retaining=false;
+                offset=0;
+                capacity=initial_capacity;
+                if (buffer.size()>capacity) {
+                    if (metrics::enabled) ++metrics::allocations.calls;
+                    string(capacity,'\0').swap(buffer);
+                }
+            }
             active->idle=true;
             active->last=std::chrono::steady_clock::now();
         } while (keep);
@@ -544,12 +618,13 @@ class connection {
     }
 
 public:
-    static promise<void> serve(io_engine& io, socket_id fd, handler handle, SSL_CTX* context, bool basic
+    static promise<void> serve(io_engine& io, socket_id fd, handler handle, SSL_CTX* context, bool basic,bool logging
 #ifdef _WIN32
         , [[maybe_unused]] cardio::primitives::lock_handle slot
 #endif
     ) {
         connection client(io, fd,context,basic);
+        client.logging=logging;
         cardio::fire_and_forget(watch(client.active));
         int status = 0;
         try {
@@ -568,6 +643,18 @@ public:
             client.keep = false;
             try {
                 co_await client.begin(status, 0, {});
+#ifdef _WIN32
+                // Winsock may reset the connection on close if a failed
+                // upload still has unread bytes, hiding the HTTP error.
+                // Drain a bounded number of windows after sending the reply.
+                if (status==500 && client.headers_done && !client.expect &&
+                    !client.req.get("content-length").empty()) {
+                    client.active->idle=true;
+                    for (int i=0;!client.done && i<8;++i) co_await client.read_body();
+                }
+#endif
+            } catch (const http_error&) {
+                // A malformed remainder cannot change an error already sent.
             } catch (const std::system_error&) {
                 // The peer may have closed while the error was being sent.
             }
@@ -575,7 +662,7 @@ public:
     }
 };
 
-promise<void> listen_http(io_engine& io, uint16_t port, handler handle, security options) {
+promise<void> listen_http(io_engine& io, uint16_t port, handler handle, listener_options options) {
     std::unique_ptr<SSL_CTX,decltype(&SSL_CTX_free)> context(nullptr,SSL_CTX_free);
     if (!options.cert.empty()) {
         context.reset(SSL_CTX_new(TLS_server_method()));
@@ -600,10 +687,16 @@ promise<void> listen_http(io_engine& io, uint16_t port, handler handle, security
     address.sin_port = htons(port);
     auto addr = reinterpret_cast<sockaddr*>(&address);
     socklen_t length = sizeof(address);
+    auto report=[&](string_view state) {
+        std::cout<<"Azurite "<<options.service<<" service is "<<state<<" at "
+            <<(context?"https":"http")<<"://127.0.0.1:"<<ntohs(address.sin_port)<<std::endl;
+    };
+    if (!options.service.empty()) report("starting");
     checked(::bind(listener.fd, addr, length));
     checked(::listen(listener.fd, SOMAXCONN));
     checked(::getsockname(listener.fd, addr, &length));
-    std::cout << "Listening on 127.0.0.1:" << ntohs(address.sin_port) << std::endl;
+    if (!options.service.empty()) report("successfully listening");
+    else std::cout << "Listening on 127.0.0.1:" << ntohs(address.sin_port) << std::endl;
     for (;;) {
 #ifdef _WIN32
         // Only the listener has a stable handle for the lifetime of the port.
@@ -625,12 +718,12 @@ promise<void> listen_http(io_engine& io, uint16_t port, handler handle, security
         auto slot=std::move(co_await pending);
         --waiting_clients;
         auto fd=std::exchange(client.fd,INVALID_SOCKET);
-        cardio::fire_and_forget(connection::serve(io,fd,handle,context.get(),options.oauth,std::move(slot)));
+        cardio::fire_and_forget(connection::serve(io,fd,handle,context.get(),options.oauth,options.access_log,std::move(slot)));
 #else
         socket_id fd = co_await io.submit<int>([&listener](io_uring_sqe* sqe) {
             io_uring_prep_accept(sqe, listener.fd, nullptr, nullptr, SOCK_CLOEXEC);
         }, completed);
-        cardio::fire_and_forget(connection::serve(io, fd, handle,context.get(),options.oauth));
+        cardio::fire_and_forget(connection::serve(io, fd, handle,context.get(),options.oauth,options.access_log));
 #endif
     }
 }

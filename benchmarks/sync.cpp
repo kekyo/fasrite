@@ -7,6 +7,7 @@
 
 #include <cardio.h>
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
@@ -60,7 +61,9 @@ static promise<void> write_all(cardio::io_uring& io,int fd,string_view content,u
 static promise<void> measure(cardio::io_uring& io,const string& path,string_view mode,
         string_view policy,unsigned bytes,unsigned count) {
     const bool sync=policy=="sync";
-    int flags=O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC;
+    const bool linked=policy=="linked";
+    const bool current=mode=="current";
+    int flags=O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC;
     if (mode=="append") flags|=O_APPEND;
     if (sync) flags|=O_SYNC;
     string payload(bytes,'a');
@@ -79,21 +82,48 @@ static promise<void> measure(cardio::io_uring& io,const string& path,string_view
             const auto start=steady::now();
             // Reuse one allocated range, append contiguously, or allocate a
             // new page-aligned range beyond EOF on every write.
-            co_await write_all(io,fd,payload,mode=="grow"?uint64_t(i)*stride:0);
+            const auto offset=mode=="grow"?uint64_t(i)*stride:0;
+            if (current) {
+                auto remaining=std::as_bytes(std::span(payload));
+                if (linked) co_await fs::write_all_and_sync(io,fd,remaining);
+                else while (!remaining.empty()) {
+                    auto n=co_await fs::write(io,fd,remaining);
+                    if (!n) throw std::runtime_error("Stalled write");
+                    remaining=remaining.subspan(n);
+                }
+            } else if (linked) {
+                std::array<io_uring_sqe,2> entries{};
+                io_uring_prep_write(&entries[0],fd,payload.data(),bytes,offset);
+                io_uring_prep_fsync(&entries[1],fd,0);
+                const auto results=co_await io.submit_linked(entries);
+                if (results[0].result!=static_cast<int>(bytes) || results[1].result!=0)
+                    throw std::runtime_error("Linked write="+std::to_string(results[0].result)+
+                        " fsync="+std::to_string(results[1].result));
+            } else co_await write_all(io,fd,payload,offset);
             const auto written=steady::now();
-            if (!sync) co_await fs::fsync(io,fd,policy=="data"?IORING_FSYNC_DATASYNC:0);
+            if (!sync && !linked) co_await fs::fsync(io,fd,policy=="data"?IORING_FSYNC_DATASYNC:0);
             const auto done=steady::now();
             if (i<warmup) continue;
             using ms=std::chrono::duration<double,std::milli>;
-            writes.push_back(ms(written-start).count());
-            if (!sync) syncs.push_back(ms(done-written).count());
+            if (!linked) writes.push_back(ms(written-start).count());
+            if (!sync && !linked) syncs.push_back(ms(done-written).count());
             total.push_back(ms(done-start).count());
         }
         struct statx info{};
         co_await fs::statx(io,fd,"",AT_EMPTY_PATH,STATX_SIZE,info);
         const uint64_t last=count+warmup-1;
-        const auto length=bytes+last*(mode=="grow"?stride:mode=="append"?bytes:0);
+        const auto length=bytes+last*(mode=="grow"?stride:mode=="overwrite"?0:bytes);
         if (info.stx_size!=length) throw std::runtime_error("Unexpected probe file length");
+        string check(bytes,0);
+        size_t pos=0;
+        while (pos<bytes) {
+            const auto result=co_await fs::submit(io,[&](io_uring_sqe* sqe){
+                io_uring_prep_read(sqe,fd,check.data()+pos,bytes-pos,length-bytes+pos);
+            });
+            if (result.result<=0) throw std::runtime_error("Cannot verify last record");
+            pos+=result.result;
+        }
+        if (check!=payload) throw std::runtime_error("Unexpected last record");
     } catch (...) { failure=std::current_exception(); }
     co_await fs::close(io,fd);
     co_await fs::unlink(io,path);
@@ -116,8 +146,8 @@ int main() {
         const string path=string(dir?dir:"build")+"/fasrite-sync-"+std::to_string(getpid());
         cardio::dispatcher_host host;
         cardio::io_uring io(16);
-        for (auto policy:{"fsync","data","sync"}) {
-            for (auto mode:{"overwrite","append","grow"}) {
+        for (auto policy:{"fsync","data","sync","linked"}) {
+            for (auto mode:{"overwrite","append","grow","current"}) {
                 auto operation=measure(io,path,mode,policy,bytes,count);
                 host.park();
                 if (!operation.try_result()) throw std::runtime_error("Incomplete file operation");

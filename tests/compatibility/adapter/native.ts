@@ -5,6 +5,12 @@
 //
 
 import { Readable } from 'node:stream';
+import { subscribe } from 'node:diagnostics_channel';
+import type { ClientRequest } from 'node:http';
+import { mkdirSync, symlinkSync } from 'node:fs';
+import { once } from 'node:events';
+import { dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -15,6 +21,15 @@ const load = createRequire(
 let sequence = 0;
 const calls: string[] = [];
 const closeDrivers = new Set<() => void>();
+
+/** Record a completed SDK request for the store fixtures.
+ * @param operation HTTP operation observed by the adapter.
+ */
+export const recordStoreRequest = (
+  operation: 'createBlob' | 'readBlob' | 'deleteBlob'
+) => {
+  calls.push(operation);
+};
 
 /** Return the operations observed since the previous case and reset the trace. */
 export const takeCalls = () => {
@@ -392,6 +407,248 @@ if (
 }
 
 const nativeSuite = process.env.FASRITE_NATIVE_SUITE;
+if (nativeSuite === 'linuxbinary' || nativeSuite === 'exe') {
+  const windows = nativeSuite === 'exe';
+  const binary = fileURLToPath(
+    new URL(
+      windows ? '../../../build/windows/fasrite.exe' : '../../../build/fasrite',
+      import.meta.url
+    )
+  );
+  const alias = windows ? '.\\release\\azurite.exe' : './release/azuritelinux';
+  mkdirSync('release', { recursive: true });
+  symlinkSync(binary, alias);
+  const childProcess = load('child_process');
+  const execFile = childProcess.execFile;
+  let server: ReturnType<typeof spawn> | undefined;
+  // The upstream command passes joined flags to a shell with an empty
+  // environment. Start the same executable directly so we own its PID.
+  childProcess.execFile = (
+    file: string,
+    args: string[],
+    ...rest: unknown[]
+  ) => {
+    if (file !== alias) return execFile(file, args, ...rest);
+    if (server) throw Error('Duplicate CLI child');
+    const flags = args.flatMap((arg) => arg.split(' '));
+    if (process.env.FASRITE_MODE === 'file')
+      flags.push('--location', 'workspace');
+    const child = spawn(
+      windows ? 'wine' : binary,
+      windows ? [binary, ...flags] : flags,
+      {
+        env: { ...process.env, WINEDEBUG: '-all' },
+      }
+    );
+    server = child;
+    process.once('exit', () => child.kill());
+    child.stderr.pipe(process.stderr);
+    return child;
+  };
+  // A name lookup in upstream teardown can match an unrelated process.
+  // Only the direct child is eligible for termination, even if a PID is reused.
+  const kill = process.kill;
+  process.kill = (pid, signal) => {
+    if (pid !== server?.pid)
+      throw Error('Refusing to terminate an unrelated process');
+    if (server.exitCode !== null || server.signalCode !== null || server.killed)
+      return true;
+    return kill(pid, signal);
+  };
+  subscribe('http.client.request.created', (message: unknown) => {
+    const { request } = message as { request: ClientRequest };
+    request.once('response', (response) => {
+      const port = response.socket.remotePort;
+      if (
+        server?.exitCode === null &&
+        port &&
+        [11000, 11001, 11002].includes(port)
+      ) {
+        process.env.FASRITE_ACTIVE_PORT = String(port);
+        calls.push(windows ? 'windowsCli' : 'linuxCli');
+      }
+    });
+  });
+}
+if (
+  nativeSuite === 'common/LokiAccountModelStore' ||
+  nativeSuite === 'blob/BlobServer'
+) {
+  const accounts = load('./dist/src/common/account/LokiAccountModelStore.js');
+  accounts.default = new Proxy(accounts.default, {
+    construct: (_target, [path, memory, models]) => {
+      const supplied = Object.fromEntries(
+        Array.from(
+          (models ?? new Map()).values() as Iterable<{
+            key: string;
+            isBlobVersioningEnabled: boolean;
+          }>,
+          (model) => [model.key, model.isBlobVersioningEnabled]
+        )
+      );
+      // Carry the C++ snapshot across synchronous driver invocations. Only
+      // init reads or publishes a file. Lookups never reopen the database.
+      let active: Record<string, boolean> | undefined;
+      const call = (action: string, key?: string) =>
+        invoke('accountStore', { action, path, memory, supplied, active, key });
+      const get = (key: string) => call('get', key) ?? undefined;
+      return {
+        lokiDBPath: call('path'),
+        init: async () => {
+          active = call('init');
+        },
+        close: async () => {
+          if (!call('close')) active = undefined;
+        },
+        clean: async () => {
+          call('clean');
+        },
+        isInitialized: () => call('open'),
+        isClosed: () => !call('open'),
+        getAccountModel: get,
+        isBlobVersioningEnabled: (name: string) =>
+          get(name)?.isBlobVersioningEnabled ?? false,
+        hasBlobVersioningEnabled: () => call('has'),
+        hasBlobVersioningEnabledInConfiguration: () => call('configured'),
+        getPersistedBlobVersioningAccounts: async () => call('persisted'),
+      };
+    },
+  });
+}
+if (nativeSuite === 'blob/BlobServer' || nativeSuite === 'blob/accessLog') {
+  const logger = load('./dist/src/common/Logger.js').default;
+  const module = load('./dist/src/blob/BlobServer.js');
+  module.default = new Proxy(module.default, {
+    construct: (_target, [config]) => {
+      const accountStore = config.accountModelStore;
+      let stop: (() => Promise<void>) | undefined;
+      let address: string | undefined;
+      return {
+        start: async () => {
+          await accountStore?.init();
+          const child = spawn(
+            fileURLToPath(new URL('../../../build/fasrite', import.meta.url)),
+            [
+              '--port',
+              '0',
+              ...(config.accessLogWriteStream ? ['--accessLog'] : ['--debug']),
+              '--location',
+              dirname(config.metadataDBPath),
+              ...(accountStore
+                ? ['--accountStorePath', accountStore.lokiDBPath]
+                : []),
+            ]
+          );
+          const closed = once(child, 'close');
+          const logs = createInterface({ input: child.stderr });
+          logs.on('line', (line) => {
+            if (config.accessLogWriteStream) {
+              config.accessLogWriteStream.write(line + '\n');
+              calls.push('accessLog');
+            } else logger.info(line);
+          });
+          stop = async () => {
+            child.kill();
+            await closed;
+          };
+          const lines = createInterface({ input: child.stdout });
+          const [line] = await Promise.race([once(lines, 'line'), closed]);
+          const port = /^Listening on 127\.0\.0\.1:(\d+)$/.exec(
+            String(line)
+          )?.[1];
+          if (!port) throw Error('Blob server failed to start');
+          address = 'http://127.0.0.1:' + port;
+          process.env.FASRITE_ACTIVE_PORT = port;
+          calls.push('blobServer');
+        },
+        clean: async () => {},
+        getHttpServerAddress: () => address,
+        close: async () => {
+          await stop?.();
+          await accountStore?.close();
+        },
+      };
+    },
+  });
+}
+if (nativeSuite === 'common/generatedSerializer') {
+  for (const service of ['blob', 'queue', 'table']) {
+    const serializer = load(
+      './dist/src/' + service + '/generated/utils/serializer.js'
+    );
+    serializer.deserialize = async (
+      _context: unknown,
+      request: { getBodyStream(): Readable; setBody(body: string): void },
+      spec: {
+        requestBody: {
+          parameterPath: string;
+          mapper: { type: { name: string } };
+        };
+      }
+    ) => {
+      if (spec.requestBody.mapper.type.name !== 'String')
+        throw Error('Expected JSON string input');
+      const chunks: string[] = [];
+      for await (const chunk of request.getBodyStream())
+        chunks.push(Buffer.from(chunk).toString('base64'));
+      if (chunks.length < 2) throw Error('Expected a fragmented request');
+      const result = invoke('readText', { chunks });
+      request.setBody(result.body);
+      return {
+        body: result.body,
+        [spec.requestBody.parameterPath]: result.value,
+      };
+    };
+  }
+}
+
+if (nativeSuite === 'common/EnvironmentFunctions') {
+  const flags = load('./dist/src/common/EnvironmentFunctions.js');
+  flags.parseAccountModelFlags = (input: object) => {
+    const entries = invoke('parseAccounts', input);
+    return entries === null ? undefined : new Map(entries);
+  };
+}
+if (
+  nativeSuite === 'common/environment' ||
+  nativeSuite?.endsWith('Environment')
+) {
+  const helpers = load('./dist/src/common/utils/environment.js');
+  helpers.parseOAuthLevel = (value: string | undefined) =>
+    invoke('environment', { oauth: true, value }) ?? undefined;
+  helpers.shouldSkipApiVersionCheck = (flags: object = {}) =>
+    invoke('environment', {
+      ...flags,
+      value: process.env.AZURITE_SKIP_API_VERSION_CHECK,
+    });
+  const [service, name] = nativeSuite.split('/');
+  const environment = load(
+    './dist/src/' +
+      service +
+      '/' +
+      name[0].toUpperCase() +
+      name.slice(1) +
+      '.js'
+  );
+  environment.default = new Proxy(environment.default, {
+    construct: () => ({
+      skipApiVersionCheck: () =>
+        helpers.shouldSkipApiVersionCheck({
+          skipApiVersionCheck: process.argv.includes('--skipApiVersionCheck'),
+        }),
+      oauth: () => {
+        const index = process.argv.indexOf('--oauth');
+        return (
+          invoke('environment', {
+            oauth: true,
+            explicit: index >= 0,
+            value: index < 0 ? undefined : process.argv[index + 1],
+          }) ?? undefined
+        );
+      },
+    }),
+  });
+}
 if (nativeSuite?.endsWith('TokenAuthenticator.unit')) {
   const [service, , file] = nativeSuite.split('/');
   const m = load(

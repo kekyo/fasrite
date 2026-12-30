@@ -6,6 +6,7 @@
 
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
+import { existsSync } from 'node:fs';
 import {
   copyFile,
   mkdir,
@@ -77,6 +78,19 @@ for (const suite of inventory) {
   if (!all && selection !== file && selection !== name) continue;
   const native =
     [
+      'common/EnvironmentFunctions',
+      'common/generatedSerializer',
+      'common/LokiAccountModelStore',
+      'blob/BlobServer',
+      'blob/accessLog',
+      'linuxbinary',
+      ...(existsSync('build/windows/fasrite.exe') && existsSync('/usr/bin/wine')
+        ? ['exe']
+        : []),
+      'common/environment',
+      'blob/blobEnvironment',
+      'queue/queueEnvironment',
+      'table/tableEnvironment',
       'blob/handlers/AppendBlobHandler',
       'blob/handlers/PageBlobRangesManager',
       'blob/unit/blobSASSignatureValues.unit',
@@ -95,14 +109,11 @@ for (const suite of inventory) {
       'table/unit/serialization.unit',
       'table/unit/deserialization.unit',
     ].includes(name) && process.env.FASRITE_WINE !== '1';
-  const stateful =
-    name === 'blob/versioning.lokidb'
-      ? 'versions'
-      : ['blob/startupErrorRecovery', 'queue/startupErrorRecovery'].includes(
-            name
-          )
-        ? 'restart'
-        : undefined;
+  const stateful = ['blob/versioning.lokidb', 'blob/lokidb'].includes(name)
+    ? 'versions'
+    : ['blob/startupErrorRecovery', 'queue/startupErrorRecovery'].includes(name)
+      ? 'restart'
+      : undefined;
   const restart = name === 'blob/upgradeRegression' && mode === 'file';
   const legacyTable =
     kind === 'table' && suite.declarations.some((x) => x.exclusion);
@@ -237,7 +248,7 @@ for (const suite of inventory) {
       FASRITE_NATIVE_DRIVER: native
         ? resolve('build/native-driver')
         : undefined,
-      FASRITE_NATIVE_SUITE: native ? name : undefined,
+      FASRITE_NATIVE_SUITE: native || name === 'blob/lokidb' ? name : undefined,
       FASRITE_TEST_PORT: String(server?.port ?? 0),
       FASRITE_UNVERSIONED_PORT: plain ? String(plain.port) : undefined,
       FASRITE_TEST_SERVICE: kind,
@@ -251,7 +262,7 @@ for (const suite of inventory) {
       FASRITE_CONTRACT:
         name === 'blob/apis/blob.versioning.contract' ? '1' : undefined,
       FASRITE_WINE: process.env.FASRITE_WINE,
-      WINEPREFIX: process.env.WINEPREFIX,
+      WINEPREFIX: process.env.WINEPREFIX ?? resolve('build/wine'),
       WINEARCH: process.env.WINEARCH,
       WINEDEBUG: process.env.WINEDEBUG,
     };
