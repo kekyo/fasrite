@@ -571,6 +571,37 @@ if (nativeSuite === 'blob/BlobServer' || nativeSuite === 'blob/accessLog') {
     },
   });
 }
+if (nativeSuite === 'common/generatedSerializer') {
+  for (const service of ['blob', 'queue', 'table']) {
+    const serializer = load(
+      './dist/src/' + service + '/generated/utils/serializer.js'
+    );
+    serializer.deserialize = async (
+      _context: unknown,
+      request: { getBodyStream(): Readable; setBody(body: string): void },
+      spec: {
+        requestBody: {
+          parameterPath: string;
+          mapper: { type: { name: string } };
+        };
+      }
+    ) => {
+      if (spec.requestBody.mapper.type.name !== 'String')
+        throw Error('Expected JSON string input');
+      const chunks: string[] = [];
+      for await (const chunk of request.getBodyStream())
+        chunks.push(Buffer.from(chunk).toString('base64'));
+      if (chunks.length < 2) throw Error('Expected a fragmented request');
+      const result = invoke('readText', { chunks });
+      request.setBody(result.body);
+      return {
+        body: result.body,
+        [spec.requestBody.parameterPath]: result.value,
+      };
+    };
+  }
+}
+
 if (nativeSuite === 'common/EnvironmentFunctions') {
   const flags = load('./dist/src/common/EnvironmentFunctions.js');
   flags.parseAccountModelFlags = (input: object) => {

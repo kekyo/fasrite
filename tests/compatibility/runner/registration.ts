@@ -34,6 +34,7 @@ export const verifiedTarget = (
   if (suite === 'blob/BlobServer') return calls.includes('blobServer');
   if (suite === 'common/EnvironmentFunctions')
     return calls.includes('parseAccounts');
+  if (suite === 'common/generatedSerializer') return calls.includes('readText');
   if (suite === 'common/environment' || suite.endsWith('Environment'))
     return calls.includes('environment');
   if (suite === 'blob/lokidb')

@@ -79,6 +79,7 @@ for (const suite of inventory) {
   const native =
     [
       'common/EnvironmentFunctions',
+      'common/generatedSerializer',
       'common/LokiAccountModelStore',
       'blob/BlobServer',
       'blob/accessLog',

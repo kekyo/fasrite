@@ -188,6 +188,19 @@ static promise<json> extent_operation(storage& store,const string& op,const json
 }
 
 static json invoke(const string& op,const json& args) {
+    if (op=="readText") {
+        std::vector<string> chunks;
+        for (const auto& part:args.at("chunks"))
+            chunks.push_back(unbase64(part.get<string>()));
+        size_t index=0;
+        body_reader in{[&]() -> promise<string_view> {
+            if (index==chunks.size()) co_return string_view{};
+            co_return string_view(chunks[index++]);
+        }};
+        cardio::dispatcher_host dispatcher;
+        auto body=initialize(dispatcher,read_text(in));
+        return json{{"body",body},{"value",json::parse(body).get<string>()}};
+    }
     if (op=="accountStore") {
         const auto action=args.at("action").get<string>();
         account_store models{args.at("path").get<string>(),args.value("memory",false),
