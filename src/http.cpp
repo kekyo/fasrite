@@ -113,6 +113,15 @@ struct activity {
     uint64_t id=0;
 };
 
+// Keep an extra second beyond the advertised five while a client may still
+// be assigning a reused connection. An active transfer has its own deadline.
+static constexpr int64_t remaining_ms(bool idle,int64_t elapsed) {
+    return (idle ? 6000 : 60000)-elapsed;
+}
+static_assert(remaining_ms(true,4999)>0 && remaining_ms(true,5000)>0 &&
+    remaining_ms(true,5999)>0 && remaining_ms(true,6000)==0 &&
+    remaining_ms(false,6000)>0 && remaining_ms(false,60000)==0);
+
 // Shutdown wakes the outstanding recv/send. The coroutine still owns its buffer
 // and descriptor until the kernel completion arrives, even on timeout.
 static promise<void> watch(std::weak_ptr<activity> weak) {
@@ -123,8 +132,8 @@ static promise<void> watch(std::weak_ptr<activity> weak) {
         if (!active) co_return;
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - active->last).count();
-        const int timeout=active->idle?5000:60000;
-        if (elapsed >= timeout) {
+        const auto remaining=remaining_ms(active->idle,elapsed);
+        if (remaining<=0) {
             if (metrics::enabled && active->idle) metrics::idle(active->id,elapsed);
 #ifdef _WIN32
             ::shutdown(active->fd, SD_BOTH);
@@ -133,7 +142,7 @@ static promise<void> watch(std::weak_ptr<activity> weak) {
 #endif
             co_return;
         }
-        delay = std::min<int64_t>(5000,timeout-elapsed);
+        delay = std::min<int64_t>(6000,remaining);
     }
 }
 
