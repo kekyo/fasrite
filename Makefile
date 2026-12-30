@@ -90,7 +90,7 @@ node_modules/.package-lock.json: package-lock.json
 test: $(OUT)/fasrite-test $(OUT)/checksum deps/azurite/dist/tests/blob/apis/blockblob.test.js $(OUT)/fasrite node_modules/.package-lock.json
 	$(OUT)/checksum --verify
 	npm run check
-	npm test -- --reporter=default --reporter=json --outputFile.json=$(OUT)/native-tests.json
+	FASRITE_TEST_REPORT=$(OUT)/native-tests.json npm test
 	node tests/compatibility/runner/ported.ts
 
 $(OUT)/storage-test.o: src/storage.cpp
@@ -246,7 +246,7 @@ test-wine: windows-runtime node_modules/.package-lock.json deps/azurite/dist/tes
 		test $$? -eq 2; \
 	fi; \
 	wineboot --init; \
-	FASRITE_WINE=1 npm test
+	FASRITE_WINE=1 FASRITE_TEST_REPORT=build/windows/native-tests.json npm test
 .PHONY: bench-queue bench-table
 bench-queue bench-table: $(OUT)/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	node benchmarks/$(@:bench-%=%).ts
