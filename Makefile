@@ -24,15 +24,23 @@ build/llhttp/%.o: deps/llhttp/src/%.c deps/llhttp/include/llhttp.h
 node_modules/.package-lock.json: package-lock.json
 	npm ci
 
-test: deps/azurite/dist/tests/blob/apis/blockblob.test.js build/fasrite node_modules/.package-lock.json
+test: build/checksum deps/azurite/dist/tests/blob/apis/blockblob.test.js build/fasrite node_modules/.package-lock.json
+	build/checksum --verify
 	npm run check
 	npm test
+
+build/checksum: benchmarks/checksum.cpp build/crc64.o
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
+
+.PHONY: bench-checksum
+bench-checksum: build/checksum
+	build/checksum
 
 bench-http: build/fasrite
 	node benchmarks/http.ts
 
 clean:
-	$(RM) $(OBJECTS) $(OBJECTS:.o=.d) build/fasrite build/batch-driver build/native-driver $(WIN_OBJECTS) $(WIN_OBJECTS:.o=.d) build/windows/fasrite.exe
+	$(RM) $(OBJECTS) $(OBJECTS:.o=.d) build/fasrite build/batch-driver build/native-driver build/checksum $(WIN_OBJECTS) $(WIN_OBJECTS:.o=.d) build/windows/fasrite.exe
 
 -include $(OBJECTS:.o=.d)
 

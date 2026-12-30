@@ -53,21 +53,6 @@ void storage::restore_ranges() {
     if (cursor<tail) available->emplace(cursor,tail);
 }
 
-uint64_t crc64(string_view input, uint64_t previous) {
-    static constexpr auto table = [] {
-        std::array<uint64_t, 256> t{};
-        for (uint64_t i = 0; i < t.size(); ++i) {
-            auto v = i;
-            for (int j = 0; j < 8; ++j) v = (v >> 1) ^ ((v & 1) ? 0x9a6c9329ac4bc9b5ULL : 0);
-            t[i] = v;
-        }
-        return t;
-    }();
-    auto current = ~previous;
-    for (unsigned char c : input) current = table[(current ^ c) & 255] ^ (current >> 8);
-    return ~current;
-}
-
 static void number(string& dest, uint64_t n) {
     for (unsigned i = 0; i < 8; ++i) dest.push_back(static_cast<char>(n >> (8*i)));
 }
