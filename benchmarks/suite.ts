@@ -4,7 +4,7 @@
 // https://github.com/kekyo/fasrite/
 //
 
-import { statSync } from 'node:fs';
+import { readdirSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { readFile, mkdtemp, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -36,6 +36,28 @@ export const sample = async (pid: number) => {
   };
 };
 type Work = (id: number) => Promise<void>;
+
+// A checkpoint may rename or retire a generation during the scan. Sample
+// only existing files. Peak sizes are lower bounds, not a filesystem quota.
+const footprint = (directory: string) => {
+  let logical = 0,
+    allocated = 0;
+  for (const name of readdirSync(directory, {
+    recursive: true,
+    encoding: 'utf8',
+  })) {
+    const file = statSync(resolve(directory, name), { throwIfNoEntry: false });
+    if (!file?.isFile()) continue;
+    logical += file.size;
+    allocated += file.blocks * 512;
+  }
+  return { logical, allocated };
+};
+
+const written = async (pid: number) => {
+  const io = await readFile('/proc/' + pid + '/io', 'utf8');
+  return Number(/^write_bytes:\s+(\d+)/m.exec(io)?.[1]);
+};
 type Benchmark = (op: string, bytes: number, work: Work) => Promise<void>;
 type Scenario = (
   port: number,
@@ -115,16 +137,37 @@ export const compare = async (
         if (!r.ok) throw Error('Metrics unavailable');
         return await r.json();
       };
+      const track = fileMode && !reference && process.env.DISK_USAGE === '1';
       const probe = await scenario(server.port, async (op, bytes, work) => {
         let before: Awaited<ReturnType<typeof sample>> | undefined;
-        const result = await measure(name + ' ' + op, bytes, work, async () => {
-          if (metrics) {
-            const warmupCounters = await counters();
-            if (process.env.TRACE_HTTP === '1')
-              console.log(JSON.stringify({ op, warmupCounters }));
-          }
-          before = await sample(pid);
-        });
+        let baseline = 0;
+        let timer: NodeJS.Timeout | undefined;
+        let initial: ReturnType<typeof footprint> | undefined;
+        const peak = { logical: 0, allocated: 0 };
+        const observe = () => {
+          const current = footprint(path);
+          peak.logical = Math.max(peak.logical, current.logical);
+          peak.allocated = Math.max(peak.allocated, current.allocated);
+          return current;
+        };
+        let result;
+        try {
+          result = await measure(name + ' ' + op, bytes, work, async () => {
+            if (metrics) {
+              const warmupCounters = await counters();
+              if (process.env.TRACE_HTTP === '1')
+                console.log(JSON.stringify({ op, warmupCounters }));
+            }
+            if (track) {
+              baseline = await written(pid);
+              initial = observe();
+              timer = setInterval(observe, 25);
+            }
+            before = await sample(pid);
+          });
+        } finally {
+          clearInterval(timer);
+        }
         const after = await sample(pid);
         console.log(
           JSON.stringify({
@@ -133,6 +176,14 @@ export const compare = async (
             bytes,
             serverCpuSeconds: (after.cpu - before!.cpu) / ticks,
             serverPeakKiB: after.peakKiB,
+            disk: track
+              ? {
+                  initial,
+                  end: observe(),
+                  peak,
+                  written: (await written(pid)) - baseline,
+                }
+              : undefined,
             counters: metrics ? await counters() : undefined,
           })
         );
@@ -164,6 +215,7 @@ export const compare = async (
             name,
             service,
             recoveryMs: performance.now() - startTime,
+            recoveredDisk: track ? footprint(path) : undefined,
           })
         );
       }
