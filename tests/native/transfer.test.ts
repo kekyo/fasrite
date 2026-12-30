@@ -173,3 +173,45 @@ for (const mode of ['file', 'memory']) {
     }
   );
 }
+
+test('short reads seek to the selected extents and pin only that version across page changes', async () => {
+  const s = await startServer('--metrics');
+  try {
+    const c = container(s.port);
+    await c.create();
+    const b = c.getPageBlobClient('many');
+    await b.create(96 * 1024);
+    await Promise.all(
+      Array.from(
+        { length: 96 },
+        async (_, i) =>
+          await b.uploadPages(Buffer.alloc(512, i + 1), i * 1024, 512)
+      )
+    );
+    const old = await b.createSnapshot();
+    await b.clearPages(94 * 1024, 1024);
+    await b.uploadPages(Buffer.alloc(1024, 19), 95 * 1024, 1024);
+    const sample = async () =>
+      (await fetch('http://127.0.0.1:' + s.port + '/__fasrite/metrics')).json();
+    await sample();
+    const expected = Buffer.concat([
+      Buffer.alloc(512, 95),
+      Buffer.alloc(512),
+      Buffer.alloc(512, 96),
+      Buffer.alloc(512),
+    ]);
+    expect(
+      (
+        await b.withSnapshot(old.snapshot!).downloadToBuffer(94 * 1024, 2048)
+      ).equals(expected)
+    ).toBe(true);
+    expect((await sample()).extentScan.calls).toBe(4);
+    expect(
+      (await b.downloadToBuffer(94 * 1024, 2048)).equals(
+        Buffer.concat([Buffer.alloc(1024), Buffer.alloc(1024, 19)])
+      )
+    ).toBe(true);
+  } finally {
+    await s.stop();
+  }
+});

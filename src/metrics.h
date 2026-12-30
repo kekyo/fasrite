@@ -14,6 +14,7 @@ struct counter {
 inline counter hash, upload, md5, crc, copy, allocations, receive, transmit, gather, short_send, read, write,
     metadata_write, commit_build, lock_wait, data_sync, journal_sync, transactions, snapshot;
 
+inline counter extent_scan, extent_copy;
 inline counter journal_crc, journal_delta;
 inline counter blob_scan, table_scan, tag_scan, tag_index;
 inline counter table_parse, table_rows;

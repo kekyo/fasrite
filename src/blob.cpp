@@ -157,22 +157,9 @@ static std::optional<std::pair<uint64_t,uint64_t>> range_of(const http_request& 
     return std::pair(start,end);
 }
 
-std::vector<extent> slice(const record& row, uint64_t start, uint64_t size) {
-    std::vector<extent> result;
-    for (auto& part : row.chunks) {
-        if (!size) break;
-        if (start >= part.size) {
-            start -= part.size;
-            continue;
-        }
-        auto n = std::min(size,part.size - start);
-        result.push_back({part.memory,part.offset == extent::hole ? extent::hole : part.offset + start,n,part.pin});
-        size -= n;
-        start = 0;
-    }
-    return result;
+extent_list slice(const record& row, uint64_t start, uint64_t size) {
+    return row.chunks.range(start,size);
 }
-
 
 static uint64_t numeric(string_view input) {
     uint64_t n;
@@ -382,12 +369,12 @@ static void assemble(const storage& store, const context& ctx, const record* pre
         uint64_t size;
         if (kind != "Committed" && it != store.rows.end()) {
             auto& block = it->second;
-            row.chunks.insert(row.chunks.end(),block.chunks.begin(),block.chunks.end());
+            row.chunks.append(block.chunks);
             size = block.size;
         } else if (kind != "Uncommitted" && previous && committed.contains(id)) {
             auto [start,n] = committed.at(id);
             auto parts = slice(*previous,start,n);
-            row.chunks.insert(row.chunks.end(),parts.begin(),parts.end());
+            row.chunks.append(parts);
             size = n;
         } else throw http_error{400,"InvalidBlockList"};
         row.size += size;
@@ -415,11 +402,9 @@ static void content_properties(const http_request& req, record& row,bool preserv
 
 // Protocol ranges track individual writes. Adjacent uploads must stay
 // distinguishable even if the allocator happened to place them together.
-static std::map<uint64_t,uint64_t> written_pages(const record& row) {
-    std::map<uint64_t,uint64_t> pages;
-    for (const auto& [key,end]:row.fields)
-        if (key.starts_with("@page/")) pages.emplace(numeric(key.substr(6)),numeric(end));
-    return pages;
+string page_key(uint64_t start) {
+    auto text=std::to_string(start);
+    return "@page/"+string(20-text.size(),'0')+text;
 }
 
 void validate_append_length(uint64_t length,bool create,bool loose) {
@@ -431,20 +416,20 @@ void validate_append_length(uint64_t length,bool create,bool loose) {
     }
 }
 
-std::pair<page_intervals::const_iterator,page_intervals::const_iterator>
-affected_pages(const page_intervals& ranges,uint64_t start,uint64_t limit) {
-    auto first=ranges.lower_bound(start);
-    if (first!=ranges.begin() && std::prev(first)->second>start) --first;
-    return {first,ranges.lower_bound(limit)};
+std::pair<properties::const_iterator,properties::const_iterator>
+affected_pages(const properties& ranges,uint64_t start,uint64_t limit) {
+    auto first=ranges.lower_bound(page_key(start));
+    if (first!=ranges.begin() && std::prev(first)->first.starts_with("@page/") &&
+        numeric(std::prev(first)->second)>start) --first;
+    return {first,ranges.lower_bound(page_key(limit))};
 }
 
 static void replace_pages(record& row,uint64_t start,uint64_t limit,bool clear) {
-    auto previous=written_pages(row);
-    auto save=[&](uint64_t a,uint64_t b){row.fields["@page/"+std::to_string(a)]=std::to_string(b);};
-    auto [first,end]=affected_pages(previous,start,limit);
-    for (;first!=end;++first) {
-        auto [a,b]=*first;
-        row.fields.erase("@page/"+std::to_string(a));
+    auto save=[&](uint64_t a,uint64_t b){row.fields[page_key(a)]=std::to_string(b);};
+    auto [first,end]=affected_pages(row.fields,start,limit);
+    while (first!=end) {
+        auto a=numeric(first->first.substr(6)),b=numeric(first->second);
+        first=row.fields.erase(first);
         if (a<start) save(a,start);
         if (b>limit) save(limit,b);
     }
@@ -461,9 +446,9 @@ static void update_pages(record& row, const http_request& req, const record& pay
     if (payload.size != (clear ? 0 : size)) throw http_error{400,"InvalidPageRange"};
     auto result = slice(row,0,start);
     if (clear) result.push_back({nullptr,extent::hole,size});
-    else result.insert(result.end(),payload.chunks.begin(),payload.chunks.end());
+    else result.append(payload.chunks);
     auto after = slice(row,end+1,row.size-end-1);
-    result.insert(result.end(),after.begin(),after.end());
+    result.append(after);
     row.chunks = std::move(result);
     replace_pages(row,start,end+1,clear);
 }
@@ -477,8 +462,9 @@ static string page_ranges(const record& row,const http_request& req) {
         if (start>=row.size) throw http_error{416,"InvalidRange"};
         if (selection->second<limit) limit=selection->second+1;
     }
-    for (auto [a,b]:written_pages(row)) {
-        if (a>=limit || b<=start) continue;
+    auto [first,end]=affected_pages(row.fields,start,limit);
+    for (;first!=end;++first) {
+        auto a=numeric(first->first.substr(6)),b=numeric(first->second);
         result+="<PageRange><Start>"+std::to_string(std::max(a,start))+
             "</Start><End>"+std::to_string(std::min(b,limit)-1)+"</End></PageRange>";
     }
@@ -522,7 +508,14 @@ static string update_headers(const record& row) {
 }
 
 
-static promise<void> download(storage& store, const context& ctx, record row, response_writer& out) {
+static promise<void> download(storage& store, const context& ctx, const record& source, response_writer& out) {
+    // Pin before the first suspension. Private block IDs and page ranges
+    // are not HTTP fields, and can dwarf the requested range.
+    record row;
+    row.size=source.size;
+    row.chunks=source.chunks;
+    row.fields.insert(source.fields.begin(),source.fields.lower_bound("@"));
+    row.fields.insert(source.fields.lower_bound("A"),source.fields.end());
     if (ctx.query.contains("sig") && ctx.req.get("authorization").empty()) {
         for (auto [query,header]:std::initializer_list<std::pair<string_view,string_view>>{
             {"rscc","cache-control"},{"rscd","content-disposition"},{"rsce","content-encoding"},
@@ -565,7 +558,8 @@ static promise<void> download(storage& store, const context& ctx, record row, re
                 if (!EVP_Digest(payload.data(),payload.size(),digest,&length,EVP_md5(),nullptr))
                     throw std::runtime_error("MD5 failed");
                 row.fields["Content-MD5"]=base64({reinterpret_cast<char*>(digest),length});
-                row.chunks={{std::make_shared<string>(std::move(payload)),0,row.size}};
+                row.chunks={};
+                row.chunks.push_back({std::make_shared<string>(std::move(payload)),0,row.size});
             }
         }
     }
@@ -992,7 +986,7 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
                 if (!max.empty() && numeric(max)<row.size+payload.size) throw http_error{412,"MaxBlobSizeConditionNotMet"};
                 extra="x-ms-blob-append-offset: "+std::to_string(row.size)+"\r\n";
                 row.size+=payload.size;
-                row.chunks.insert(row.chunks.end(),payload.chunks.begin(),payload.chunks.end());
+                row.chunks.append(payload.chunks);
                 auto& count=row.fields["x-ms-blob-committed-block-count"];
                 count=std::to_string(numeric(count)+1);
                 extra+="x-ms-blob-committed-block-count: "+count+"\r\n";

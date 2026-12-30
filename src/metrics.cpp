@@ -56,6 +56,8 @@ std::string sample() {
     emit("lock",lock_wait);
     emit("dataSync",data_sync);
     emit("journalSync",journal_sync);
+    emit("extentScan",extent_scan);
+    emit("extentCopy",extent_copy);
     emit("journalCrc",journal_crc);
     emit("journalDelta",journal_delta);
     emit("blobScan",blob_scan);

@@ -20,12 +20,74 @@ struct extent {
     uint64_t offset; ///< First byte within the backing store.
     uint64_t size;   ///< Number of referenced bytes.
     std::shared_ptr<allocation> pin{}; ///< Keep the original disk allocation alive across slices.
+    uint64_t logical=0; ///< Relative start within its immutable leaf.
+};
+
+/// Copy-on-write payload index. Logical offsets are relative to each leaf,
+/// so a splice can reuse untouched leaves at a different logical position.
+class extent_list {
+    struct leaf {
+        uint64_t bytes=0,inline_bytes=0;
+        std::vector<extent> items;
+    };
+    struct segment {
+        uint64_t offset;
+        size_t first;
+        std::shared_ptr<leaf> data;
+    };
+    struct layout {
+        std::vector<segment> segments;
+        size_t count=0;
+        uint64_t bytes=0,inline_bytes=0;
+    };
+    std::shared_ptr<layout> root;
+    layout& edit();
+    void link(const std::shared_ptr<leaf>& data);
+    size_t locate(size_t index) const;
+    extent& writable(size_t index);
+    friend class storage;
+public:
+    /// @return Number of extents, including holes.
+    size_t size() const { return root?root->count:0; }
+    /// @return True for an empty payload.
+    bool empty() const { return !size(); }
+    /// @return Byte count stored directly in metadata in file mode.
+    uint64_t inline_size() const { return root?root->inline_bytes:0; }
+    /// @param index Valid zero-based extent index.
+    /// @return Borrowed extent until the next mutation.
+    const extent& operator[](size_t index) const;
+    /// @return Whether appending can safely grow the final allocation.
+    bool private_tail() const { return root && root.unique() && root->segments.back().data.unique(); }
+    /// @return First extent of a nonempty list.
+    const extent& front() const { return (*this)[0]; }
+    /// @return Last extent of a nonempty list.
+    const extent& back() const { return root->segments.back().data->items.back(); }
+    /// Append an immutable slice.
+    /// @param part New slice to pin.
+    void push_back(extent part);
+    /// Extend the last unpublished contiguous extent.
+    /// @param bytes Additional bytes.
+    void extend(uint64_t bytes);
+    /// Append a disjoint list in logical order.
+    /// @param other Pinned source, distinct from this list.
+    void append(const extent_list& other);
+    /// Select an immutable subrange, sharing whole leaves.
+    /// @param start Logical start byte.
+    /// @param length Number of bytes requested.
+    /// @return Pinned slices up to the end of the payload.
+    extent_list range(uint64_t start,uint64_t length) const;
+    /// @param index Extent index or size() for the end.
+    /// @return Logical offset.
+    uint64_t offset(size_t index) const;
+    /// @param other Previous contents.
+    /// @return Number of leading extents sharing the same leaves.
+    size_t shared_prefix(const extent_list& other) const;
 };
 
 /// A storage record. Copies pin their payloads across asynchronous reads.
 struct record {
     properties fields; ///< Persisted service properties.
-    std::vector<extent> chunks; ///< Payload in logical order.
+    extent_list chunks; ///< Payload in logical order.
     uint64_t size = 0; ///< Logical byte length.
     uint64_t encoded_size = 0; ///< Framed payload contribution, including this key.
     std::shared_ptr<const table_value> decoded{}; ///< Typed Table data, rebuilt from the journal on restart.

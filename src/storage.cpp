@@ -56,8 +56,10 @@ struct allocation {
 void storage::restore_ranges() {
     std::vector<extent*> used;
     for (auto& [key,row]:rows)
-        for (auto& chunk:row.chunks)
+        for (size_t i=0;i<row.chunks.size();++i) {
+            auto& chunk=row.chunks.writable(i);
             if (!chunk.memory && chunk.offset!=extent::hole) used.push_back(&chunk);
+        }
     std::sort(used.begin(),used.end(),[](auto a,auto b){return a->offset<b->offset;});
     uint64_t cursor=0;
     std::shared_ptr<allocation> group;
@@ -110,7 +112,7 @@ static void encode_extent(string& payload,const extent& chunk) {
 static uint64_t full_size(string_view key,const record& row) {
     uint64_t bytes=40+key.size()+16*row.chunks.size();
     for (const auto& [name,value]:row.fields) bytes+=16+name.size()+value.size();
-    for (const auto& part:row.chunks) if (part.memory) bytes+=part.size;
+    bytes+=row.chunks.inline_size();
     return bytes;
 }
 
@@ -125,7 +127,7 @@ static void encode(string& payload, string_view key, const record* row) {
         field(payload,value);
     }
     number(payload,row->chunks.size());
-    for (const auto& chunk:row->chunks) encode_extent(payload,chunk);
+    for (size_t i=0;i<row->chunks.size();++i) encode_extent(payload,row->chunks[i]);
 }
 
 static bool same_extent(const extent& a,const extent& b) {
@@ -138,7 +140,7 @@ static void encode_update(string& payload,const string& key,record& row,const re
     const auto start=payload.size();
     if (old && !key.starts_with("e/") && !key.starts_with("t/")) {
         const size_t common=std::min(old->chunks.size(),row.chunks.size());
-        size_t first=0,last=0;
+        size_t first=row.chunks.shared_prefix(old->chunks),last=0;
         while (first<common && same_extent(old->chunks[first],row.chunks[first])) ++first;
         while (first+last<common && same_extent(old->chunks[old->chunks.size()-1-last],
                 row.chunks[row.chunks.size()-1-last])) ++last;
@@ -242,19 +244,18 @@ void storage::replay(string_view bytes, bool snapshot) {
                 row.fields.insert_or_assign(std::move(name),read_field(payload));
             }
             uint64_t remaining = row.size;
-            std::vector<extent> suffix;
+            extent_list suffix;
             if (op==2) {
                 auto first=read_number(payload),last=read_number(payload);
                 if (first>row.chunks.size() || last>row.chunks.size()-first)
                     throw std::runtime_error("Invalid journal extent range");
-                suffix.assign(row.chunks.end()-last,row.chunks.end());
-                row.chunks.resize(first);
-                auto keep=[&](const extent& part) {
-                    if (part.size>remaining) throw std::runtime_error("Invalid retained extent");
-                    remaining-=part.size;
-                };
-                for (const auto& part:row.chunks) keep(part);
-                for (const auto& part:suffix) keep(part);
+                const auto end=row.chunks.offset(first);
+                const auto tail_start=row.chunks.offset(row.chunks.size()-last);
+                const auto tail_bytes=row.chunks.offset(row.chunks.size())-tail_start;
+                if (end>remaining || tail_bytes>remaining-end) throw std::runtime_error("Invalid retained extent");
+                remaining-=end+tail_bytes;
+                suffix=row.chunks.range(tail_start,tail_bytes);
+                row.chunks=row.chunks.range(0,end);
             }
             for (auto count = read_number(payload); count; --count) {
                 auto offset = read_number(payload);
@@ -273,7 +274,7 @@ void storage::replay(string_view bytes, bool snapshot) {
                 }
             }
             if (remaining) throw std::runtime_error("Incomplete payload");
-            row.chunks.insert(row.chunks.end(),suffix.begin(),suffix.end());
+            row.chunks.append(suffix);
             row.encoded_size=op==2?full_size(key,row):before-payload.size();
             rows.insert_or_assign(std::move(key), std::move(row));
         }
@@ -634,9 +635,9 @@ promise<void> storage::append(record& row, string_view bytes,const bool* cancel)
             block.key()+=length;
             if (block.key()<block.mapped()) available->insert(std::move(block));
         } else tail+=length;
-        if (!row.chunks.empty() && row.chunks.back().pin && row.chunks.back().pin.unique()
+        if (row.chunks.private_tail() && row.chunks.back().pin && row.chunks.back().pin.unique()
             && row.chunks.back().pin->end==pos && row.chunks.back().offset+row.chunks.back().size==pos) {
-            row.chunks.back().size+=length;
+            row.chunks.extend(length);
             row.chunks.back().pin->end+=length;
         } else row.chunks.push_back({nullptr,pos,length,std::make_shared<allocation>(available,pos,pos+length)});
         row.chunks.back().pin->dirty=true;
@@ -685,20 +686,21 @@ static promise<void> drain_slots(std::vector<transfer_slot>& slots) {
 
 static void join(record& row,record& piece) {
     row.size+=piece.size;
-    for (auto& part:piece.chunks) {
+    for (size_t i=0;i<piece.chunks.size();++i) {
+        const auto& part=piece.chunks[i];
         if (!row.chunks.empty()) {
             auto& back=row.chunks.back();
-            if (back.pin && back.pin.unique() && part.pin && part.pin.unique() &&
+            if (row.chunks.private_tail() && back.pin && back.pin.unique() && part.pin && part.pin.unique() &&
                 back.pin->end==part.pin->first && back.offset+back.size==part.offset) {
                 back.pin->end=part.pin->end;
-                back.size+=part.size;
+                row.chunks.extend(part.size);
                 part.pin->pool.reset(); // Ownership moved into the preceding allocation.
                 continue;
             }
         }
-        row.chunks.push_back(std::move(part));
+        row.chunks.push_back(part);
     }
-    piece.chunks.clear();
+    piece.chunks={};
     piece.size=0;
 }
 
@@ -736,7 +738,7 @@ promise<void> storage::upload(record& row,body_reader& in,bool allow_inline,cons
                 if (auto page=in.retain()) {
                     const auto offset=static_cast<size_t>(part.data()-page->data());
                     if (!row.chunks.empty() && row.chunks.back().memory==page &&
-                        row.chunks.back().offset+row.chunks.back().size==offset) row.chunks.back().size+=part.size();
+                        row.chunks.back().offset+row.chunks.back().size==offset) row.chunks.extend(part.size());
                     else row.chunks.push_back({std::move(page),offset,part.size()});
                     row.size+=part.size();
                     continue;
@@ -995,8 +997,12 @@ promise<void> storage::drain() {
                         }
                         encode_update(payload,key,*row,old==rows.end()?nullptr:&old->second);
                         index_bytes+=row->encoded_size;
-                        for (const auto& part:row->chunks)
+                        // Shared leading leaves were pinned by the previous transaction.
+                        auto start=old==rows.end()?0:row->chunks.shared_prefix(old->second.chunks);
+                        for (size_t i=start;i<row->chunks.size();++i) {
+                            const auto& part=row->chunks[i];
                             if (part.pin && part.pin->dirty) dirty.push_back(part.pin.get());
+                        }
                     }
                     log+=frame(++sequence,std::move(payload));
                 }
