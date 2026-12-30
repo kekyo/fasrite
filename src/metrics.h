@@ -50,7 +50,7 @@ struct download {
     /// Publish the completed trace to the next sample.
     void publish() const;
 };
-inline counter journal_crc, journal_delta;
+inline counter journal_crc, journal_delta, journal_compared;
 inline counter blob_scan, table_scan, tag_scan, tag_index;
 inline counter table_parse, table_rows;
 inline counter snapshot_delta, snapshot_merge;

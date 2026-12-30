@@ -82,6 +82,7 @@ std::string sample() {
     emit("extentRefs",extent_refs);
     emit("extentAppend",extent_append);
     emit("journalEncode",journal_encode);
+    emit("journalCompared",journal_compared);
     emit("journalCrc",journal_crc);
     emit("journalDelta",journal_delta);
     emit("blobScan",blob_scan);

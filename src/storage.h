@@ -108,6 +108,14 @@ struct record {
 /// Transaction mapping a key to either a replacement record or a deletion.
 using changes = std::map<string, std::optional<record>>;
 
+/// Transient proof of a pure append, filled during synchronous preparation.
+struct append_delta {
+    string_view key{}; ///< Target key owned by the request.
+    const record* base{}; ///< Exact base selected after checking the conditions.
+    uint64_t bytes{}; ///< Additional logical bytes.
+    size_t extents{}; ///< Additional payload slices.
+};
+
 /// Compute a reflected CRC64/NVME over a chunk.
 /// @param input New bytes.
 /// @param previous Finalized value for preceding chunks.
@@ -236,8 +244,10 @@ public:
     promise<void> send(const record& row, response_writer& out);
     /// Serialize preparation and publish one atomic update after durable synchronization.
     /// @param prepare Synchronous validation and staging callback, in arrival order.
+    /// @param delta Optional append details valid through completion. The callback
+    /// must leave every preceding extent unchanged when supplying this hint.
     /// @return Completion once published, or the error from validation or storage.
-    promise<void> transact(std::function<void(changes&)> prepare);
+    promise<void> transact(std::function<void(changes&)> prepare,const append_delta* delta=nullptr);
 };
 
 struct context;

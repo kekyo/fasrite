@@ -892,6 +892,7 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
 
     int status=201;
     string extra;
+    append_delta delta;
     co_await store.transact([&](changes& batch) {
         // A concurrent writer can turn a create into an overwrite during upload.
         if (ctx.query.contains("sig") && req.get("authorization").empty()) ctx.authenticate("blob",store);
@@ -1051,6 +1052,7 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
                 if (!pos.empty() && numeric(pos)!=row.size) throw http_error{412,"AppendPositionConditionNotMet"};
                 if (!max.empty() && numeric(max)<row.size+payload.size) throw http_error{412,"MaxBlobSizeConditionNotMet"};
                 extra="x-ms-blob-append-offset: "+std::to_string(row.size)+"\r\n";
+                delta={key,&it->second,payload.size,payload.chunks.size()};
                 row.size+=payload.size;
                 metrics::timer adding(metrics::extent_append);
                 row.chunks.append(payload.chunks);
@@ -1176,7 +1178,7 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
                 properties["x-ms-lease-state"]="available";
             }
         }
-    });
+    },comp=="appendblock"?&delta:nullptr);
     co_await out.reply(status,{},ctx.common+extra);
 }
 

@@ -137,16 +137,17 @@ static void encode(string& payload, string_view key, const record* row) {
 }
 
 static bool same_extent(const extent& a,const extent& b) {
+    if (metrics::enabled) ++metrics::journal_compared.calls;
     return a.memory==b.memory && a.offset==b.offset && a.size==b.size;
 }
 
 // Operation 2 updates named properties and replaces a contiguous extent
 // interval. References are to the immediately preceding committed state.
-static void encode_update(string& payload,const string& key,record& row,const record* old) {
+static void encode_update(string& payload,const string& key,record& row,const record* old,size_t prefix) {
     const auto start=payload.size();
     if (old && !key.starts_with("e/") && !key.starts_with("t/")) {
         const size_t common=std::min(old->chunks.size(),row.chunks.size());
-        size_t first=row.chunks.shared_prefix(old->chunks),last=0;
+        size_t first=prefix,last=0;
         while (first<common && same_extent(old->chunks[first],row.chunks[first])) ++first;
         while (first+last<common && same_extent(old->chunks[old->chunks.size()-1-last],
                 row.chunks[row.chunks.size()-1-last])) ++last;
@@ -1107,14 +1108,15 @@ void storage::account_payload(const changes& batch) {
 
 struct storage::transaction {
     std::function<void(changes&)> prepare;
+    const append_delta* delta;
     metrics::timer wait{metrics::lock_wait};
     cardio::promise_source<void> done{};
     std::exception_ptr error{};
 };
 
-promise<void> storage::transact(std::function<void(changes&)> prepare) {
+promise<void> storage::transact(std::function<void(changes&)> prepare,const append_delta* delta) {
     if (failed) throw std::runtime_error("Storage needs recovery");
-    transaction tx{std::move(prepare)};
+    transaction tx{std::move(prepare),delta};
     auto completion=tx.done.get_promise();
     waiting.push_back(&tx);
     if (!running) {
@@ -1178,12 +1180,21 @@ promise<void> storage::drain() {
                         }
                         metrics::timer encoding(metrics::journal_encode);
                         auto before=payload.size();
-                        encode_update(payload,key,*row,old==rows.end()?nullptr:&old->second);
+                        size_t retained=0;
+                        if (old!=rows.end()) {
+                            const auto& base=old->second;
+                            const auto d=tx->delta;
+                            // The base includes earlier transactions staged in this group.
+                            const bool appending=d && d->base==&base && d->key==key &&
+                                base.size+d->bytes==row->size &&
+                                base.chunks.size()+d->extents==row->chunks.size();
+                            retained=appending?base.chunks.size():row->chunks.shared_prefix(base.chunks);
+                        }
+                        encode_update(payload,key,*row,old==rows.end()?nullptr:&old->second,retained);
                         encoding.finish(payload.size()-before);
                         index_bytes+=row->encoded_size;
                         // Shared leading leaves were pinned by the previous transaction.
-                        auto start=old==rows.end()?0:row->chunks.shared_prefix(old->second.chunks);
-                        for (size_t i=start;i<row->chunks.size();++i) {
+                        for (size_t i=retained;i<row->chunks.size();++i) {
                             const auto& part=row->chunks[i];
                             if (part.pin && part.pin->dirty) dirty.push_back(part.pin.get());
                         }
