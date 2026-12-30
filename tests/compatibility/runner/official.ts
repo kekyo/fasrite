@@ -76,6 +76,7 @@ for (const suite of inventory) {
       'table/unit/serialization.unit',
       'table/unit/deserialization.unit',
     ].includes(name) && process.env.FASRITE_WINE !== '1';
+  const stateful = name === 'blob/versioning.lokidb' ? 'versions' : undefined;
   const restart = name === 'blob/upgradeRegression' && mode === 'file';
   const legacyTable =
     kind === 'table' && suite.declarations.some((x) => x.exclusion);
@@ -91,6 +92,7 @@ for (const suite of inventory) {
     }
   if (
     !restart &&
+    !stateful &&
     !native &&
     !(name.includes('/apis/') && !name.includes('production.parity')) &&
     !extra.has(name)
@@ -182,13 +184,13 @@ for (const suite of inventory) {
         : name === 'blob/apis/blockblob.versioning'
           ? account + ':' + accountKey + ';devstoreaccount2:' + accountKey
           : undefined;
-    if (!restart && !native)
+    if (!restart && !native && !stateful)
       server = await startConfiguredServerAt(
         kind === 'queue' ? 11001 : kind === 'table' ? 11002 : 0,
         accounts,
         ...flags
       );
-    if (name.includes('versioning') && !versionConfig)
+    if (!stateful && name.includes('versioning') && !versionConfig)
       plain = await startConfiguredServerAt(
         0,
         accounts,
@@ -238,7 +240,8 @@ for (const suite of inventory) {
         '--import',
         resolve(
           'tests/compatibility/adapter/' +
-            (native ? 'native' : restart ? 'restart' : 'factory') +
+            (stateful ??
+              (native ? 'native' : restart ? 'restart' : 'factory')) +
             '.ts'
         ),
         resolve('deps/azurite/node_modules/mocha/bin/mocha.js'),
@@ -277,7 +280,7 @@ for (const suite of inventory) {
     for (const declaration of suite.declarations) {
       if (declaration.exclusion) continue;
       const reason =
-        unsupportedReason(name, declaration.line) ??
+        unsupportedReason(name, declaration.line, mode) ??
         (!cases.some((item) => item.line === declaration.line)
           ? 'Not registered in this mode by the upstream fixture'
           : undefined);

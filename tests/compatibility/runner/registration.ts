@@ -70,8 +70,31 @@ export const verifiedTarget = (
  */
 export const unsupportedReason = (
   name: string,
-  line: number
+  line: number,
+  mode = process.env.FASRITE_MODE
 ): string | undefined => {
+  if (name === 'blob/versioning.lokidb') {
+    if ([77, 119, 182].includes(line))
+      return 'Reads or writes a Loki collection, legacy JSON or its binary index';
+    if (line === 1496)
+      return 'Requires injecting Context.startTime into the server clock';
+    if (line === 2472)
+      return 'Loki GC iterator over physical extent identifiers';
+    if ([875, 956, 2304, 2393, 3512, 3594].includes(line))
+      return 'Requires a Loki persistence extent for append or page updates';
+    if ([3816, 3847, 3885, 3953, 3971].includes(line))
+      return 'Checks internal exception text before HTTP error translation';
+    if ([4475, 4783, 4841].includes(line))
+      return 'Loki filter or private continuation marker representation';
+    if ([4921, 5130, 5182, 5346].includes(line))
+      return 'Internal block descriptors or injected lease state';
+    if ([5068, 5098, 5316].includes(line))
+      return 'Private copy method operating on Loki records';
+    if ([1319, 5046].includes(line) || (line >= 2897 && line <= 3658))
+      return 'Pre-version model exposes creation time at millisecond precision';
+    if (((line >= 240 && line <= 1113) || line === 4664) && mode === 'memory')
+      return 'Reopens a persisted workspace after closing the store';
+  }
   if (name === 'table/unit/serialization.unit' && line === 135)
     return 'Asserts Node Readable.pipe on the test fixture itself';
 };

@@ -871,7 +871,7 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
             auto time=iso_date();
             auto copy=*current;
             copy.fields["@snapshot"]=time;
-            if (versioning) batch[base]=*current;
+            if (versioning || current->fields.contains("x-ms-version-id")) batch[base]=*current;
             if (std::any_of(req.fields.begin(),req.fields.end(),[](const auto& p){return lower(p.first).starts_with("x-ms-meta-");}))
                 set_metadata(req,copy);
             batch[snapshots+time]=std::move(copy);
@@ -977,7 +977,7 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
                 row.fields["x-ms-access-tier"]=tier.empty()?"Hot":string(tier);
                 row.fields["x-ms-access-tier-inferred"]=tier.empty()?"true":"false";
             }
-            if (versioning) {
+            if (versioning || (current && current->fields.contains("x-ms-version-id"))) {
                 auto old=store.rows.lower_bound(versions);
                 auto previous=current;
                 if (!previous && old!=store.rows.end() && old->first.starts_with(versions)) previous=&old->second;
