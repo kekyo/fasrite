@@ -95,6 +95,8 @@ export const smoke = async (
         'test data',
         '-d',
         'debug.log',
+        '--accountConfigAsJson',
+        '{"isBlobVersioningEnabled": false}',
       ],
       { cwd, env, stdio: ['ignore', 'pipe', 'inherit'] }
     );

@@ -16,6 +16,7 @@ import {
 import { resolve } from 'node:path';
 import { availableParallelism } from 'node:os';
 import { runScriptOnceToText } from 'funcity';
+import { pack } from './npm.ts';
 import { select, type Target } from './targets.ts';
 
 const [, , goal, os, cpu, dist] = process.argv;
@@ -290,3 +291,4 @@ for (const t of builds) {
   if (format === 'appimage') appimage(t);
   if (format === 'deb') await deb(t);
 }
+if (format === 'npm') await pack(builds, version, distDir);
