@@ -50,14 +50,20 @@ class storage {
 #else
     int data = -1, journal = -1, folder = -1;
 #endif
+    decltype(journal) spare=journal;
     uint64_t tail = 0, sequence = 0;
+    uint64_t journal_bytes=0, journal_count=0;
+    bool alternate=false;
+    std::optional<promise<void>> rotation;
+    promise<void> reset_spare();
+    promise<void> rotate();
     std::shared_ptr<free_ranges> available = std::make_shared<free_ranges>();
     void restore_ranges();
     struct transaction;
     std::deque<transaction*> waiting;
     bool grouped=false, running=false, failed=false;
     promise<void> drain();
-    promise<void> checkpoint();
+    promise<void> checkpoint(bool rotating);
     void replay(string_view bytes, bool snapshot);
 public:
     /// Create an empty store.

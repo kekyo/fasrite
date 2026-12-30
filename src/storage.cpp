@@ -25,6 +25,12 @@ static void failure_point([[maybe_unused]] string_view point) {
 #endif
 }
 
+static void cut_power([[maybe_unused]] string_view phase) {
+#ifdef FASRITE_TEST
+    if (auto point=std::getenv("FASRITE_CUT_AT");point && phase==point) std::_Exit(71);
+#endif
+}
+
 // Each allocation owns [first,end). Publication only drops the old reference
 // after the replacing transaction is durable. Readers and snapshots also pin it.
 struct allocation {
@@ -219,6 +225,7 @@ static promise<void> save(HANDLE file,string content,uint64_t& offset,bool log=f
 }
 
 storage::~storage() {
+    if (spare!=INVALID_HANDLE_VALUE) CloseHandle(spare);
     if (journal!=INVALID_HANDLE_VALUE) CloseHandle(journal);
     if (data!=INVALID_HANDLE_VALUE) CloseHandle(data);
     if (folder!=INVALID_HANDLE_VALUE) CloseHandle(folder);
@@ -274,6 +281,7 @@ static promise<void> save(io_engine& io, int fd, string content,bool log=false) 
 }
 
 storage::~storage() {
+    if (spare>=0) ::close(spare);
     if (journal >= 0) ::close(journal);
     if (data >= 0) ::close(data);
     if (folder >= 0) ::close(folder);
@@ -301,6 +309,7 @@ promise<void> storage::restore(string root, string service) {
     }
     auto snapshot=co_await load(directory+"metadata.snapshot");
     auto log=co_await load(directory+"metadata.journal");
+    auto other=co_await load(directory+"metadata.journal.1");
 #else
     std::filesystem::path current;
     for (auto& part : std::filesystem::path(directory)) {
@@ -321,43 +330,93 @@ promise<void> storage::restore(string root, string service) {
     }
     auto snapshot = co_await load(io,directory + "metadata.snapshot");
     auto log = co_await load(io,directory + "metadata.journal");
+    auto other=co_await load(io,directory+"metadata.journal.1");
 #endif
     replay(snapshot, true);
+    // Either journal can be newer. An incomplete first frame contributes
+    // no transactions. replay checks sequence continuity and frame CRCs.
+    auto first=[](string_view bytes) {
+        if (bytes.size()<24) return UINT64_MAX;
+        bytes.remove_prefix(16);
+        return read_number(bytes);
+    };
+    if (first(other)<first(log)) log.swap(other);
     replay(log, false);
+    replay(other, false);
     restore_ranges();
-    co_await checkpoint();
+    co_await checkpoint(false);
+    alternate=true;
+    co_await reset_spare();
+    std::swap(journal,spare);
+    alternate=false;
+    co_await reset_spare();
+#ifndef _WIN32
+    co_await fs::fsync(io,folder);
+#endif
 }
 
-promise<void> storage::checkpoint() {
+promise<void> storage::reset_spare() {
+    auto path=directory+(alternate?"metadata.journal":"metadata.journal.1");
+#ifdef _WIN32
+    if (spare!=INVALID_HANDLE_VALUE) checked_file(CloseHandle(std::exchange(spare,INVALID_HANDLE_VALUE)));
+    spare=open_file(path,CREATE_ALWAYS);
+    checked_file(FlushFileBuffers(spare));
+    co_return;
+#else
+    if (spare>=0) co_await fs::close(io,std::exchange(spare,-1));
+    spare=co_await fs::open(io,path,O_CREAT|O_TRUNC|O_WRONLY|O_CLOEXEC,0600);
+    co_await fs::fsync(io,spare);
+#endif
+}
+
+promise<void> storage::rotate() {
+    try {
+        std::swap(journal,spare);
+        alternate=!alternate;
+        journal_count=journal_bytes=0;
+#ifdef _WIN32
+        journal_offset=0;
+#endif
+        cut_power("switch");
+        co_await checkpoint(true);
+        cut_power("published");
+        co_await reset_spare();
+        cut_power("retired");
+    } catch (...) {
+        failed=true;
+        throw;
+    }
+}
+
+promise<void> storage::checkpoint(bool rotating) {
     metrics::timer elapsed(metrics::snapshot);
     string payload;
     for (auto& [key,row] : rows) encode(payload,key,&row);
-    const auto size=payload.size()+32;
+    // Capture the sequence and all metadata before the first suspension.
+    // Later commits may now append to the other journal.
+    auto frozen=frame(sequence,std::move(payload));
+    const auto size=frozen.size();
     const auto next = directory + "metadata.next";
 #ifdef _WIN32
     {
         local_file file(open_file(next,CREATE_ALWAYS));
         uint64_t offset=0;
-        co_await save(file.handle,frame(sequence,std::move(payload)),offset);
+        co_await save(file.handle,std::move(frozen),offset);
     }
+    if (rotating) cut_power("snapshot-ready");
     checked_file(MoveFileExW(std::filesystem::path(next).c_str(),std::filesystem::path(directory+"metadata.snapshot").c_str(),
         MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH));
-    if (journal!=INVALID_HANDLE_VALUE) checked_file(CloseHandle(std::exchange(journal,INVALID_HANDLE_VALUE)));
-    journal=open_file(directory+"metadata.journal",CREATE_ALWAYS);
-    journal_offset=0;
 #else
     auto fd = co_await fs::open(io,next,O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC,0600);
     try {
-        co_await save(io,fd,frame(sequence,std::move(payload)));
+        co_await save(io,fd,std::move(frozen));
     } catch (...) {
         ::close(fd);
         throw;
     }
     co_await fs::close(io,fd);
+    if (rotating) cut_power("snapshot-ready");
     co_await fs::rename(io,next,directory+"metadata.snapshot");
-    co_await fs::fsync(io,folder);
-    if (journal >= 0) co_await fs::close(io,std::exchange(journal,-1));
-    journal = co_await fs::open(io,directory+"metadata.journal",O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC,0600);
     co_await fs::fsync(io,folder);
 #endif
     elapsed.finish(size);
@@ -648,8 +707,8 @@ promise<void> storage::drain() {
         try {
             group.clear();
             const bool disk=!directory.empty();
-            if (disk && sequence && sequence%128==0) co_await checkpoint();
-            const auto limit=grouped && disk?std::min<uint64_t>(32,128-sequence%128):1;
+            if (failed) throw std::runtime_error("Storage needs recovery");
+            const size_t limit=grouped && disk?32:1;
             std::vector<changes> updates;
             std::vector<allocation*> dirty;
             string log;
@@ -696,6 +755,8 @@ promise<void> storage::drain() {
                     elapsed.finish();
                     for (auto pin:dirty) pin->dirty=false;
                 }
+                journal_count+=updates.size();
+                journal_bytes+=log.size();
 #ifdef _WIN32
                 co_await save(journal,std::move(log),journal_offset,true);
 #else
@@ -704,6 +765,16 @@ promise<void> storage::drain() {
                 if (metrics::enabled) metrics::transactions.calls+=updates.size();
             }
             for (auto& batch:updates) exchange_rows(*this,batch);
+            uint64_t threshold=512;
+#ifdef FASRITE_TEST
+            if (std::getenv("FASRITE_CUT_AT")) threshold=3;
+#endif
+            if (disk && (journal_count>=threshold || journal_bytes>=(4U<<20))) {
+                // The second journal is unavailable only if another entire
+                // generation filled before the preceding snapshot completed.
+                if (rotation) co_await *rotation;
+                rotation.emplace(rotate());
+            }
         } catch (...) {
             // Never append after an uncertain or partial transaction.
             failed=true;
