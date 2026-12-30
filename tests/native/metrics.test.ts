@@ -17,6 +17,8 @@ test('benchmark counters isolate one upload between samples', async () => {
     const blob = container.getBlockBlobClient('payload');
     await blob.upload('data', 4);
     expect(await sample()).toMatchObject({
+      hash: { bytes: 4 },
+      upload: { calls: 1, bytes: 4 },
       md5: { bytes: 4 },
       crc64: { bytes: 0 },
     });

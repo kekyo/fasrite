@@ -163,3 +163,7 @@ build/get: benchmarks/get.cpp
 .PHONY: bench-get
 bench-get: build/get build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	node benchmarks/get.ts
+
+.PHONY: bench-mixed
+bench-mixed: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
+	node benchmarks/mixed.ts

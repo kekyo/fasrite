@@ -47,6 +47,7 @@ public:
         if (need_md5 && (!md || !EVP_DigestInit_ex2(md.get(),EVP_md5(),nullptr))) throw std::runtime_error("MD5 unavailable");
     }
     void add(string_view bytes) {
+        metrics::timer elapsed(metrics::hash);
         if (md) {
             metrics::timer digest(metrics::md5);
             if (!EVP_DigestUpdate(md.get(),bytes.data(),bytes.size())) throw std::runtime_error("MD5 update failed");
@@ -57,6 +58,7 @@ public:
             crc=crc64(bytes,crc);
             checksum.finish(bytes.size());
         }
+        elapsed.finish(bytes.size());
     }
     std::pair<string,string> finish(const http_request& req,bool copy) {
         string hash,encoded_crc;
@@ -118,7 +120,9 @@ static promise<string> transfer(storage& store,const http_request& req,body_read
         response_writer consumer{{},[&](string_view bytes)->promise<void>{hash.add(bytes);co_return;}};
         co_await store.send(row,consumer);
     } else {
+        metrics::timer uploading(metrics::upload);
         co_await store.upload(row,in,comp.empty(),[&](string_view part) { hash.add(part); });
+        uploading.finish(row.size);
     }
     auto [md5,crc]=hash.finish(req,copy);
     if (comp.empty()) row.fields["Content-MD5"]=md5;

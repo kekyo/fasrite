@@ -12,6 +12,8 @@ std::string sample() {
         result+="\":{\"calls\":"+std::to_string(c.calls)+",\"bytes\":"+std::to_string(c.bytes)+
             ",\"ns\":"+std::to_string(c.ns)+",\"maxNs\":"+std::to_string(c.peak_ns)+"}";
     };
+    emit("hash",hash);
+    emit("upload",upload);
     emit("md5",md5);
     emit("crc64",crc);
     emit("copy",copy);
