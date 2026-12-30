@@ -28,6 +28,12 @@ int main(int argc,char**) {
             if (crc64(input.substr(j),crc64(input.substr(0,j)))!=expected) return 1;
         if (crc64(input)!=expected) return 1;
     }
+    for (size_t n=192;n<576;++n) {
+        auto input=string_view(buffer).substr(n%17,n);
+        auto expected=reference(input);
+        for (size_t split:{0U,1U,15U,16U,63U,64U,127U,128U,191U})
+            if (crc64(input.substr(split),crc64(input.substr(0,split)))!=expected) return 1;
+    }
     if (argc>1) return 0;
     for (int mode:{1,2,3}) {
         uint64_t crc=0;
