@@ -15,7 +15,7 @@ const server = await startServer(
 try {
   const pattern =
     process.env.CASES ??
-    'upload with string body|upload empty blob|upload should fail when metadata';
+    'upload with string body|upload .PutBlob.|upload empty blob|upload should fail when metadata';
   const report = resolve('build', file + '-' + mode + '.json');
   const child = spawn(
     process.execPath,

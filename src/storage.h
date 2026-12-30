@@ -2,7 +2,7 @@
 #include "http.h"
 #include <map>
 #include <memory>
-#include <unordered_map>
+#include <optional>
 
 namespace fasrite {
 /// Metadata and query-string values indexed by name.
@@ -22,9 +22,54 @@ struct record {
     uint64_t size = 0; ///< Logical byte length.
 };
 
-/// Service-local index. Prefixes separate containers, objects and staged blocks.
-struct storage {
+/// Transaction mapping a key to either a replacement record or a deletion.
+using changes = std::map<string, std::optional<record>>;
+
+/// Compute a reflected CRC64/NVME over a chunk.
+/// @param input New bytes.
+/// @param previous Finalized value for preceding chunks.
+/// @return Finalized CRC64.
+uint64_t crc64(string_view input, uint64_t previous = 0);
+
+/// Service-local index with optional journal and immutable file extents.
+class storage {
+    cardio::io_uring& io;
+    string directory;
+    int data = -1, journal = -1, folder = -1;
+    uint64_t tail = 0, sequence = 0;
+    bool failed = false;
+    promise<void> checkpoint();
+    void replay(string_view bytes, bool snapshot);
+public:
+    /// Create an empty store.
+    /// @param queue Shared dispatcher ring.
+    explicit storage(cardio::io_uring& queue) : io(queue) {}
+    storage(const storage&) = delete;
+    storage& operator=(const storage&) = delete;
+    ~storage();
+
     std::map<string, record, std::less<>> rows; ///< Ordered record index.
+    cardio::primitives::mutex writer; ///< Hold from validation through commit, never across network I/O.
+
+    /// Restore a service directory before accepting requests.
+    /// @param root Local storage root, or empty for memory mode.
+    /// @param service Service directory name.
+    /// @return Completion of recovery.
+    promise<void> restore(string root, string service);
+    /// Append a bounded slice to a private, uncommitted record.
+    /// @param row Payload to extend.
+    /// @param bytes Data valid until completion.
+    /// @return Write completion.
+    promise<void> append(record& row, string_view bytes);
+    /// Stream the logical contents of a pinned record.
+    /// @param row Stable copy of the record.
+    /// @param out HTTP output stream.
+    /// @return Transfer completion.
+    promise<void> send(const record& row, response_writer& out);
+    /// Publish a transaction while holding the writer mutex.
+    /// @param batch Staged changes.
+    /// @return Completion after journal sync and publication.
+    promise<void> commit(changes batch);
 };
 
 /// Configure the Blob handler.

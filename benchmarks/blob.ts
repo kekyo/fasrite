@@ -10,6 +10,7 @@ import {
 } from '../tests/compatibility/adapter/account.ts';
 import { measure } from './measure.ts';
 
+const fileMode = process.env.MODE === 'file';
 const startReference = async (path: string) => {
   const child = spawn(
     process.execPath,
@@ -19,7 +20,7 @@ const startReference = async (path: string) => {
       '0',
       '--silent',
       '--disableTelemetry',
-      '--inMemoryPersistence',
+      ...(fileMode ? [] : ['--inMemoryPersistence']),
     ],
     { cwd: path, stdio: ['ignore', 'pipe', 'inherit'] }
   );
@@ -55,13 +56,25 @@ const cases = (process.env.SIZES ?? '0,1024,65536').split(',').map(Number);
 const run = async (name: string) => {
   const path = await mkdtemp(resolve('build', 'bench-'));
   const server =
-    name === 'Azurite' ? await startReference(path) : await startServer();
+    name === 'Azurite'
+      ? await startReference(path)
+      : await startServer(...(fileMode ? ['--location', path] : []));
   const rev = execFileSync('git', ['rev-parse', 'HEAD'], {
     cwd: name === 'Azurite' ? 'deps/azurite' : '.',
     encoding: 'utf8',
   }).trim();
   console.log(
-    JSON.stringify({ name, rev, mode: 'memory', node: process.version })
+    JSON.stringify({
+      name,
+      rev,
+      mode: fileMode ? 'file' : 'memory',
+      node: process.version,
+      sync: fileMode
+        ? name === 'Azurite'
+          ? 'periodic metadata autosave'
+          : 'sync before response'
+        : undefined,
+    })
   );
   try {
     const service = blobSdk.BlobServiceClient.fromConnectionString(
@@ -110,7 +123,7 @@ const reference = await run('Azurite');
 const native = await run('fasrite');
 for (const [i, r] of native.entries()) {
   const baseline = reference[i];
-  if (!r.errors && !baseline.errors)
+  if (!fileMode && !r.errors && !baseline.errors)
     console.log(
       JSON.stringify({
         operation: r.label,

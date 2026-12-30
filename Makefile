@@ -50,3 +50,7 @@ compatibility: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 .PHONY: bench-blob
 bench-blob: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	node benchmarks/blob.ts
+
+.PHONY: bench-stream
+bench-stream: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
+	node benchmarks/stream.ts
