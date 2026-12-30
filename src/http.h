@@ -39,6 +39,7 @@ struct http_request {
 struct http_error {
     int status;  ///< HTTP error status.
     string code; ///< Service error code.
+    string detail{}; ///< Optional service-specific diagnostic.
 };
 
 /// Bounded request stream. Read until the empty view marking end of input.

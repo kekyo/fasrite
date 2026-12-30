@@ -72,7 +72,7 @@ for (const suite of inventory) {
   const path = await mkdtemp(resolve('build', 'compat-'));
   const tls =
     /\/(https|oauth)$/.test(name) ||
-    /table\/(auth\/|apis\/table\.(batch|entity\.(apostrophe\.data|azure|issues|query)))/.test(
+    /table\/(auth\/tableCorsRequest|apis\/table\.(batch|entity\.(apostrophe\.data|azure|issues|query)))/.test(
       name
     );
   const cert = path + '/tests/server.cert',
@@ -159,7 +159,8 @@ for (const suite of inventory) {
         timeout: Number(process.env.SUITE_TIMEOUT_MS ?? 180000),
       }
     );
-    const [code] = await once(child, 'exit');
+    const [code, signal] = await once(child, 'exit');
+    if (signal) throw new Error('Test process stopped by ' + signal);
     const result = JSON.parse(await readFile(report, 'utf8'));
     const stats = result.stats;
     console.log(

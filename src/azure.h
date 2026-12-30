@@ -87,11 +87,13 @@ struct context {
     properties query; ///< Decoded query parameters.
     string id; ///< Service request identifier.
     string common; ///< Response headers shared by service operations.
-    bool secondary = false; ///< Read-only secondary endpoint.
+    bool secondary = false; ///< Secondary endpoint.
+    bool duplicate_signature = false; ///< Reject ambiguous SAS authentication.
 
     /// Parse a request target.
     /// @param request Parsed message head.
-    explicit context(const http_request& request);
+    /// @param service Service whose API version should be reported.
+    explicit context(const http_request& request,string_view service="blob");
     /// Verify a Shared Key signature before reading the body.
     /// @param service Target service.
     /// @throws http_error If the account, timestamp or signature is invalid.

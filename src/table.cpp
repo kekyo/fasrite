@@ -15,6 +15,8 @@ string table_error(const http_error& error,const string& id,const string& prefix
         {"EntityAlreadyExists","The specified entity already exists."},
         {"UpdateConditionNotSatisfied","The update condition specified in the request was not satisfied."},
         {"InvalidInput","One of the request inputs is not valid."},
+        {"InvalidCorsRequest","A required CORS header is not present."},
+        {"CorsPreflightFailure","CORS not enabled or no matching rule found for this request."},
         {"InvalidResourceName","The specified resource name contains invalid characters."},
         {"OutOfRangeInput","One of the request inputs is out of range."},
         {"AuthenticationFailed","Server failed to authenticate the request."},
@@ -22,6 +24,7 @@ string table_error(const http_error& error,const string& id,const string& prefix
     };
     auto msg=get(messages,error.code);
     if (msg.empty()) msg=error.code;
+    if (!error.detail.empty()) msg+=" "+error.detail;
     entity e;
     e["odata.error"]["code"]=error.code;
     e["odata.error"]["message"]={{"lang","en-US"},{"value",prefix+msg+"\nRequestId:"+id+"\nTime:"+iso_date()}};
@@ -254,6 +257,9 @@ static table_reply operate(const storage& store,const context& ctx,const string&
     auto it=store.rows.find(key);
     bool exists=it!=store.rows.end();
     auto check=req.get("if-match");
+    if (!check.empty() && check!="*" && (check.size()<4 || !lower(check).starts_with("w/\"") ||
+        !check.ends_with('"') || check.substr(3,check.size()-4).find('"')!=string_view::npos))
+        throw http_error{400,"InvalidInput"};
     if (inserting && exists) throw http_error{409,"EntityAlreadyExists"};
     if (!exists && (!write || !check.empty())) throw http_error{404,"ResourceNotFound"};
     if (exists && !check.empty() && check!="*" && check!=it->second.fields.at("etag"))

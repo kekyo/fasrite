@@ -150,7 +150,7 @@ void set_metadata(const http_request& req, record& row) {
     set_properties(req,row);
 }
 
-context::context(const http_request& request) : req(request), id(identifier()) {
+context::context(const http_request& request,string_view service) : req(request), id(identifier()) {
     string_view target(req.target);
     auto q = target.find('?');
     raw_path = target.substr(0,q);
@@ -163,7 +163,7 @@ context::context(const http_request& request) : req(request), id(identifier()) {
             secondary=true;
             raw_path.erase(prefix.size(),10);
         }
-        if (raw_path != prefix && !raw_path.starts_with(prefix + "/")) throw http_error{400, "InvalidUri"};
+        if (raw_path != prefix && !raw_path.starts_with(prefix + "/")) throw http_error{404, "ResourceNotFound"};
         if (raw_path != prefix) path = decode(string_view(raw_path).substr(prefix.size()+1));
     }
     if (q != string::npos) {
@@ -175,12 +175,13 @@ context::context(const http_request& request) : req(request), id(identifier()) {
             string name = lower(decode(part.substr(0,eq)));
             string value(eq == string::npos ? "" : part.substr(eq+1));
             std::replace(value.begin(), value.end(), '+', ' ');
+            if (query.contains(name) && name=="sig") duplicate_signature=true;
             query[name] = decode(value);
             if (end == string::npos) break;
             target.remove_prefix(end+1);
         }
     }
-    common = "Date: " + http_date() + "\r\nx-ms-version: 2026-10-06\r\nx-ms-request-id: " + id + "\r\n";
+    common = "Date: " + http_date() + "\r\nx-ms-version: " + (service=="blob"?"2026-10-06":"2026-06-06") + "\r\nx-ms-request-id: " + id + "\r\n";
     auto client = req.get("x-ms-client-request-id");
     if (!client.empty()) common += "x-ms-client-request-id: " + string(client) + "\r\n";
 }
@@ -219,6 +220,25 @@ static time_t sas_date(const string& date) {
     return timegm(&tm);
 }
 
+static bool permitted_ip(string_view spec) {
+    auto parse=[](string_view address) {
+        uint32_t ip=0;
+        for (int i=0;i<4;++i) {
+            unsigned part;
+            auto end=address.data()+address.size();
+            auto [ptr,ec]=std::from_chars(address.data(),end,part);
+            if (ec!=std::errc{} || part>255 || (i==3?ptr!=end:ptr==end || *ptr!='.'))
+                throw http_error{403,"AuthorizationSourceIPMismatch"};
+            ip=ip*256+part;
+            if (i!=3) address.remove_prefix(ptr-address.data()+1);
+        }
+        return ip;
+    };
+    auto sep=spec.find('-');
+    if (sep==string_view::npos) return spec=="127.0.0.1";
+    return parse(spec.substr(0,sep))<=0x7f000001 && parse(spec.substr(sep+1))>=0x7f000001;
+}
+
 static void check_sas(const context& ctx,string_view service) {
     const auto& q=ctx.query;
     auto query=[&](string_view name){return get(q,name);};
@@ -237,9 +257,17 @@ static void check_sas(const context& ctx,string_view service) {
         if (version>="2020-12-06") message+=query("ses")+"\n";
         auto type=comp=="batch"?'o':ctx.path.empty()?'s':kind=="container"?'c':'o';
         if (service=="queue" && !ctx.path.empty()) type=ctx.path.find('/')==string::npos?'c':'o';
+        if (service=="table") type=ctx.path.empty()?'s':ctx.path.starts_with("Tables")?'c':'o';
         if (query("ss").find(service.front())==string::npos) throw http_error{403,"AuthorizationServiceMismatch"};
         if (query("srt").find(type)==string::npos)
             throw http_error{403,"AuthorizationResourceTypeMismatch"};
+    } else if (service=="table") {
+        auto name=lower(ctx.path.substr(0,ctx.path.find('(')));
+        if (name.empty() || name=="tables" || name=="$batch" || name!=lower(query("tn")) ||
+            q.contains("spk") || q.contains("srk") || q.contains("epk") || q.contains("erk"))
+            throw http_error{403,"AuthorizationResourceTypeMismatch"};
+        message=permissions+"\n"+query("st")+"\n"+query("se")+"\n/table/"+string(account)+"/"+name;
+        for (auto key: {"si","sip","spr","sv","spk","srk","epk","erk"}) message+="\n"+query(key);
     } else if (service=="queue") {
         if (ctx.path.empty()) throw http_error{403,"AuthorizationResourceTypeMismatch"};
         message=permissions+"\n"+query("st")+"\n"+query("se")+"\n/queue/"+string(account)+"/"+ctx.path.substr(0,ctx.path.find('/'));
@@ -257,14 +285,26 @@ static void check_sas(const context& ctx,string_view service) {
         if (version>="2020-12-06") message+="\n"+query("ses");
         for (auto name: {"rscc","rscd","rsce","rscl","rsct"}) message+="\n"+query(name);
     }
-    verify(query("sig"),sign(message));
+    try { verify(query("sig"),sign(message)); }
+    catch (const http_error&) {throw http_error{403,"AuthenticationFailed"};}
     const auto now=std::time(nullptr);
     if (now>=sas_date(q.at("se")) || (q.contains("st") && now<sas_date(q.at("st"))))
         throw http_error{403,"AuthenticationFailed"};
-    if (q.contains("sip") && query("sip")!="127.0.0.1") throw http_error{403,"AuthorizationSourceIPMismatch"};
+    if (q.contains("sip") && !permitted_ip(query("sip"))) throw http_error{403,"AuthorizationSourceIPMismatch"};
     if (q.contains("spr") && query("spr")!="https,http" && !(ctx.req.encrypted && query("spr")=="https"))
         throw http_error{403,"AuthorizationProtocolMismatch"};
     const auto& method=ctx.req.method;
+    if (service=="table") {
+        if (!ctx.req.get("x-http-method").empty() || ctx.path=="$batch" || comp=="acl")
+            throw http_error{403,"AuthorizationPermissionMismatch"};
+        bool management=ctx.path.empty() || ctx.path.starts_with("Tables");
+        string required=method=="GET"?(ctx.path=="Tables"?"l":"r"):method=="DELETE"?"d":
+            management?"w":method=="POST"?"a":"u";
+        if (!management && method!="GET" && method!="DELETE" && method!="POST" && ctx.req.get("if-match").empty())
+            required="au";
+        if (required.find_first_not_of(permissions)!=string::npos) throw http_error{403,"AuthorizationPermissionMismatch"};
+        return;
+    }
     if (service=="queue") {
         string required;
         if (ctx.path.ends_with("/messages")) {
@@ -317,7 +357,8 @@ static void check_bearer(string_view token,string_view service) {
     for (auto key: {"iss","aud"})
         if (!claims.contains(key) || !claims[key].is_string()) throw http_error{403,"AuthenticationFailed"};
     auto now=std::time(nullptr);
-    if (claims["nbf"]>now || claims["exp"]<=now) throw http_error{403,"AuthenticationFailed"};
+    if (claims["nbf"]>now) throw http_error{403,"AuthenticationFailed","Lifetime validation failed. Token is not yet valid."};
+    if (claims["exp"]<=now) throw http_error{403,"AuthenticationFailed","Lifetime validation failed. Token has expired."};
     auto issuer=claims["iss"].get<string>();
     auto audience=claims["aud"].get<string>();
     if (audience.ends_with('/')) audience.pop_back();
@@ -327,13 +368,18 @@ static void check_bearer(string_view token,string_view service) {
     bool valid_audience=audience=="https://storage.azure.com" || audience=="e406a681-f3d4-42a8-90b6-c2b029497af1";
     for (auto suffix: {"windows.net","chinacloudapi.cn","usgovcloudapi.net","cloudapi.de"})
         valid_audience|=audience=="https://"+string(account)+"."+string(service)+".core."+suffix;
-    if (!valid_issuer || !valid_audience) throw http_error{403,"AuthenticationFailed"};
+    if (!valid_issuer) throw http_error{403,"AuthenticationFailed","Invalid issuer."};
+    if (!valid_audience) throw http_error{403,"AuthenticationFailed","Invalid audience."};
 }
 
 void context::authenticate(string_view service) const {
+    if (duplicate_signature) throw http_error{403,"AuthenticationFailed"};
     auto actual=req.get("authorization");
-    if (service!="table" && actual.empty() && query.contains("sig")) return check_sas(*this,service);
-    if (req.encrypted && req.oauth && actual.starts_with("Bearer ")) return check_bearer(actual.substr(7),service);
+    if (actual.empty() && query.contains("sig")) return check_sas(*this,service);
+    if (req.encrypted && req.oauth && actual.starts_with("Bearer ")) {
+        if (get(query,"comp")=="acl") throw http_error{403,"AuthenticationFailed"};
+        return check_bearer(actual.substr(7),service);
+    }
     auto date = req.get("x-ms-date");
     const string timestamp(date.empty() ? req.get("date") : date);
     std::tm tm{};
@@ -348,6 +394,11 @@ void context::authenticate(string_view service) const {
         else text+=string(req.get("content-md5"))+"\n"+string(req.get("content-type"))+"\n";
         text+=timestamp+"\n/"+string(account)+raw_path;
         if (query.contains("comp")) text+="?comp="+query.at("comp");
+        if (secondary && !lower(req.get("host")).starts_with(string(account)+"-secondary.")) {
+            auto original=text;
+            original.insert(original.rfind("\n/"+string(account)+raw_path)+3+2*account.size(),"-secondary");
+            if (actual==(lite?"SharedKeyLite ":"SharedKey ")+string(account)+":"+sign(original)) return;
+        }
         verify(actual,(lite?"SharedKeyLite ":"SharedKey ")+string(account)+":"+sign(text));
         return;
     }
@@ -383,12 +434,10 @@ void context::authenticate(string_view service) const {
 handler azure_service(storage& store,std::function<promise<void>(const context&, body_reader&, response_writer&)> operation,string service) {
     return [&store,service=std::move(service),operation = std::move(operation)](const http_request& req, body_reader& in,
                                               response_writer& out) -> promise<void> {
-        context ctx(req);
+        context ctx(req,service);
         http_error failure{};
         try {
             if (req.method!="OPTIONS") ctx.authenticate(service);
-            if (ctx.secondary && req.method!="OPTIONS" && req.method!="HEAD" && req.method!="GET")
-                throw http_error{403,"AuthorizationFailure"};
             if (co_await handle_control(store,ctx,in,out)) co_return;
             co_await operation(ctx, in, out);
             co_return;
@@ -400,6 +449,7 @@ handler azure_service(storage& store,std::function<promise<void>(const context&,
             co_return;
         }
         auto message=failure.code;
+        if (failure.code=="AuthenticationFailed") message="Server failed to authenticate the request.";
         if (failure.code=="OutOfRangeQueryParameterValue") message="One of the query parameters specified in the request URI is outside the permissible range.";
         if (failure.code=="RequestBodyTooLarge") message="The request body is too large and exceeds the maximum permissible limit.";
         if (failure.code=="InvalidCorsRequest") message="A required CORS header is not present.";
@@ -409,6 +459,7 @@ handler azure_service(storage& store,std::function<promise<void>(const context&,
         if (failure.code=="InvalidResourceName") message="The specified resource name contains invalid characters.";
         if (failure.code=="OutOfRangeInput") message="The specified resource name length is not within the permissible limits.";
         string details;
+        if (!failure.detail.empty()) details="<AuthenticationErrorDetail>"+xml(failure.detail)+"</AuthenticationErrorDetail>";
         if (failure.code=="InvalidHeaderValue") {
             message="The value for one of the HTTP headers is not in the correct format.";
             if (auto value=req.get("x-ms-proposed-lease-id"); !value.empty())
