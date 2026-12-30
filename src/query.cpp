@@ -265,7 +265,7 @@ class filter_parser {
         if (eat("unary-operator")) {
             auto p=term();
             if (tree) *tree="(not "+*tree+")";
-            return {[test=std::move(p.matches)](const entity& e){return !test(e);},{}};
+            return {[test=std::move(p.matches)](const entity& e){return !test(e);},{},p.constant};
         }
         bool reversed=current.kind!="identifier";
         value rhs;
@@ -273,7 +273,7 @@ class filter_parser {
         if (reversed) {
             rhs=literal();
             if (current.kind!="comparison-operator" && std::holds_alternative<bool>(rhs))
-                return {[b=std::get<bool>(rhs)](const entity&){return b;},{}};
+                return {[b=std::get<bool>(rhs)](const entity&){return b;},{},true};
         } else {
             key=take().text;
             if (tree) *tree="(id "+key+")";
@@ -288,7 +288,7 @@ class filter_parser {
         } else {
             auto other=literal();
             combine(op,left);
-            return {[b=compare(rhs,op,other)](const entity&){return b;},{}};
+            return {[b=compare(rhs,op,other)](const entity&){return b;},{},true};
         }
         combine(op,left);
         if (reversed && (op[0]=='g' || op[0]=='l')) op[0]=op[0]=='g'?'l':'g';
@@ -297,13 +297,14 @@ class filter_parser {
             if (key=="PartitionKey" && op=="eq") pk=s->substr(1);
             if (key=="RowKey" && (op=="eq" || op=="ge" || op=="gt")) first=s->substr(1);
         }
-        return {[key,op,rhs](const entity& e){return compare(comparable_property(e,key,rhs),op,rhs);},pk,first};
+        return {[key,op,rhs](const entity& e){return compare(comparable_property(e,key,rhs),op,rhs);},pk,false,first};
     }
     predicate expression(bool conjunction=false) {
         auto result=term();
         while (eat("logic-operator","and")) {
             auto left=tree?std::move(*tree):string{};
             auto next=expression(true);
+            result.constant=result.constant && next.constant;
             combine("and",left);
             if (next.partition) result.partition=next.partition;
             if (next.first_row) result.first_row=std::max(result.first_row,next.first_row);
@@ -312,6 +313,7 @@ class filter_parser {
         while (!conjunction && eat("logic-operator","or")) {
             auto left=tree?std::move(*tree):string{};
             auto next=expression(true);
+            result.constant=result.constant && next.constant;
             combine("or",left);
             result.partition.reset();
             result.first_row.reset();
