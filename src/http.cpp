@@ -346,7 +346,7 @@ class connection {
                 if (lower(field) != "100-continue") throw http_error{417, "UnsupportedExpectation"};
                 expect = true;
             }
-            body_reader in{[this] { return read_body(); }};
+            body_reader in{[this] { return read_body(); },[this](string& target) { target.swap(body); }};
             response_writer out{
                 [this](int status, uint64_t n, string_view fields) { return begin(status, n, fields); },
                 [this](string_view data) { return send(omit_body ? string_view{} : data); }

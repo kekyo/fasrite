@@ -41,6 +41,8 @@ uint64_t crc64(string_view input, uint64_t previous = 0);
 /// Service-local index with optional journal and immutable file extents.
 class storage {
     io_engine& io;
+    size_t buffers;
+    promise<void> read_at(std::span<char> dest,uint64_t offset,const bool& cancel);
     string directory;
 #ifdef _WIN32
     HANDLE data = INVALID_HANDLE_VALUE, journal = INVALID_HANDLE_VALUE, folder = INVALID_HANDLE_VALUE;
@@ -61,7 +63,8 @@ public:
     /// Create an empty store.
     /// @param queue Shared dispatcher ring.
     /// @param group Allow pending updates to share durable synchronization.
-    explicit storage(io_engine& queue,bool group=false) : io(queue),grouped(group) {}
+    /// @param depth Number of transfer buffers including the active buffer.
+    explicit storage(io_engine& queue,bool group=false,size_t depth=2) : io(queue),buffers(depth),grouped(group) {}
     storage(const storage&) = delete;
     storage& operator=(const storage&) = delete;
     ~storage();
@@ -84,8 +87,15 @@ public:
     /// Append a bounded slice to a private, uncommitted record.
     /// @param row Payload to extend.
     /// @param bytes Data valid until completion.
+    /// @param cancel Optional cooperative cancellation flag valid until completion.
     /// @return Write completion.
-    promise<void> append(record& row, string_view bytes);
+    promise<void> append(record& row, string_view bytes,const bool* cancel=nullptr);
+    /// Receive a body into a private record, preserving byte order.
+    /// @param row Unpublished destination.
+    /// @param in Bounded HTTP input.
+    /// @param consume Synchronous checksum callback before ownership transfer.
+    /// @return Completion of all payload writes.
+    promise<void> upload(record& row,body_reader& in,const std::function<void(string_view)>& consume);
     /// Stream the logical contents of a pinned record.
     /// @param row Stable copy of the record.
     /// @param out HTTP output stream.

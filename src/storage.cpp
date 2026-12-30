@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <filesystem>
+#ifdef FASRITE_TEST
+#include <iostream>
+#endif
 #ifndef _WIN32
 #include <fcntl.h>
 #include <sys/file.h>
@@ -368,7 +371,7 @@ static size_t transferred(cardio::io_uring_completion event) {
 }
 #endif
 
-promise<void> storage::append(record& row, string_view bytes) {
+promise<void> storage::append(record& row, string_view bytes,const bool* cancel) {
     if (bytes.empty()) co_return;
     row.size += bytes.size();
     if (directory.empty()) {
@@ -395,6 +398,7 @@ promise<void> storage::append(record& row, string_view bytes) {
         } else row.chunks.push_back({nullptr,pos,length,std::make_shared<allocation>(available,pos,pos+length)});
         row.chunks.back().pin->dirty=true;
         while (length) {
+            if (cancel && *cancel) co_return;
             failure_point("write");
             metrics::timer elapsed(metrics::write);
 #ifdef _WIN32
@@ -414,39 +418,177 @@ promise<void> storage::append(record& row, string_view bytes) {
     }
 }
 
-promise<void> storage::send(const record& row, response_writer& out) {
+// All in-flight operations borrow their slot. A cancellation request stops
+// further submissions, including short I/O retries. Wait for actual native
+// completions before recycling memory or releasing any file offsets.
+struct transfer_slot {
     string buffer;
-    for (const auto& chunk : row.chunks) {
-        if (chunk.offset == extent::hole) {
-            static constexpr char zeros[65536]{};
-            for (uint64_t left = chunk.size; left;) {
-                auto n = std::min<uint64_t>(left,sizeof(zeros));
-                co_await out.write(string_view(zeros,n));
-                left -= n;
+    record payload;
+    std::optional<promise<void>> operation;
+    promise<void> finish() {
+        if (!operation) co_return;
+        auto pending=std::move(*operation);
+        operation.reset();
+        co_await pending;
+    }
+};
+
+static promise<void> drain_slots(std::vector<transfer_slot>& slots) {
+    for (auto& slot:slots) {
+        try { co_await slot.finish(); }
+        catch (...) { /* Preserve the original transfer error. */ }
+    }
+}
+
+static void join(record& row,record& piece) {
+    row.size+=piece.size;
+    for (auto& part:piece.chunks) {
+        if (!row.chunks.empty()) {
+            auto& back=row.chunks.back();
+            if (back.pin && back.pin.unique() && part.pin && part.pin.unique() &&
+                back.pin->end==part.pin->first && back.offset+back.size==part.offset) {
+                back.pin->end=part.pin->end;
+                back.size+=part.size;
+                part.pin->pool.reset(); // Ownership moved into the preceding allocation.
+                continue;
             }
-            continue;
         }
-        if (chunk.memory) {
-            co_await out.write(string_view(*chunk.memory).substr(chunk.offset,chunk.size));
-            continue;
-        }
-        buffer.resize(65536);
-        for (uint64_t done = 0; done < chunk.size;) {
-            metrics::timer elapsed(metrics::read);
-            auto length = std::min<uint64_t>(buffer.size(),chunk.size - done);
-#ifdef _WIN32
-            auto n=co_await cardio::iocps::read(io,data,std::as_writable_bytes(std::span(buffer).first(length)),chunk.offset+done);
-            if (!n) throw std::runtime_error("Short extent read");
-#else
-            auto n = co_await io.submit<size_t>([this, &buffer,length,pos=chunk.offset+done](io_uring_sqe* sqe) {
-                io_uring_prep_read(sqe,data,buffer.data(),length,pos);
-            },transferred);
-#endif
-            elapsed.finish(n);
-            co_await out.write(string_view(buffer).substr(0,n));
-            done += n;
+        row.chunks.push_back(std::move(part));
+    }
+    piece.chunks.clear();
+    piece.size=0;
+}
+
+promise<void> storage::upload(record& row,body_reader& in,const std::function<void(string_view)>& consume) {
+    if (directory.empty() || buffers==1) {
+        for (;;) {
+            auto part=co_await in.next();
+            if (part.empty()) co_return;
+            consume(part);
+            co_await append(row,part);
         }
     }
+    // One buffer belongs to the HTTP reader. The remaining buffers are writes.
+    std::vector<transfer_slot> slots(buffers-1);
+    size_t head=0,count=0;
+    bool cancel=false;
+    std::exception_ptr failure;
+    try {
+        for (;;) {
+            auto part=co_await in.next();
+            if (!part.empty()) consume(part);
+            if (count==slots.size() || part.empty()) {
+                do {
+                    if (!count) break;
+                    auto& slot=slots[head];
+                    co_await slot.finish();
+                    join(row,slot.payload);
+                    head=(head+1)%slots.size();
+                    --count;
+                } while (part.empty());
+            }
+            if (part.empty()) break;
+            auto& slot=slots[(head+count)%slots.size()];
+            if (in.take) in.take(slot.buffer);
+            else slot.buffer.assign(part);
+            slot.operation.emplace(append(slot.payload,slot.buffer,&cancel));
+            ++count;
+        }
+    } catch (...) { failure=std::current_exception(); }
+    if (failure) {
+        cancel=true;
+        co_await drain_slots(slots);
+        std::rethrow_exception(failure);
+    }
+}
+
+promise<void> storage::read_at(std::span<char> dest,uint64_t offset,const bool& cancel) {
+    while (!dest.empty() && !cancel) {
+        metrics::timer elapsed(metrics::read);
+#ifdef _WIN32
+        auto n=co_await cardio::iocps::read(io,data,std::as_writable_bytes(dest),offset);
+        if (!n) throw std::runtime_error("Short extent read");
+#else
+        auto n=co_await io.submit<size_t>([this,dest,offset](io_uring_sqe* sqe) {
+            io_uring_prep_read(sqe,data,dest.data(),dest.size(),offset);
+        },transferred);
+#endif
+        elapsed.finish(n);
+        offset+=n;
+        dest=dest.subspan(n);
+    }
+}
+
+#ifdef FASRITE_TEST
+static promise<void> stream_event(io_engine& io,string_view event) {
+    auto selected=std::getenv("FASRITE_TRACE_STREAM");
+    if (!selected) co_return;
+    std::cout<<event<<std::endl;
+    if (event==selected) {
+        std::array<std::byte,1> ack{};
+        if (!(co_await fs::read(io,STDIN_FILENO,ack))) throw std::runtime_error("Observer exited");
+    }
+}
+#endif
+
+promise<void> storage::send(const record& row,response_writer& out) {
+    std::vector<transfer_slot> slots;
+    bool cancel=false;
+    std::exception_ptr failure;
+#ifdef FASRITE_TEST
+    bool started=false;
+    co_await stream_event(io,"before");
+#endif
+    try {
+        for (const auto& chunk:row.chunks) {
+            if (chunk.offset==extent::hole) {
+                static constexpr char zeros[65536]{};
+                for (uint64_t left=chunk.size;left;) {
+                    auto n=std::min<uint64_t>(left,sizeof(zeros));
+                    co_await out.write(string_view(zeros,n));
+                    left-=n;
+                }
+            } else if (chunk.memory) {
+                co_await out.write(string_view(*chunk.memory).substr(chunk.offset,chunk.size));
+            } else {
+                if (slots.empty()) slots.resize(buffers);
+                uint64_t submitted=0;
+                size_t head=0,count=0;
+                while (submitted<chunk.size || count) {
+                    while (count<slots.size() && submitted<chunk.size) {
+                        auto& slot=slots[(head+count)%slots.size()];
+                        slot.buffer.resize(std::min<uint64_t>(65536,chunk.size-submitted));
+                        slot.operation.emplace(read_at(std::span(slot.buffer),chunk.offset+submitted,cancel));
+                        submitted+=slot.buffer.size();
+                        ++count;
+                    }
+                    auto& slot=slots[head];
+                    co_await slot.finish();
+                    co_await out.write(slot.buffer);
+#ifdef FASRITE_TEST
+                    if (!started) {
+                        started=true;
+                        co_await stream_event(io,"during");
+                    }
+#endif
+                    head=(head+1)%slots.size();
+                    --count;
+                }
+            }
+        }
+    } catch (...) { failure=std::current_exception(); }
+    if (failure) {
+        cancel=true;
+#ifdef FASRITE_TEST
+        co_await stream_event(io,"aborted");
+#endif
+        co_await drain_slots(slots);
+    }
+#ifdef FASRITE_TEST
+    else co_await stream_event(io,"complete");
+    co_await stream_event(io,"drained");
+#endif
+    if (failure) std::rethrow_exception(failure);
 }
 
 // Swapping the same batch twice restores both the index and the batch.

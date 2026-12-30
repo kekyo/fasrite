@@ -41,6 +41,7 @@ export const compare = async (
         ? startReference(path, fileMode, service)
         : startServer(
             ...(metrics ? ['--metrics'] : []),
+            ...(process.env.BUFFERS ? ['--buffers', process.env.BUFFERS] : []),
             ...(fileMode && process.env.DURABILITY
               ? ['--durability', process.env.DURABILITY]
               : []),

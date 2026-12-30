@@ -58,6 +58,8 @@ struct http_error {
 struct body_reader {
     /// Read decoded bytes valid until the next call. Sends 100 Continue on demand.
     std::function<promise<string_view>()> next;
+    /// Swap the most recently returned body into an idle transfer buffer.
+    std::function<void(string&)> take{};
 };
 
 /// Streaming HTTP response, with connection lifetime managed by the server.

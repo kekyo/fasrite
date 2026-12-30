@@ -8,7 +8,11 @@ import {
 } from '../tests/compatibility/adapter/account.ts';
 
 const root = await mkdtemp('build/load-');
-const server = await startServer('--location', root);
+const server = await startServer(
+  '--location',
+  root,
+  ...(process.env.BUFFERS ? ['--buffers', process.env.BUFFERS] : [])
+);
 try {
   const client = blobSdk.BlobServiceClient.fromConnectionString(
     connectionString(server.port),
@@ -17,7 +21,6 @@ try {
   await client.create();
   const blob = client.getBlockBlobClient('big');
   for (const mb of [1, 64, 1024]) {
-    const block = randomBytes(65536);
     const input = createHash('sha256'),
       output = createHash('sha256');
     let count = mb * 16;
@@ -27,6 +30,8 @@ try {
           stream.push(null);
           return;
         }
+        const block = randomBytes(65536);
+        block.writeUInt32LE(count);
         input.update(block);
         stream.push(block);
       },

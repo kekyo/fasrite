@@ -42,6 +42,7 @@ const settings = Object.fromEntries(
     'MESSAGE_BYTES',
     'FASRITE_WINE',
     'METRICS',
+    'BUFFERS',
     'DURABILITY',
   ]
     .filter((k) => process.env[k] !== undefined)

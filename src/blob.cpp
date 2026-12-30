@@ -75,12 +75,7 @@ static string integrity_headers(const http_request& req,const record& row) {
 
 static promise<void> upload(storage& store,const http_request& req,body_reader& in,record& row) {
     checksums hash;
-    for (;;) {
-        auto part=co_await in.next();
-        if (part.empty()) break;
-        hash.add(part);
-        co_await store.append(row,part);
-    }
+    co_await store.upload(row,in,[&](string_view part) { hash.add(part); });
     hash.finish(req,row,false);
 }
 
