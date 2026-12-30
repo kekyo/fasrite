@@ -11,7 +11,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { startServer } from '../server.ts';
 import {
   account,
@@ -25,14 +25,30 @@ const [executable, ...args] =
   process.env.FASRITE_WINE === '1'
     ? ['wine', 'build/windows/fasrite.exe']
     : [testPath('fasrite')];
-test('CLI version flags report the native program and exit', () => {
+test('CLI version flags report the native program and exit', async () => {
+  const fasrite = execFileSync('screw-up', ['format', '-e', '{version}'], {
+    encoding: 'utf8',
+  }).trim();
+  const azurite = JSON.parse(
+    await readFile('deps/azurite/package.json', 'utf8')
+  );
+  const revision = execFileSync(
+    'git',
+    ['-C', 'deps/azurite', 'rev-parse', 'HEAD'],
+    {
+      encoding: 'utf8',
+    }
+  ).slice(0, 7);
+  const banner = `fasrite ${fasrite} (based on Azurite ${azurite.version}, ${revision})`;
+  const run = (flag: string) =>
+    execFileSync(executable, [...args, flag], {
+      timeout: 5000,
+      encoding: 'utf8',
+    }).trim();
   for (const flag of ['--version', '-v', 'version'])
-    expect(
-      execFileSync(executable, [...args, flag], {
-        timeout: 5000,
-        encoding: 'utf8',
-      }).trim()
-    ).toMatch(/^fasrite .*3\.38\.0/);
+    expect(run(flag)).toBe(banner);
+  for (const flag of ['--help', '-h', 'help'])
+    expect(run(flag).split(/\r?\n/)[0]).toBe(banner);
 });
 test('access log reports the actual response without a SAS signature', async () => {
   const child = spawn(executable, [

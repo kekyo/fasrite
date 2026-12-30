@@ -7,6 +7,7 @@
 #include "cli.h"
 #include "azure.h"
 #include "metrics.h"
+#include "version.h"
 #include <charconv>
 #include <iostream>
 #include <cmath>
@@ -16,11 +17,16 @@
 #endif
 
 namespace fasrite {
+static constexpr char version_banner[] =
+    "fasrite " FASRITE_VERSION " (based on Azurite " AZURITE_VERSION ", " AZURITE_REVISION ")";
+
 static void usage() {
-    std::cout<<R"(Usage: fasrite [options]
-Azurite 3.38.0 compatible options
+    std::cout<<version_banner<<R"(
+
+Usage: fasrite [options]
+Azurite-compatible options
   -h, --help, help                 Show this help
-  -v, --version, version           Show the compatibility target
+  -v, --version, version           Show the fasrite version and Azurite source revision
   -l, --location DIR               Persistent workspace (current directory)
       --inMemoryPersistence        Volatile data, incompatible with --location
       --extentMemoryLimit MB       Blob and Queue payloads in memory (half of RAM)
@@ -130,7 +136,7 @@ bool command_line::parse(int argc,char** argv) {
             usage();
             return false;
         } else if (option=="--version" && equal==arg.npos) {
-            std::cout<<"fasrite (Azurite 3.38.0 compatibility target)"<<std::endl;
+            std::cout<<version_banner<<std::endl;
             return false;
         } else if (option=="--accessLog") options.access_log=true;
         else if (option=="--silent") silent=true;
