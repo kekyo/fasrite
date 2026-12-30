@@ -182,7 +182,7 @@ static void check_sas(const context& ctx) {
         message=string(account)+"\n";
         for (auto name: {"sp","ss","srt","st","se","sip","spr","sv"}) message+=query(name)+"\n";
         if (version>="2020-12-06") message+=query("ses")+"\n";
-        auto type=ctx.path.empty()?'s':kind=="container"?'c':'o';
+        auto type=comp=="batch"?'o':ctx.path.empty()?'s':kind=="container"?'c':'o';
         if (query("ss").find('b')==string::npos || query("srt").find(type)==string::npos)
             throw http_error{403,"AuthorizationResourceTypeMismatch"};
     } else {
@@ -206,6 +206,8 @@ static void check_sas(const context& ctx) {
     if (q.contains("spr") && query("spr")!="https,http" && !(ctx.req.encrypted && query("spr")=="https"))
         throw http_error{403,"AuthorizationProtocolMismatch"};
     const auto& method=ctx.req.method;
+    // Each operation in an authenticated batch must also authenticate separately.
+    if (comp=="batch" && method=="POST") return;
     char operation='w';
     if (method=="DELETE") operation=q.contains("versionid")?'x':'d';
     else if (method=="GET" || method=="HEAD") operation=comp=="list"?'l':'r';
@@ -284,19 +286,22 @@ void context::authenticate() const {
     verify(actual,expected);
 }
 
-handler azure_service(std::function<promise<void>(const context&, body_reader&, response_writer&)> operation) {
-    return [operation = std::move(operation)](const http_request& req, body_reader& in,
+handler azure_service(storage& store,std::function<promise<void>(const context&, body_reader&, response_writer&)> operation) {
+    return [&store,operation = std::move(operation)](const http_request& req, body_reader& in,
                                               response_writer& out) -> promise<void> {
         context ctx(req);
         http_error failure{};
         try {
-            ctx.authenticate();
+            if (req.method!="OPTIONS") ctx.authenticate();
+            if (co_await handle_control(store,ctx,in,out)) co_return;
             co_await operation(ctx, in, out);
             co_return;
         } catch (const http_error& error) {
             failure = error;
         }
         auto message=failure.code;
+        if (failure.code=="InvalidCorsRequest") message="A required CORS header is not present.";
+        if (failure.code=="CorsPreflightFailure") message="CORS not enabled or no matching rule found for this request.";
         if (failure.code=="ConditionNotMet") message="The condition specified using HTTP conditional header(s) is not met.";
         if (failure.code=="BlobIsSealed") message="The specified blob is sealed, and its contents can't be modified unless the blob is re-created after a delete.";
         if (failure.code=="InvalidResourceName") message="The specified resource name contains invalid characters.";

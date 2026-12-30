@@ -64,8 +64,17 @@ struct context {
     void authenticate() const;
 };
 
+/// Serve service properties and CORS requests.
+/// @param store Service-local storage.
+/// @param ctx Request and response fields.
+/// @param in Request body.
+/// @param out Response stream.
+/// @return True if a response was sent.
+promise<bool> handle_control(storage& store,context& ctx,body_reader& in,response_writer& out);
+
 /// Run an operation with Azure error serialization and authentication.
+/// @param store Service-local storage.
 /// @param operation Service function receiving authenticated context and streams.
 /// @return Handler for the HTTP listener.
-handler azure_service(std::function<promise<void>(const context&, body_reader&, response_writer&)> operation);
+handler azure_service(storage& store,std::function<promise<void>(const context&, body_reader&, response_writer&)> operation);
 } // namespace fasrite

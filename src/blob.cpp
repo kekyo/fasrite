@@ -2,6 +2,7 @@
 #include "azure.h"
 #include "lease.h"
 #include "tags.h"
+#include "multipart.h"
 #include <algorithm>
 #include <charconv>
 #include <openssl/evp.h>
@@ -174,7 +175,7 @@ static string list(const storage& store, const context& ctx, const string& conta
         if (marker.starts_with("f:")) continue;
         if (!limit) { next = last; break; }
         --limit;
-        last = "f:"+base64(cursor);
+        last = containers ? name : "f:"+base64(cursor);
         if (pos != string::npos) {
             result += "<BlobPrefix><Name>"+xml(name)+"</Name></BlobPrefix>";
             continue;
@@ -496,13 +497,46 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
     if (writing) co_await upload(store,req,in,payload);
     else control=co_await read_text(in);
 
+    if (comp=="batch" && req.method=="POST") {
+        if (req.get("content-type").empty()) throw http_error{400,"MissingRequiredHeader"};
+        std::vector<part> requests;
+        string boundary="batchresponse_"+identifier();
+        string response;
+        auto invalid=[&](const string& id,const string& error) {
+            return response_part(boundary,id,400,ctx.common+"x-ms-error-code: "+error+"\r\nContent-Type: application/xml\r\n",
+                "<Error><Code>"+error+"</Code><Message>"+error+"</Message></Error>");
+        };
+        try { requests=parse_batch(req,control); }
+        catch (const http_error& error) { response=invalid("0",error.code); }
+        auto operation=blob_service(store,versioning);
+        for (const auto& sub:requests) {
+            const auto& part=sub.request;
+            auto uri=context(part);
+            if ((part.method!="DELETE" && !(part.method=="PUT" && get(uri.query,"comp")=="tier")) ||
+                uri.path.find('/')==string::npos || !sub.body.empty()) throw http_error{400,"InvalidInput"};
+        }
+        for (const auto& sub:requests) {
+            if (!container.empty() && !context(sub.request).path.starts_with(container+"/")) {
+                response+=invalid(sub.id,"InvalidInput");
+                continue;
+            }
+            int code=0;
+            string head,body;
+            body_reader empty{[]()->promise<string_view>{co_return string_view{};}};
+            response_writer capture{
+                [&](int status,uint64_t,string_view headers)->promise<void>{code=status;head=headers;co_return;},
+                [&](string_view bytes)->promise<void>{body+=bytes;co_return;}
+            };
+            co_await operation(sub.request,empty,capture);
+            response+=response_part(boundary,sub.id,code,head,body);
+        }
+        response+="--"+boundary+"--\r\n";
+        co_await out.reply(202,response,ctx.common+"Content-Type: multipart/mixed; boundary="+boundary+"\r\n");
+        co_return;
+    }
     if (comp=="list" && read) {
         if (directory && !store.rows.contains(container_key)) throw http_error{404,"ContainerNotFound"};
         co_await out.reply(200,list(store,ctx,directory?container:string{}),ctx.common+"Content-Type: application/xml\r\n");
-        co_return;
-    }
-    if (read && comp=="properties" && !directory && ctx.path.empty()) {
-        co_await out.reply(200,"<StorageServiceProperties><Cors/></StorageServiceProperties>",ctx.common+"Content-Type: application/xml\r\n");
         co_return;
     }
     if (read) {
@@ -774,7 +808,7 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
 }
 
 handler blob_service(storage& store,bool versioning) {
-    return azure_service([&store,versioning](const context& ctx, body_reader& in, response_writer& out) {
+    return azure_service(store,[&store,versioning](const context& ctx, body_reader& in, response_writer& out) {
         return serve_blob(store,versioning,ctx,in,out);
     });
 }
