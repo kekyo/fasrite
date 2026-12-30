@@ -16,6 +16,19 @@ import { isAbsolute, resolve } from 'node:path';
  * @returns Child with its startup stream.
  */
 export const launchServer = (args: string[], accounts?: string) => {
+  if (
+    !args.some(
+      (x) =>
+        x === '-l' ||
+        x === '--location' ||
+        x.startsWith('--location=') ||
+        x === '--inMemoryPersistence' ||
+        x === '--accountStorePath'
+    )
+  )
+    args = [...args, '--inMemoryPersistence'];
+  if (!args.some((x) => ['-s', '--silent', '--accessLog'].includes(x)))
+    args = [...args, '--silent'];
   const wine = process.env.FASRITE_WINE === '1';
   const command = wine
     ? 'wine'

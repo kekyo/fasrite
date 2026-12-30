@@ -430,6 +430,8 @@ if (nativeSuite === 'linuxbinary' || nativeSuite === 'exe') {
     const flags = args.flatMap((arg) => arg.split(' '));
     if (process.env.FASRITE_MODE === 'file')
       flags.push('--location', 'workspace');
+    else flags.push('--inMemoryPersistence');
+    flags.push('--silent');
     const child = spawn(
       windows ? 'wine' : binary,
       windows ? [binary, ...flags] : flags,

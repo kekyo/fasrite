@@ -35,7 +35,13 @@ test('CLI version flags report the native program and exit', () => {
     ).toMatch(/^fasrite .*3\.38\.0/);
 });
 test('access log reports the actual response without a SAS signature', async () => {
-  const child = spawn(executable, [...args, '--port', '0', '--accessLog']);
+  const child = spawn(executable, [
+    ...args,
+    '--port',
+    '0',
+    '--accessLog',
+    '--inMemoryPersistence',
+  ]);
   traceChild(child);
   const stopped = once(child, 'exit');
   try {

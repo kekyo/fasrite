@@ -42,7 +42,18 @@ const run = async (
     : [];
   const child = spawn(
     command,
-    [...options, ...args, ...(exercise ? ['--port', '0'] : [])],
+    [
+      ...options,
+      ...args,
+      ...(exercise
+        ? [
+            '--silent',
+            ...(!args.includes('--location') ? ['--inMemoryPersistence'] : []),
+            '--port',
+            '0',
+          ]
+        : []),
+    ],
     {
       stdio: ['pipe', 'pipe', 'inherit'],
       env: { ...process.env, ...env, FASRITE_STOP_ON_EOF: '1' },

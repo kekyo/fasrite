@@ -63,7 +63,7 @@ for (const phase of ['before', 'during'])
       const root = await mkdtemp('build/disconnect-');
       const child = spawn(
         testPath('fasrite-test'),
-        ['--location', root, '--buffers', '8', '--port', '0'],
+        ['--location', root, '--buffers', '8', '--silent', '--port', '0'],
         {
           env: { ...process.env, FASRITE_TRACE_STREAM: phase },
           stdio: ['pipe', 'pipe', 'inherit'],

@@ -1,0 +1,154 @@
+/* fasrite - Faster native Azurite implementation
+ * Copyright (c) Kouji Matsui. (@kekyo@mi.kekyo.net)
+ * Under MIT.
+ * https://github.com/kekyo/fasrite/
+ */
+
+#include "cli.h"
+#include "azure.h"
+#include "metrics.h"
+#include <charconv>
+#include <iostream>
+
+namespace fasrite {
+static void usage() {
+    std::cout<<R"(Usage: fasrite [options]
+Azurite 3.38.0 compatible options
+  -h, --help, help                 Show this help
+  -v, --version, version           Show the compatibility target
+  -l, --location DIR               Persistent workspace
+      --inMemoryPersistence        Volatile data, incompatible with --location
+  -s, --silent                     Suppress access logs
+      --blobPort N                 Blob port (10000), 0 assigns a free port
+      --queuePort N                Queue port (10001)
+      --tablePort N                Table port (10002)
+      --accountConfigFilePath LIST [ACCOUNT:]FILE entries, separated by commas
+      --accountConfigAsJson LIST   [ACCOUNT:]JSON instead of config files
+      --disableTelemetry           Accepted for compatibility
+      --skipApiVersionCheck        Accept newer API versions
+      --cert PEM --key PEM         Serve HTTPS
+      --oauth basic                Enable basic OAuth checks over HTTPS
+
+fasrite extensions
+      --service all|blob|queue|table  Select services (default all)
+      --port N                     Single listener (Blob by default) or base
+                                   port with --service all, excludes service ports
+      --accountStorePath FILE      Override account state in file mode
+      --accessLog                  Enable access logs, excludes --silent
+      --versioning                 Enable Blob versions without account config
+      --buffers 1|2|4|8            Transfer buffer count (2)
+      --durability strict|group    Journal synchronization policy (strict)
+      --metrics                    Expose diagnostics
+      --echo                       Run the HTTP benchmark listener
+)";
+#ifndef _WIN32
+    std::cout<<"      --hash-workers 0|1|2|4|8     Linux hash workers (0)\n";
+#endif
+}
+
+static unsigned number(string_view option,string_view text,unsigned max) {
+    unsigned n{};
+    auto end=text.data()+text.size();
+    auto parsed=std::from_chars(text.data(),end,n);
+    if (parsed.ec!=std::errc{} || parsed.ptr!=end || n>max)
+        throw std::invalid_argument("Invalid number for "+string(option));
+    return n;
+}
+
+bool command_line::parse(int argc,char** argv) {
+    const string names[]={"blob","queue","table"};
+    bool configured[3]{};
+    for (int i=1;i<argc;++i) {
+        const string_view arg=argv[i];
+        const auto equal=arg.find('=');
+        auto option=arg.substr(0,equal);
+        if (option=="-h" || option=="help") option="--help";
+        if (option=="-v" || option=="version") option="--version";
+        if (option=="-s") option="--silent";
+        if (option=="-l") option="--location";
+        bool consumed=false;
+        auto value=[&]() {
+            consumed=true;
+            string_view text;
+            if (equal!=arg.npos) text=arg.substr(equal+1);
+            else if (i+1<argc && !string_view(argv[i+1]).starts_with('-')) text=argv[++i];
+            if (text.empty()) throw std::invalid_argument("Missing value for "+string(option));
+            return text;
+        };
+        bool matched=false;
+        for (size_t j=0;j<3;++j) {
+            const auto prefix="--"+names[j];
+            if (option==prefix+"Port") {
+                ports[j]=number(option,value(),65535);
+                per_service=true;
+            } else continue;
+            configured[j]=matched=true;
+            break;
+        }
+        if (matched) continue;
+        if (option=="--help" && equal==arg.npos) {
+            usage();
+            return false;
+        } else if (option=="--version" && equal==arg.npos) {
+            std::cout<<"fasrite (Azurite 3.38.0 compatibility target)"<<std::endl;
+            return false;
+        } else if (option=="--accessLog") options.access_log=true;
+        else if (option=="--silent") silent=true;
+        else if (option=="--inMemoryPersistence") memory=true;
+        else if (option=="--disableTelemetry") { /* No telemetry is sent. */ }
+        else if (option=="--echo") benchmark=true;
+        else if (option=="--metrics") metrics::enabled=true;
+#ifndef _WIN32
+        else if (option=="--hash-workers") {
+            hash_workers=number(option,value(),8);
+            if (hash_workers && (hash_workers&(hash_workers-1))) throw std::invalid_argument("Invalid --hash-workers count");
+        }
+#endif
+        else if (option=="--buffers") {
+            buffers=number(option,value(),8);
+            if (!buffers || (buffers&(buffers-1))) throw std::invalid_argument("Invalid --buffers count");
+        } else if (option=="--durability") {
+            const auto policy=value();
+            if (policy!="strict" && policy!="group") throw std::invalid_argument("Invalid --durability policy");
+            grouped=policy=="group";
+        } else if (option=="--versioning") versioning=true;
+        else if (option=="--accountConfigFilePath") config=value();
+        else if (option=="--accountStorePath") account_path=value();
+        else if (option=="--debug") debug=true;
+        else if (option=="--accountConfigAsJson") documents=value();
+        else if (option=="--skipApiVersionCheck") skip_check=true;
+        else if (option=="--service") service=value();
+        else if (option=="--cert") options.cert=value();
+        else if (option=="--key") options.key=value();
+        else if (option=="--oauth") options.oauth=startup_oauth(value());
+        else if (option=="--location") location=value();
+        else if (option=="--port") {
+            specified_port=true;
+            port=number(option,value(),65535);
+        } else throw std::invalid_argument(option.starts_with("--") ?
+            "Unknown option "+string(option) : "Unexpected argument, see --help");
+        if (!consumed && equal!=arg.npos) throw std::invalid_argument("Unexpected value for "+string(option));
+    }
+    if (per_service && specified_port) throw std::invalid_argument("--port conflicts with service ports");
+    if (service.empty()) service=specified_port || benchmark?"blob":"all";
+    if (service!="all" && service!="blob" && service!="queue" && service!="table")
+        throw std::invalid_argument("Invalid --service name");
+    for (size_t i=0;i<3;++i)
+        if (configured[i] && service!="all" && service!=names[i])
+            throw std::invalid_argument("--"+names[i]+" options conflict with --service");
+    if (service=="all" && port>65533) throw std::invalid_argument("Insufficient --port range");
+    if (benchmark && service!="blob") throw std::invalid_argument("--echo requires a single Blob listener");
+    if (versioning && (!config.empty() || !documents.empty()))
+        throw std::invalid_argument("--versioning conflicts with account configuration");
+    if (!config.empty() && !documents.empty())
+        throw std::invalid_argument("--accountConfigFilePath conflicts with --accountConfigAsJson");
+    if (memory && (!location.empty() || !account_path.empty()))
+        throw std::invalid_argument("--inMemoryPersistence conflicts with --location or --accountStorePath");
+    if (silent && options.access_log) throw std::invalid_argument("--silent conflicts with --accessLog");
+    if (options.cert.empty()!=options.key.empty() || (options.oauth && options.cert.empty()))
+        throw std::invalid_argument("TLS requires --cert and --key. Basic OAuth requires TLS.");
+    const auto* env=std::getenv("AZURITE_SKIP_API_VERSION_CHECK");
+    skip_check=skip_version_check(skip_check,env?env:"");
+    return true;
+}
+} // namespace fasrite

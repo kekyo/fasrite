@@ -107,7 +107,7 @@ for (const point of ['append-written', 'append-synced', 'append-committed'])
         await s.stop();
         const child = spawn(
           testPath('fasrite-test'),
-          [...args, '--port', '0'],
+          [...args, '--silent', '--port', '0'],
           {
             env: { ...process.env, FASRITE_CUT_AT: point },
             stdio: ['ignore', 'pipe', 'inherit'],
@@ -175,7 +175,7 @@ for (const point of ['switch', 'snapshot-ready', 'published', 'retired'])
         }
         const child = spawn(
           testPath('fasrite-test'),
-          [...args, '--port', '0'],
+          [...args, '--silent', '--port', '0'],
           {
             env: { ...process.env, FASRITE_CUT_AT: point },
             stdio: ['ignore', 'pipe', 'inherit'],

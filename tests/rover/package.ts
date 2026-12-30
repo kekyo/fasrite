@@ -55,6 +55,7 @@ for (const name of ['fasrite', 'fasrite-test', 'native-driver', 'checksum']) {
 const files = [
   'package.json',
   'tests/paths.ts',
+  'tests/cli.ts',
   'tests/server.ts',
   'tests/rover/verify.ts',
   'tests/compatibility/runner/windows.ts',
