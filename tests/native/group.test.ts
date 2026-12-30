@@ -39,6 +39,17 @@ for (const policy of ['strict', 'group']) {
           )
         );
         const stats = await counters();
+        expect(stats.groups.length).toBe(stats.journalSync.calls);
+        let total = 0;
+        for (const group of stats.groups) {
+          expect(group.waiting).toBeGreaterThanOrEqual(group.updates);
+          expect(group.reasons.length).toBeGreaterThan(0);
+          expect(group.bytes).toBeGreaterThan(0);
+          expect(group.buildNs).toBeGreaterThan(0);
+          total += group.updates;
+        }
+        expect(total).toBe(items.length);
+        expect((await counters()).groups).toEqual([]);
         expect(stats.transactions.calls).toBe(items.length);
         expect(stats.commitBuild.calls).toBe(stats.journalSync.calls);
         expect(stats.commitBuild.bytes).toBe(stats.metadataWrite.bytes);

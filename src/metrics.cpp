@@ -2,6 +2,33 @@
 #include <utility>
 
 namespace fasrite::metrics {
+static std::string groups,idles;
+static counter dropped;
+
+static void record(std::string& events,const std::string& event) {
+    // A long-lived server may have no sampler attached.
+    if (events.size()>=(4U<<20)) { ++dropped.calls; return; }
+    if (!events.empty()) events+=',';
+    events+=event;
+}
+
+void group(size_t queued,size_t updates,size_t bytes,uint64_t ns,bool empty,bool count,bool volume,bool deadline) {
+    std::string reasons;
+    for (auto [hit,name]:{std::pair{empty,"empty"},{count,"count"},{volume,"bytes"},{deadline,"time"}}) {
+        if (!hit) continue;
+        if (!reasons.empty()) reasons+=',';
+        reasons+='"';
+        reasons+=name;
+        reasons+='"';
+    }
+    record(groups,"{\"waiting\":"+std::to_string(queued)+",\"updates\":"+std::to_string(updates)+
+        ",\"bytes\":"+std::to_string(bytes)+",\"buildNs\":"+std::to_string(ns)+",\"reasons\":["+reasons+"]}");
+}
+
+void idle(uint64_t id,uint64_t ms) {
+    record(idles,"{\"connection\":"+std::to_string(id)+",\"idleMs\":"+std::to_string(ms)+"}");
+}
+
 std::string sample() {
     std::string result="{";
     auto emit=[&](const char* name,counter& current) {
@@ -37,6 +64,10 @@ std::string sample() {
     emit("checkpointSync",snapshot_sync);
     emit("checkpointPublish",snapshot_publish);
     emit("checkpoint",snapshot);
-    return result+"}";
+    emit("droppedEvents",dropped);
+    result+=",\"groups\":["+groups+"],\"idleTimeouts\":["+idles+"]}";
+    groups.clear();
+    idles.clear();
+    return result;
 }
 } // namespace fasrite::metrics

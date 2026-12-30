@@ -97,6 +97,7 @@ struct activity {
     socket_id fd;
     std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
     bool idle = false;
+    uint64_t id=0;
 };
 
 // Shutdown wakes the outstanding recv/send. The coroutine still owns its buffer
@@ -111,6 +112,7 @@ static promise<void> watch(std::weak_ptr<activity> weak) {
             std::chrono::steady_clock::now() - active->last).count();
         const int timeout=active->idle?5000:60000;
         if (elapsed >= timeout) {
+            if (metrics::enabled && active->idle) metrics::idle(active->id,elapsed);
 #ifdef _WIN32
             ::shutdown(active->fd, SD_BOTH);
 #else
@@ -435,6 +437,7 @@ class connection {
         string head = "HTTP/1.1 " + std::to_string(status) + " " + reason(status) + "\r\n";
         if (status != 204 && status != 304) head += "Content-Length: " + std::to_string(size) + "\r\n";
         head += fields;
+        if (metrics::enabled) head+="X-Fasrite-Connection: "+std::to_string(active->id)+"\r\n";
         head += keep ? "Connection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\n" : "Connection: close\r\n\r\n";
         co_await send(head);
     }
@@ -482,6 +485,8 @@ class connection {
 
     connection(io_engine& queue, socket_id fd, SSL_CTX* context, bool basic)
         : io(queue), socket(fd), oauth(basic), active(std::make_shared<activity>(activity{fd})) {
+        static uint64_t next_id=0;
+        if (metrics::enabled) active->id=++next_id;
         if (context) {
             tls.reset(SSL_new(context));
             if (!tls) throw std::runtime_error("TLS initialization failed");

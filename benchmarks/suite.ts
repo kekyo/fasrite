@@ -100,7 +100,11 @@ export const compare = async (
       const probe = await scenario(server.port, async (op, bytes, work) => {
         let before: Awaited<ReturnType<typeof sample>> | undefined;
         const result = await measure(name + ' ' + op, bytes, work, async () => {
-          if (metrics) await counters();
+          if (metrics) {
+            const warmupCounters = await counters();
+            if (process.env.TRACE_HTTP === '1')
+              console.log(JSON.stringify({ op, warmupCounters }));
+          }
           before = await sample(pid);
         });
         const after = await sample(pid);
@@ -159,7 +163,12 @@ export const compare = async (
   const native = await run('fasrite');
   for (const [i, r] of native.entries()) {
     const baseline = reference[i];
-    if (!r.errors && !baseline.errors)
+    if (
+      !r.errors &&
+      !baseline.errors &&
+      !r.warmupErrors &&
+      !baseline.warmupErrors
+    )
       console.log(
         JSON.stringify({
           operation: r.label,

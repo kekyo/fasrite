@@ -16,6 +16,21 @@ inline counter hash, upload, md5, crc, copy, allocations, receive, transmit, gat
 
 inline counter snapshot_start, snapshot_encode, snapshot_crc, snapshot_write, snapshot_sync, snapshot_publish;
 
+/// Record a bounded trace of commit preparation, including simultaneous limits.
+/// @param queued Requests queued at entry.
+/// @param updates Number of transactions persisted.
+/// @param bytes Framed journal bytes.
+/// @param ns Time to stage and undo changes, before sync.
+/// @param empty Whether all pending requests were taken.
+/// @param count Whether the request limit was reached.
+/// @param volume Whether the byte limit was reached.
+/// @param deadline Whether the time budget was exhausted.
+void group(size_t queued,size_t updates,size_t bytes,uint64_t ns,bool empty,bool count,bool volume,bool deadline);
+/// Associate a keep-alive timeout with a profiled HTTP response.
+/// @param id Server connection number.
+/// @param ms Elapsed idle time in milliseconds.
+void idle(uint64_t id,uint64_t ms);
+
 /// Measures elapsed time, including suspension. Never sum overlapping intervals.
 class timer {
     using clock = std::chrono::steady_clock;

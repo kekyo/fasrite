@@ -850,7 +850,10 @@ promise<void> storage::drain() {
             std::vector<changes> updates;
             std::vector<allocation*> dirty;
             string log;
-            const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(1);
+            const auto queued=waiting.size();
+            const auto start=std::chrono::steady_clock::now();
+            const auto deadline=start+std::chrono::milliseconds(1);
+            bool expired=false;
             do {
                 auto* tx=waiting.front();
                 group.push_back(tx);
@@ -882,12 +885,15 @@ promise<void> storage::drain() {
                 }
                 updates.push_back(std::move(batch));
                 if (limit>1) exchange_rows(*this,updates.back());
-            } while (!waiting.empty() && group.size()<limit && log.size()<(1U<<20) &&
-                     std::chrono::steady_clock::now()<deadline);
+            } while ((expired=std::chrono::steady_clock::now()>=deadline), !expired &&
+                     !waiting.empty() && group.size()<limit && log.size()<(1U<<20));
 
             if (limit>1) for (auto it=updates.rbegin();it!=updates.rend();++it) exchange_rows(*this,*it);
             if (disk && !updates.empty()) {
                 build.finish(log.size());
+                if (metrics::enabled) metrics::group(queued,updates.size(),log.size(),
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count(),
+                    waiting.empty(),group.size()>=limit,log.size()>=(1U<<20),expired);
                 // Each batch pins even intermediate payloads until sync. Only
                 // these allocations can be marked clean after this fsync.
                 if (!dirty.empty()) {

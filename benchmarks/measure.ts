@@ -1,5 +1,7 @@
 import { performance } from 'node:perf_hooks';
 
+import { connections } from './connections.ts';
+
 const warmup = 3;
 /** Compute how many distinct inputs are consumed by a benchmark run.
  * @returns Total number of warm-up and measured operations.
@@ -27,8 +29,40 @@ export const measure = async (
   if (![concurrency, count].every((n) => Number.isSafeInteger(n) && n > 0))
     throw new Error('Invalid sample size');
   const clients = Array.from({ length: concurrency }, (_, i) => i);
-  for (let i = 0; i < warmup; ++i) await Promise.all(clients.map(run));
-  await ready?.();
+  const mode = process.env.WARMUP ?? 'barrier';
+  if (!['barrier', 'independent', 'reconnect'].includes(mode))
+    throw Error('Invalid WARMUP');
+  const trace =
+    process.env.TRACE_HTTP === '1' || mode === 'reconnect'
+      ? connections()
+      : undefined;
+  let warmupErrors = 0;
+  const warm = async (id: number) => {
+    try {
+      await (trace ? trace.run('warmup', id, run) : run(id));
+    } catch (error) {
+      if (!warmupErrors++) console.error(error);
+    }
+  };
+  try {
+    if (mode === 'independent') {
+      await Promise.all(
+        clients.map(async (id) => {
+          for (let i = 0; i < warmup; ++i) await warm(id);
+        })
+      );
+    } else {
+      for (let i = 0; i < warmup; ++i) {
+        await Promise.all(clients.map(warm));
+        if (mode === 'reconnect') trace!.disconnect();
+      }
+    }
+    await ready?.();
+  } catch (error) {
+    trace?.finish();
+    throw error;
+  }
+  const measurementStartMs = trace?.time();
   const latencies: number[] = [];
   let errors = 0;
   const start = performance.now();
@@ -37,7 +71,7 @@ export const measure = async (
       for (let n = id; n < count; n += concurrency) {
         const t = performance.now();
         try {
-          await run(id);
+          await (trace ? trace.run('measurement', id, run) : run(id));
           latencies.push(performance.now() - t);
         } catch (error) {
           if (!errors++) console.error(error);
@@ -55,6 +89,9 @@ export const measure = async (
     concurrency,
     count,
     bytes,
+    warmup: mode,
+    warmupErrors,
+    measurementStartMs,
     errors,
     errorRate: errors / count,
     rps,
@@ -64,6 +101,7 @@ export const measure = async (
     p99ms: percentile(0.99),
   };
   console.log(JSON.stringify(result));
-  if (errors) process.exitCode = 1;
+  if (trace) console.log(JSON.stringify({ label, transport: trace.finish() }));
+  if (errors || warmupErrors) process.exitCode = 1;
   return result;
 };
