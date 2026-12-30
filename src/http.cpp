@@ -46,6 +46,7 @@ promise<void> response_writer::reply(int status, string_view body, string_view f
     }
     co_await begin(status, body.size(), fields);
     if (!body.empty()) co_await write(body);
+    co_return;
 }
 
 static const char* reason(int status) {
@@ -352,6 +353,7 @@ class connection {
             }
         }
         if (!sampling) batch.finish(total);
+        co_return;
     }
 #endif
 
@@ -399,6 +401,7 @@ class connection {
                 throw std::runtime_error("TLS input failed");
         } else if (error!=SSL_ERROR_NONE && error!=SSL_ERROR_WANT_WRITE)
             throw std::system_error(ECONNRESET,std::generic_category());
+        co_return;
     }
 
     promise<void> receive() {
@@ -659,6 +662,7 @@ public:
                 // The peer may have closed while the error was being sent.
             }
         }
+        co_return;
     }
 };
 

@@ -159,6 +159,7 @@ static promise<void> probe(cardio::io_uring& io,bool async,char mode,bool partia
         <<" ranges="<<ranges<<" source="<<digest(original)<<" received="<<digest(received)<<std::endl;
     if (unexpected || (changed && mode!='B' && mode!='C'))
         throw std::runtime_error("Unexpected transfer corruption");
+    co_return;
 }
 
 int main() {

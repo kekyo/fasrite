@@ -129,6 +129,7 @@ public:
             metrics::crc.merge(local.crc);
         }
         if (failure) std::rethrow_exception(failure);
+        co_return;
     }
     std::pair<string,string> finish(const expected_checksums& expected) {
         auto hash=std::move(verified_md5);
@@ -627,6 +628,7 @@ static promise<void> download(storage& store, const context& ctx, const record& 
     }
     co_await out.begin(status,row.size,headers);
     if (ctx.req.method=="GET") co_await store.send(row,out);
+    co_return;
 }
 
 bool blank(string_view value) {

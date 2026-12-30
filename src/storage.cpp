@@ -215,7 +215,7 @@ static void encode_update(string& payload,const string& key,record& row,const re
 }
 
 // A complemented length distinguishes an interrupted tail from a corrupt header.
-static string frame(uint64_t seq, string payload) {
+static string frame(uint64_t seq, string_view payload) {
     string result;
     number(result,payload.size());
     number(result,~uint64_t(payload.size()));
@@ -441,6 +441,8 @@ promise<string> storage::read_config(string path) {
 #endif
 }
 
+// Own the path components in the coroutine frame across suspended recovery.
+// cppcheck-suppress passedByValue
 promise<void> storage::restore(string root, string service) {
     if (root.empty()) co_return;
     directory = root + "/" + service + "/";
@@ -536,6 +538,7 @@ promise<void> storage::restore_deltas() {
         replay(bytes,true,true);
     }
     if (sequence!=last) throw std::runtime_error("Incomplete checkpoint chain");
+    co_return;
 }
 
 promise<void> storage::publish(const string& name) {
@@ -980,6 +983,7 @@ promise<void> storage::upload(record& row,body_reader& in,bool allow_inline,cons
         co_await drain_slots(slots);
         std::rethrow_exception(failure);
     }
+    co_return;
 }
 
 promise<void> storage::read_at(std::span<char> dest,uint64_t offset,const bool& cancel,
@@ -999,6 +1003,7 @@ promise<void> storage::read_at(std::span<char> dest,uint64_t offset,const bool& 
         dest=dest.subspan(n);
     }
     if (trace) trace->parts[part].ready=trace->now();
+    co_return;
 }
 
 #if defined(FASRITE_TEST) && !defined(_WIN32)
@@ -1010,6 +1015,7 @@ static promise<void> stream_event(io_engine& io,string_view event) {
         std::array<std::byte,1> ack{};
         if (!(co_await fs::read(io,STDIN_FILENO,ack))) throw std::runtime_error("Observer exited");
     }
+    co_return;
 }
 #endif
 
@@ -1105,6 +1111,7 @@ promise<void> storage::send(const record& row,response_writer& out) {
 #endif
     if (failure) std::rethrow_exception(failure);
     if (trace.count) trace.publish();
+    co_return;
 }
 
 // Pack the inline bytes in one write. Larger intervening appends stay in
@@ -1190,6 +1197,8 @@ promise<void> storage::transact(std::function<void(changes&)> prepare,const appe
     if (failed) throw std::runtime_error("Storage needs recovery");
     transaction tx{std::move(prepare),delta};
     auto completion=tx.done.get_promise();
+    // drain() removes the entry before completing the suspended coroutine.
+    // cppcheck-suppress danglingLifetime
     waiting.push_back(&tx);
     if (!running) {
         running=true;
@@ -1286,7 +1295,7 @@ promise<void> storage::drain() {
                             if (part.pin && part.pin->dirty) dirty.push_back(part.pin.get());
                         }
                     }
-                    log+=frame(++sequence,std::move(payload));
+                    log+=frame(++sequence,payload);
                 }
                 updates.push_back(std::move(batch));
                 if (limit>1) exchange_rows(*this,updates.back());

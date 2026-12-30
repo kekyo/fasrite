@@ -10,6 +10,38 @@ OBJECTS = $(patsubst src/%.cpp,build/%.o,$(wildcard src/*.cpp)) $(addprefix buil
 .PHONY: all test clean bench-http
 all: build/fasrite
 
+CPPCHECK ?= cppcheck
+CHECK_FLAGS = --quiet -j4 --std=c++20 --enable=warning,performance,portability --inline-suppr \
+    --error-exitcode=1 -Isrc -D__GNUC__=1 -D__x86_64__=1
+CHECK_NATIVE = --platform=unix64 -DCARDIO_WITH_LINUX_IO_URING=1
+CHECK_WINDOWS = --platform=win64 -D_WIN32=1 -D_WIN64=1 $(filter -D%,$(WIN_CPPFLAGS))
+
+# Keep Cppcheck's per-file cache separate for each preprocessing environment.
+define analyze
+	@command -v $(CPPCHECK) >/dev/null || { echo "Install cppcheck to build fasrite." >&2; exit 1; }
+	@mkdir -p build/check/$@
+	$(CPPCHECK) $(CHECK_FLAGS) $(1) --cppcheck-build-dir=build/check/$@ $(2)
+endef
+
+.PHONY: cppcheck check-linux check-storage check-drivers check-windows check-win-storage
+cppcheck: check-linux check-storage check-drivers
+check-linux:
+	$(call analyze,$(CHECK_NATIVE),$(wildcard src/*.cpp))
+check-storage:
+	$(call analyze,$(CHECK_NATIVE) -DFASRITE_TEST,src/storage.cpp)
+check-drivers:
+	$(call analyze,$(CHECK_NATIVE),$(wildcard benchmarks/*.cpp tests/compatibility/adapter/*.cpp))
+check-windows:
+	$(call analyze,$(CHECK_WINDOWS),$(wildcard src/*.cpp) tests/compatibility/adapter/native.cpp)
+check-win-storage:
+	$(call analyze,$(CHECK_WINDOWS) -DFASRITE_TEST,src/storage.cpp)
+
+build/fasrite build/fasrite-test build/native-driver build/batch-driver: | check-linux
+build/fasrite-test: | check-storage
+build/native-driver build/batch-driver build/checksum build/get build/extents-bench build/sync-bench build/splice-bench: | check-drivers
+build/windows/fasrite.exe build/windows/fasrite-test.exe build/windows/native-driver.exe: | check-windows
+build/windows/fasrite-test.exe: | check-win-storage
+
 build/fasrite: $(OBJECTS)
 	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
@@ -54,6 +86,7 @@ bench-idle: build/fasrite
 	node benchmarks/idle.ts
 
 clean:
+	$(RM) -r build/check
 	$(RM) build/extents-bench build/sync-bench build/splice-bench
 	$(RM) build/get $(OBJECTS) $(OBJECTS:.o=.d) build/fasrite build/batch-driver build/native-driver build/checksum build/fasrite-test build/storage-test.o build/storage-test.d $(WIN_OBJECTS) $(WIN_OBJECTS:.o=.d) build/windows/fasrite.exe build/windows/storage-test.o build/windows/storage-test.d build/windows/fasrite-test.exe build/windows/native-driver.exe
 
