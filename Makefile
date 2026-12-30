@@ -236,10 +236,16 @@ test-wine: export WINEPREFIX = $(CURDIR)/build/wine
 test-wine: export WINEDEBUG = -all
 test-wine: windows-runtime node_modules/.package-lock.json deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	npm run check
+	# Wine 9 starts services in system32 before it finishes creating a new prefix.
+	mkdir -p "$$WINEPREFIX/drive_c/windows/system32"
 	# Keep Wine running between short CLI tests. Exit 2 means it is already running.
-	mkdir -p "$$WINEPREFIX"
-	wineserver -p60 || test $$? -eq 2
-	wineboot --init
+	@set -e; \
+	if wineserver -p60; then \
+		trap 'wineserver -k && wineserver -w' EXIT; \
+	else \
+		test $$? -eq 2; \
+	fi; \
+	wineboot --init; \
 	FASRITE_WINE=1 npm test
 .PHONY: bench-queue bench-table
 bench-queue bench-table: $(OUT)/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
