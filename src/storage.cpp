@@ -552,7 +552,7 @@ promise<void> storage::append(record& row, string_view bytes,const bool* cancel)
             if (!n) throw std::runtime_error("Short extent write");
 #else
             auto n = co_await io.submit<size_t>([this,bytes,pos,length](io_uring_sqe* sqe) {
-                io_uring_prep_write(sqe, data, bytes.data(), std::min<uint64_t>(65536,length), pos);
+                io_uring_prep_write(sqe, data, bytes.data(), std::min<uint64_t>(128*1024,length), pos);
             }, transferred);
 #endif
             elapsed.finish(n);

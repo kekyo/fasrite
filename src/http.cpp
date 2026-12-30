@@ -146,7 +146,8 @@ class connection {
     bool oauth;
     bool sampling=false;
     std::shared_ptr<activity> active;
-    static constexpr size_t capacity=65536;
+    static constexpr size_t header_limit=65536;
+    size_t capacity=header_limit;
     string buffer=string(capacity,'\0');
     string_view decoded;
     // Large memory uploads retain whole pages. Fill successive unused ranges
@@ -365,6 +366,13 @@ class connection {
     }
 
     promise<void> receive() {
+#ifndef _WIN32
+        // Pay for a larger receive window only on sustained plain uploads.
+        if (!tls && headers_done && capacity==header_limit && (retaining || offset==capacity)) {
+            capacity=128*1024;
+        }
+#endif
+        if (!retaining && buffer.size()!=capacity) buffer.resize(capacity);
         if (retaining) {
             if (!page || cursor+offset+capacity>page->size()) {
                 if (metrics::enabled) ++metrics::allocations.calls;
@@ -476,7 +484,7 @@ class connection {
                 if (!available) co_await receive();
                 active->idle=false;
                 bytes += parse();
-                if (bytes > 65536) throw http_error{431, "RequestHeaderTooLarge"};
+                if (bytes > header_limit) throw http_error{431, "RequestHeaderTooLarge"};
             }
             if (llhttp_get_upgrade(&parser)) throw http_error{400, "UnsupportedUpgrade"};
             if (auto field = req.get("expect"); !field.empty()) {
