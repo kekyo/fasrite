@@ -12,7 +12,7 @@ fasrite は Azure Storage の Blob、Queue、Table を手元で試せる、開�
 fasrite -s -l ./data --blobPort 11000 --queuePort 11001 --tablePort 11002 --disableTelemetry
 ```
 
-終了時にデータを破棄する場合は、メモリ保存を選びます。次の例では Blob と Queue の本文を合わせて 64 MiB まで保持し、診断ログだけをファイルに追記します。上限を省略すると物理メモリの半分を使えます。Table の行と管理情報はこの上限に含まれません。
+終了時にデータを破棄する場合は、メモリ保存を選びます。次の例では Blob と Queue の本文を合わせて 64 MiB まで保持し、診断ログだけをファイルに追記します。既定の上限は物理メモリの半分です。Table の行と管理情報はこの上限に含まれません。
 
 ```sh
 fasrite --inMemoryPersistence --extentMemoryLimit 64 -d ./logs/debug.log --disableTelemetry
@@ -20,16 +20,18 @@ fasrite --inMemoryPersistence --extentMemoryLimit 64 -d ./logs/debug.log --disab
 
 ## Azurite から切り替えるとき
 
-- `fasrite --help` でオプションを確認できます。`--blobHost` などの待ち受け先には IPv4 アドレスか `localhost` を指定します。各サービスのポートに 0 を指定すると、起動時に実際のポートが表示されます。
+- `fasrite --help` でオプションを確認できます。`--blobHost`、`--queueHost`、`--tableHost` に指定できるのは IPv4 アドレスか `localhost` です。各サービスのポートに 0 を指定すると、起動時に実際のポートが表示されます。
 - `--silent` を指定しても起動通知、エラー、`--debug FILE` の記録は残ります。fasrite はテレメトリーを送信しません。
 - HTTPS には `--cert CERT.pem --key KEY.pem` または `--cert CERT.pfx --pwd PASSWORD` を指定します。パスワードはコマンド履歴やプロセス一覧に残ることがあります。`--oauth basic` には HTTPS が必要です。
 - `--loose` は一部の未対応の Blob ヘッダーと Append Blob 作成時の本文を許容します。`--disableProductStyleUrl` を指定するとアカウント名を URL のパスから読み取ります。
 - `--service queue --port 0` などは fasrite 固有の指定です。`--port` はサービス別のポートと併用できません。
 
-Linux では、サブモジュールを取得してから GCC、Make、pkg-config、Cppcheck、liburing、OpenSSL、libxml2 の開発パッケージを用意し、`make` で `build/fasrite` を作成します。実行には io_uring を使える環境が必要です。
+Linux ではサブモジュールを取得してから GCC、Make、pkg-config、Cppcheck、liburing、OpenSSL、libxml2 の開発パッケージを用意し、`make` で `build/fasrite` を作成します。実行には io_uring を使える環境が必要です。
 
 ## メモリの割り当てを選ぶ
 
-Linux では標準のメモリアロケーターを使います。多数の断片に分かれた Blob の取得と更新を繰り返す場合は、[jemalloc](https://jemalloc.net/) の開発パッケージを入れて `make ALLOCATOR=jemalloc` を実行すると、`build/jemalloc/fasrite` を試せます。接続を閉じた後もメモリ使用量が増える場合があります。`make ALLOCATOR=system` で作る標準版は `build/fasrite` です。
+Linux の既定はシステム標準のメモリアロケーターです。`make ALLOCATOR=system` で標準版の `build/fasrite` を作成できます。
+
+多数の断片に分かれた Blob の取得と更新を繰り返す場合は、[jemalloc](https://jemalloc.net/) の開発パッケージを入れて `make ALLOCATOR=jemalloc` を実行すると、`build/jemalloc/fasrite` を試せます。多数の接続を閉じた後のメモリ使用量は標準版より多くなる場合があります。
 
 [English](../../README.md) · [MIT ライセンス](../../LICENSE)
