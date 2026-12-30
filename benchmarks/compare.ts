@@ -44,6 +44,7 @@ const settings = Object.fromEntries(
     'METRICS',
     'BUFFERS',
     'DURABILITY',
+    'CHECKSUMS',
   ]
     .filter((k) => process.env[k] !== undefined)
     .map((k) => [k, process.env[k]])

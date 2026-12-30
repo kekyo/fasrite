@@ -14,10 +14,31 @@ test('benchmark counters isolate one upload between samples', async () => {
     ).getContainerClient('profile');
     await container.create();
     await sample();
-    await container.getBlockBlobClient('payload').upload('data', 4);
+    const blob = container.getBlockBlobClient('payload');
+    await blob.upload('data', 4);
     expect(await sample()).toMatchObject({
       md5: { bytes: 4 },
-      crc64: { bytes: 4 },
+      crc64: { bytes: 0 },
+    });
+    const url = await blob.generateSasUrl({
+      permissions: blobSdk.BlobSASPermissions.parse('w'),
+      expiresOn: new Date(Date.now() + 60000),
+    });
+    const put = (crc: string) =>
+      fetch(url, {
+        method: 'PUT',
+        body: '123456789',
+        headers: { 'x-ms-blob-type': 'BlockBlob', 'x-ms-content-crc64': crc },
+      });
+    expect((await put('AAAAAAAAAAA=')).status).toBe(400);
+    expect((await blob.downloadToBuffer()).toString()).toBe('data');
+    await sample();
+    const valid = await put('iJh5CoYUi64=');
+    expect(valid.status).toBe(201);
+    expect(valid.headers.has('x-ms-content-crc64')).toBe(false);
+    expect(await sample()).toMatchObject({
+      md5: { bytes: 9 },
+      crc64: { bytes: 9 },
     });
     expect(await sample()).toMatchObject({
       md5: { bytes: 0 },

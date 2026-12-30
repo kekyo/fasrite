@@ -122,3 +122,44 @@ test('Table query, typed values and failed change sets match the reference', asy
     return [failure, data];
   });
 });
+
+test('operation-specific transactional checksum headers match Azurite', async () => {
+  await compare('blob', async (port) => {
+    const container = blobSdk.BlobServiceClient.fromConnectionString(
+      connectionString(port),
+      { retryOptions: { maxTries: 1 } }
+    ).getContainerClient('digests');
+    await container.create();
+    const block = container.getBlockBlobClient('block');
+    const data = '123456789';
+    const md5 = Buffer.from('JfnnlDI7RTiF9RgfG2JNCw==', 'base64');
+    const checks = (reply: {
+      _response: { headers: { get(name: string): string | undefined } };
+    }) =>
+      ['content-md5', 'x-ms-content-crc64'].map((name) =>
+        reply._response.headers.get(name)
+      );
+    const append = container.getAppendBlobClient('append');
+    const page = container.getPageBlobClient('page');
+    await append.create();
+    await page.create(512);
+    return [
+      checks(await block.upload('', 0)),
+      checks(await block.upload(data, 9)),
+      checks(await block.getProperties()),
+      checks(await block.stageBlock('MQ==', data, 9)),
+      checks(
+        await block.stageBlock('Mg==', data, 9, {
+          transactionalContentMD5: md5,
+        })
+      ),
+      checks(await append.appendBlock(data, 9)),
+      checks(
+        await append.appendBlock(data, 9, { transactionalContentMD5: md5 })
+      ),
+      checks(await page.uploadPages(Buffer.alloc(512), 0, 512)),
+      checks(await page.clearPages(0, 512)),
+      (await block.downloadToBuffer()).toString(),
+    ];
+  });
+});
