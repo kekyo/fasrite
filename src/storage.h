@@ -4,6 +4,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 
 namespace fasrite {
 /// Metadata and query-string values indexed by name.
@@ -91,6 +92,9 @@ public:
     const registry* peers=nullptr; ///< Service-local accounts available for authorized copies.
     std::map<string, record, std::less<>> rows; ///< Ordered record index.
 
+
+    /// Current Blob keys grouped by tag name and value, in listing order.
+    std::map<std::pair<string,string>,std::set<string>> tag_keys;
 
     /// Limit logical in-memory payloads, including all categories in this store.
     /// @param bytes New ceiling in bytes.

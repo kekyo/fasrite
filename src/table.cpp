@@ -146,10 +146,7 @@ static table_reply query(const storage& store,const context& ctx,const string& n
     // Azurite accepts standalone boolean selectors before validating the tree.
     if (filter.constant && expression!="true" && expression!="false") throw http_error{400,"InvalidInput"};
     auto root=tables?string("t/"):"e/"+lower(name)+"/";
-    auto prefix=root;
-    if (!tables && filter.partition) prefix+=*filter.partition+"/";
-    auto start=prefix;
-    if (!tables && filter.partition && filter.first_row) start+=*filter.first_row;
+    auto start=root;
     if (tables) start+=lower(get(ctx.query,"nexttablename"));
     else if (ctx.query.contains("nextpartitionkey")) {
         auto next=root+ordinal(unbase64(ctx.query.at("nextpartitionkey")))+"/"+ordinal(unbase64(get(ctx.query,"nextrowkey")));
@@ -167,9 +164,35 @@ static table_reply query(const storage& store,const context& ctx,const string& n
     if (minimal(ctx)) result["odata.metadata"]=endpoint(ctx)+"$metadata#"+name;
     auto& array=result["value"];
     array=entity::array();
-    for (auto it=store.rows.lower_bound(start);it!=store.rows.end() && it->first.starts_with(prefix);++it) {
+    // Maintain one forward cursor even when OR branches overlap. For each
+    // partition jump directly to the next candidate or the next partition.
+    const auto& windows=filter.windows;
+    const bool unrestricted=tables || (windows.size()==1 && windows.front().first_partition.empty() &&
+        windows.front().end_partition=="G" && windows.front().first_row.empty() && windows.front().end_row=="G");
+    for (auto it=store.rows.lower_bound(start);it!=store.rows.end() && it->first.starts_with(root);) {
+        if (!unrestricted) {
+            auto key=string_view(it->first).substr(root.size());
+            auto pk=key.substr(0,key.find('/')+1);
+            auto rk=key.substr(pk.size());
+            string seek="G";
+            bool candidate=false;
+            for (const auto& w:windows) {
+                if (pk>=w.end_partition) continue;
+                if (pk<w.first_partition) seek=std::min(seek,w.first_partition);
+                else if (rk<w.first_row) seek=std::min(seek,string(pk)+w.first_row);
+                else if (rk>=w.end_row) seek=std::min(seek,string(pk)+"G");
+                else { candidate=true; break; }
+            }
+            if (!candidate) {
+                if (seek=="G") break;
+                it=store.rows.lower_bound(root+seek);
+                continue;
+            }
+        }
+        if (metrics::enabled) ++metrics::table_scan.calls;
         const auto& f=it->second.fields;
         const auto& data=it->second.decoded->data;
+        ++it;
         if (!filter.matches(data)) continue;
         if (array.size()==limit) {
             if (tables) reply.headers+="x-ms-continuation-NextTableName: "+property_string(data,"TableName")+"\r\n";

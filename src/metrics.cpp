@@ -56,6 +56,10 @@ std::string sample() {
     emit("lock",lock_wait);
     emit("dataSync",data_sync);
     emit("journalSync",journal_sync);
+    emit("blobScan",blob_scan);
+    emit("tableScan",table_scan);
+    emit("tagScan",tag_scan);
+    emit("tagIndex",tag_index);
     emit("tableParse",table_parse);
     emit("tableRows",table_rows);
     emit("transactions",transactions);

@@ -135,6 +135,19 @@ static bool compare(const value& a,const string& op,const value& b) {
     return order<0;
 }
 
+// Bound expansion of alternating AND/OR expressions. An unrestricted
+// window is always safe because the full expression is evaluated below.
+static std::vector<key_window> intersect(const std::vector<key_window>& a,const std::vector<key_window>& b) {
+    if (a.size()*b.size()>32) return {key_window{}};
+    std::vector<key_window> result;
+    for (auto& x:a) for (auto& y:b) {
+        key_window w{std::max(x.first_partition,y.first_partition),std::min(x.end_partition,y.end_partition),
+                     std::max(x.first_row,y.first_row),std::min(x.end_row,y.end_row)};
+        if (w.first_partition<w.end_partition && w.first_row<w.end_row) result.push_back(std::move(w));
+    }
+    return result;
+}
+
 struct filter_token {
     string_view kind;
     string text;
@@ -265,7 +278,7 @@ class filter_parser {
         if (eat("unary-operator")) {
             auto p=term();
             if (tree) *tree="(not "+*tree+")";
-            return {[test=std::move(p.matches)](const entity& e){return !test(e);},{},p.constant};
+            return {[test=std::move(p.matches)](const entity& e){return !test(e);},{key_window{}},p.constant};
         }
         bool reversed=current.kind!="identifier";
         value rhs;
@@ -273,7 +286,7 @@ class filter_parser {
         if (reversed) {
             rhs=literal();
             if (current.kind!="comparison-operator" && std::holds_alternative<bool>(rhs))
-                return {[b=std::get<bool>(rhs)](const entity&){return b;},{},true};
+                return {[b=std::get<bool>(rhs)](const entity&){return b;},{key_window{}},true};
         } else {
             key=take().text;
             if (tree) *tree="(id "+key+")";
@@ -288,16 +301,26 @@ class filter_parser {
         } else {
             auto other=literal();
             combine(op,left);
-            return {[b=compare(rhs,op,other)](const entity&){return b;},{},true};
+            return {[b=compare(rhs,op,other)](const entity&){return b;},{key_window{}},true};
         }
         combine(op,left);
         if (reversed && (op[0]=='g' || op[0]=='l')) op[0]=op[0]=='g'?'l':'g';
-        std::optional<string> pk,first;
-        if (auto s=std::get_if<string>(&rhs);s && s->starts_with('s')) {
-            if (key=="PartitionKey" && op=="eq") pk=s->substr(1);
-            if (key=="RowKey" && (op=="eq" || op=="ge" || op=="gt")) first=s->substr(1);
+        key_window w;
+        if (auto s=std::get_if<string>(&rhs);s && s->starts_with('s') && (key=="PartitionKey" || key=="RowKey")) {
+            const bool pk=key=="PartitionKey";
+            auto& lo=pk?w.first_partition:w.first_row;
+            auto& hi=pk?w.end_partition:w.end_row;
+            auto at=s->substr(1),after=at;
+            if (pk) at+='/';
+            // '/' precedes every hex digit, so '0' skips only this exact
+            // partition, not longer keys sharing the same ordinal prefix.
+            after+=pk?'0':'\0';
+            if (op=="eq" || op=="ge") lo=at;
+            if (op=="eq" || op=="le") hi=after;
+            if (op=="lt") hi=at;
+            if (op=="gt") lo=after;
         }
-        return {[key,op,rhs](const entity& e){return compare(comparable_property(e,key,rhs),op,rhs);},pk,false,first};
+        return {[key,op,rhs](const entity& e){return compare(comparable_property(e,key,rhs),op,rhs);},{std::move(w)}};
     }
     predicate expression(bool conjunction=false) {
         auto result=term();
@@ -306,8 +329,7 @@ class filter_parser {
             auto next=expression(true);
             result.constant=result.constant && next.constant;
             combine("and",left);
-            if (next.partition) result.partition=next.partition;
-            if (next.first_row) result.first_row=std::max(result.first_row,next.first_row);
+            result.windows=intersect(result.windows,next.windows);
             result.matches=[a=std::move(result.matches),b=std::move(next.matches)](const entity& e){return a(e)&&b(e);};
         }
         while (!conjunction && eat("logic-operator","or")) {
@@ -315,8 +337,8 @@ class filter_parser {
             auto next=expression(true);
             result.constant=result.constant && next.constant;
             combine("or",left);
-            result.partition.reset();
-            result.first_row.reset();
+            if (result.windows.size()+next.windows.size()>32) result.windows={key_window{}};
+            else result.windows.insert(result.windows.end(),next.windows.begin(),next.windows.end());
             result.matches=[a=std::move(result.matches),b=std::move(next.matches)](const entity& e){return a(e)||b(e);};
         }
         return result;
@@ -324,7 +346,7 @@ class filter_parser {
 public:
     filter_parser(string_view text,string* trace):rest(text),current(next_filter_token(rest)),tree(trace) {}
     predicate parse() {
-        if (current.kind=="end-of-query") return {[](const entity&){return true;},{}};
+        if (current.kind=="end-of-query") return {[](const entity&){return true;}};
         auto result=expression();
         if (current.kind!="end-of-query") throw http_error{400,"InvalidInput"};
         return result;

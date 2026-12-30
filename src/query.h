@@ -15,12 +15,18 @@ string ordinal(string_view text);
 /// @return Decoded literal.
 string quoted_value(string_view& input);
 
+/// Half-open intervals on the two components of an encoded Table key.
+/// Hexadecimal digits sort before G. The partition component includes '/'.
+struct key_window {
+    string first_partition{}, end_partition="G"; ///< Partition bounds including separator.
+    string first_row{}, end_row="G"; ///< Row bounds within each matching partition.
+};
+
 /// A compiled OData expression and its optional primary index constraint.
 struct predicate {
     std::function<bool(const entity&)> matches; ///< Expression evaluator.
-    std::optional<string> partition; ///< Known partition equality, when safe to restrict the search.
+    std::vector<key_window> windows{key_window{}}; ///< Union of conservative search ranges.
     bool constant=false; ///< Non-empty expression with no property references.
-    std::optional<string> first_row{}; ///< Inclusive lower bound within a known partition.
 };
 
 /// Compile the supported logical expressions and typed comparisons.

@@ -1,4 +1,5 @@
 #include "tags.h"
+#include "metrics.h"
 #include "azure.h"
 #include <libxml/parser.h>
 #include <algorithm>
@@ -165,6 +166,21 @@ bool tags_match(const record& row,string_view condition) {
     return condition.empty() || evaluate(row,parse(condition,false),{});
 }
 
+void index_tags(storage& store,const string& key,const record& row,bool insert) {
+    for (auto it=row.fields.lower_bound(prefix);it!=row.fields.end() && it->first.starts_with(prefix);++it) {
+        auto term=std::pair(it->first.substr(prefix.size()),it->second);
+        if (insert) store.tag_keys[term].insert(key);
+        else if (auto pos=store.tag_keys.find(term);pos!=store.tag_keys.end()) {
+            pos->second.erase(key);
+            if (pos->second.empty()) store.tag_keys.erase(pos);
+        }
+        if (metrics::enabled) {
+            ++metrics::tag_index.calls;
+            metrics::tag_index.bytes+=key.size()+term.first.size()+term.second.size();
+        }
+    }
+}
+
 string find_tags(const storage& store,const string& container,const properties& query) {
     auto where=get(query,"where");
     if (where.empty()) return "<EnumerationResults><Where></Where><Blobs/></EnumerationResults>";
@@ -189,22 +205,36 @@ string find_tags(const storage& store,const string& container,const properties& 
     string result="<EnumerationResults><Where>"+xml(where)+"</Where><Blobs>";
     auto root=container.empty()?string("b/"):"b/"+container+"/";
     string next,previous,marker=get(query,"marker");
-    auto it=store.rows.lower_bound(root);
-    if (!marker.empty()) {
-        auto start=unbase64(marker);
-        if (!start.starts_with(root)) throw http_error{400,"InvalidQueryParameterValue"};
-        it=store.rows.upper_bound(start);
+    auto start=marker.empty()?root:unbase64(marker);
+    if (!start.starts_with(root)) throw http_error{400,"InvalidQueryParameterValue"};
+    const std::set<string>* candidates=nullptr;
+    static const std::set<string> empty;
+    for (const auto& t:terms) if (t.op=="=" && t.name!="@container") {
+        auto found=store.tag_keys.find({t.name,t.expected});
+        const auto& matches=found==store.tag_keys.end()?empty:found->second;
+        if (!candidates || matches.size()<candidates->size()) candidates=&matches;
     }
-    for (;it!=store.rows.end() && it->first.starts_with(root);++it) {
-        auto sep=it->first.find('/',2);
-        auto name=it->first.substr(2,sep-2);
-        if (!evaluate(it->second,terms,name)) continue;
-        if (!limit--) {next=base64(previous);break;}
-        previous=it->first;
+    auto visit=[&](const string& key,const record& row) {
+        if (metrics::enabled) ++metrics::tag_scan.calls;
+        auto sep=key.find('/',2);
+        auto name=key.substr(2,sep-2);
+        if (!evaluate(row,terms,name)) return true;
+        if (!limit--) {next=base64(previous);return false;}
+        previous=key;
         record selected;
-        for (auto& key:keys) selected.fields[string(prefix)+key]=it->second.fields.at(string(prefix)+key);
-        result+="<Blob><Name>"+xml(it->first.substr(sep+1))+"</Name><ContainerName>"+
+        for (auto& tag:keys) selected.fields[string(prefix)+tag]=row.fields.at(string(prefix)+tag);
+        result+="<Blob><Name>"+xml(key.substr(sep+1))+"</Name><ContainerName>"+
             xml(name)+"</ContainerName>"+tags_xml(selected)+"</Blob>";
+        return true;
+    };
+    if (candidates) {
+        auto it=marker.empty()?candidates->lower_bound(start):candidates->upper_bound(start);
+        for (;it!=candidates->end() && it->starts_with(root);++it)
+            if (!visit(*it,store.rows.at(*it))) break;
+    } else {
+        auto it=marker.empty()?store.rows.lower_bound(start):store.rows.upper_bound(start);
+        for (;it!=store.rows.end() && it->first.starts_with(root);++it)
+            if (!visit(it->first,it->second)) break;
     }
     return result+"</Blobs><NextMarker>"+xml(next)+"</NextMarker></EnumerationResults>";
 }

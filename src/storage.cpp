@@ -1,4 +1,5 @@
 #include "storage.h"
+#include "tags.h"
 #include "metrics.h"
 #include <algorithm>
 #include <array>
@@ -362,6 +363,8 @@ promise<void> storage::restore(string root, string service) {
     replay(other, false);
     for (const auto& [key,row]:rows) index_bytes+=row.encoded_size;
     restore_ranges();
+    if (service=="blob") for (const auto& [key,row]:rows)
+        if (key.starts_with("b/")) index_tags(*this,key,row,true);
     failure_point("startup");
     co_await checkpoint(false);
     alternate=true;
@@ -785,6 +788,10 @@ promise<void> storage::send(const record& row,response_writer& out) {
 static void exchange_rows(storage& store,changes& batch) {
     for (auto& [key,value]:batch) {
         auto it=store.rows.find(key);
+        if (key.starts_with("b/")) {
+            if (it!=store.rows.end()) index_tags(store,key,it->second,false);
+            if (value) index_tags(store,key,*value,true);
+        }
         if (it==store.rows.end()) {
             if (value) store.rows.emplace(key,std::move(*value));
             value.reset();

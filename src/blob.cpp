@@ -186,6 +186,25 @@ static void erase_prefix(const storage& store, changes& batch, const string& pre
 }
 
 
+// Each category is sorted by blob name, then by its NUL-separated suffix.
+// A bounded merge avoids materializing every matching name for each page.
+struct listing_source {
+    string root,match;
+    decltype(storage::rows)::const_iterator it;
+    const record* staged;
+    std::pair<string_view,string_view> key() const {
+        auto tail=string_view(it->first).substr(root.size());
+        auto cut=tail.find('\0');
+        return {tail.substr(0,cut),cut==string_view::npos || staged?"~":tail.substr(cut+1)};
+    }
+};
+
+static string after_prefix(string text) {
+    while (!text.empty() && static_cast<unsigned char>(text.back())==255) text.pop_back();
+    if (!text.empty()) ++text.back();
+    return text;
+}
+
 static string list(const storage& store, const context& ctx, const string& container) {
     const auto& q = ctx.query;
     auto prefix = get(q,"prefix"), marker = get(q,"marker"), delimiter = get(q,"delimiter");
@@ -198,50 +217,57 @@ static string list(const storage& store, const context& ctx, const string& conta
         "</Prefix><Marker>" + xml(marker) + "</Marker><MaxResults>" + std::to_string(limit) +
         "</MaxResults><Delimiter>" + xml(delimiter) + "</Delimiter>";
     result += containers ? "<Containers>" : "<Blobs>";
-    string next, last, directory;
-    std::map<std::pair<string,string>,const record*> items;
+    string next, last;
     auto include=lower(get(q,"include"));
     bool compound=!containers && (include.find("snapshots")!=string::npos || include.find("versions")!=string::npos);
-    auto start=get(q,"startfrom");
-    for (string category : {"b/","s/","v/"}) {
-        if (category=="s/" && include.find("snapshots")==string::npos) continue;
-        if (category=="v/" && (","+include+",").find(",versions,")==string::npos) continue;
-        auto root=containers?base:category+container+"/";
-        auto begin=root+prefix;
-        for (auto it=store.rows.lower_bound(begin);it!=store.rows.end() && it->first.starts_with(begin);++it) {
-            auto name=it->first.substr(root.size());
-            auto sep=name.find('\0');
-            string suffix;
-            if (sep!=string::npos) {
-                suffix=name.substr(sep+1);
-                name.resize(sep);
-            } else suffix="~";
-            items[{name,suffix}]=&it->second;
+    auto start=std::max(prefix,get(q,"startfrom"));
+    const bool encoded=compound && marker.starts_with("f:");
+    if (encoded) {
+        try {
+            auto position=unbase64(marker.substr(2));
+            start=std::max(start,position.substr(0,position.rfind('\x01')));
+        } catch (const http_error&) {
+            // Preserve the existing no-match behavior for opaque markers.
         }
-        if (containers) break;
-    }
+    } else if (!marker.empty()) start=std::max(start,marker);
     record staged;
     staged.fields["x-ms-blob-type"]="BlockBlob";
     staged.fields["Content-Type"]="application/octet-stream";
-    if (!containers && include.find("uncommittedblobs")!=string::npos) {
-        auto root="u/"+container+"/";
-        auto begin=root+prefix;
-        for (auto it=store.rows.lower_bound(begin);it!=store.rows.end() && it->first.starts_with(begin);++it) {
-            auto name=it->first.substr(root.size());
-            name.resize(name.find('\0'));
-            items.try_emplace(std::pair(name,string("~")),&staged);
+    std::vector<listing_source> sources;
+    auto add=[&](const string& root,const record* pending=nullptr) {
+        auto key=root+start;
+        auto it=!encoded && !marker.empty() && start==marker?
+            store.rows.upper_bound(key):store.rows.lower_bound(key);
+        sources.push_back({root,root+prefix,it,pending});
+    };
+    if (!containers && include.find("uncommittedblobs")!=string::npos) add("u/"+container+"/",&staged);
+    add(base);
+    if (!containers && include.find("snapshots")!=string::npos) add("s/"+container+"/");
+    if (!containers && (","+include+",").find(",versions,")!=string::npos) add("v/"+container+"/");
+    for (;;) {
+        listing_source* chosen=nullptr;
+        for (auto& source:sources) {
+            if (source.it==store.rows.end() || !source.it->first.starts_with(source.match)) continue;
+            if (!chosen || source.key()<=chosen->key()) chosen=&source;
         }
-    }
-    for (auto& [tuple,item] : items) {
-        auto name=tuple.first;
-        if (name<start) continue;
+        if (!chosen) break;
+        if (metrics::enabled) ++metrics::blob_scan.calls;
+        auto tuple=chosen->key();
+        string name(tuple.first);
+        const auto* item=chosen->staged?chosen->staged:&chosen->it->second;
         auto pos = delimiter.empty() ? string::npos : name.find(delimiter,prefix.size());
-        if (pos != string::npos) {
+        if (pos!=string::npos) {
             name.resize(pos+delimiter.size());
-            if (name == directory) continue;
-            directory = name;
+            const auto after=after_prefix(name);
+            for (auto& source:sources) source.it=after.empty()?store.rows.end():store.rows.lower_bound(source.root+after);
+        } else {
+            for (auto& source:sources) {
+                if (source.it==store.rows.end() || !source.it->first.starts_with(source.match) || source.key()!=tuple) continue;
+                if (source.staged) source.it=store.rows.lower_bound(source.root+name+'\x01');
+                else ++source.it;
+            }
         }
-        auto cursor=name+"\x01"+tuple.second;
+        auto cursor=compound?name+"\x01"+string(tuple.second):string{};
         if (compound && marker.starts_with("f:")) {
             if ("f:"+base64(cursor)==marker) marker.clear();
             continue;
