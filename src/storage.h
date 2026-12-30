@@ -43,9 +43,14 @@ class extent_list {
         std::shared_ptr<leaf> data;
     };
     struct layout {
-        std::vector<segment> segments;
+        // An append can change the tail without copying the completed pages.
+        std::shared_ptr<std::vector<segment>> prefix;
+        segment tail{};
         size_t count=0;
         uint64_t bytes=0,inline_bytes=0;
+        size_t completed() const { return prefix?prefix->size():0; }
+        const segment& at(size_t i) const { return i==completed()?tail:(*prefix)[i]; }
+        std::vector<segment>& edit_prefix();
     };
     std::shared_ptr<layout> root;
     layout& edit();
@@ -64,11 +69,11 @@ public:
     /// @return Borrowed extent until the next mutation.
     const extent& operator[](size_t index) const;
     /// @return Whether appending can safely grow the final allocation.
-    bool private_tail() const { return root && root.unique() && root->segments.back().data.unique(); }
+    bool private_tail() const { return root && root.unique() && root->tail.data.unique(); }
     /// @return First extent of a nonempty list.
     const extent& front() const { return (*this)[0]; }
     /// @return Last extent of a nonempty list.
-    const extent& back() const { return root->segments.back().data->items.back(); }
+    const extent& back() const { return root->tail.data->items.back(); }
     /// Append an immutable slice.
     /// @param part New slice to pin.
     void push_back(extent part);
