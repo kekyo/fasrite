@@ -1,4 +1,5 @@
 #include "azure.h"
+#include <libxml/parser.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <nlohmann/json.hpp>
@@ -192,21 +193,24 @@ context::context(const http_request& request,string_view service) : req(request)
     if (!client.empty()) common += "x-ms-client-request-id: " + string(client) + "\r\n";
 }
 
-// Azurite's documented, public development key is only for the loopback emulator.
-static string sign(string_view text) {
-    static const auto key = [] {
-        const string encoded = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==";
-        std::array<unsigned char, 66> data{};
-        if (EVP_DecodeBlock(data.data(), reinterpret_cast<const unsigned char*>(encoded.data()),
-                            encoded.size()) != 66) throw std::runtime_error("Invalid account key");
-        return data;
-    }();
+static string signature(string_view text,string_view key) {
     unsigned char mac[32];
     size_t n = 0;
-    if (!EVP_Q_mac(nullptr, "HMAC", nullptr, "SHA256", nullptr, key.data(), 64,
+    if (!EVP_Q_mac(nullptr, "HMAC", nullptr, "SHA256", nullptr, key.data(), key.size(),
         reinterpret_cast<const unsigned char*>(text.data()), text.size(), mac, sizeof(mac), &n))
         throw std::runtime_error("Signing failed");
     return base64({reinterpret_cast<const char*>(mac), n});
+}
+
+// Azurite's documented, public development key is only for the loopback emulator.
+static string sign(string_view text) {
+    static const auto key=unbase64("Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==");
+    return signature(text,key);
+}
+
+// Public, deterministic seed used by the reference emulator for local tests.
+static string delegation_key(const string& fields) {
+    return signature(fields,"azurite-user-delegation-signing-seed-v1");
 }
 
 static void verify(string_view actual, string_view expected) {
@@ -254,6 +258,12 @@ static void check_sas(const context& ctx,string_view service,const storage& stor
     auto kind=query("restype");
     auto comp=query("comp");
     bool account_sas=q.contains("ss");
+    const bool delegated=q.contains("skoid");
+    string key;
+    if (delegated && (account_sas || service!="blob" || !ctx.req.oauth || !ctx.req.encrypted ||
+        q.contains("si") || query("sks")!="b" || query("skoid").empty() || query("sktid").empty() ||
+        query("skv").empty() || version<"2018-11-09" || q.contains("srh") || q.contains("srq")))
+        throw http_error{403,"AuthenticationFailed"};
     if (version.empty() || (account_sas && q.contains("si")))
         throw http_error{403,"AuthenticationFailed"};
     string message;
@@ -286,12 +296,23 @@ static void check_sas(const context& ctx,string_view service,const storage& stor
             throw http_error{403,"AuthorizationResourceTypeMismatch"};
         auto path=resource=="c"?ctx.path.substr(0,ctx.path.find('/')):ctx.path;
         message=permissions+"\n"+query("st")+"\n"+query("se")+"\n/blob/"+string(account)+"/"+path;
-        for (auto name: {"si","sip","spr","sv"}) message+="\n"+query(name);
+        if (delegated) {
+            const auto now=std::time(nullptr);
+            if (now<sas_date(query("skt")) || now>=sas_date(query("ske"))) throw http_error{403,"AuthenticationFailed"};
+            string fields=query("skoid");
+            for (auto name: {"sktid","skt","ske","sks","skv"}) fields+="\n"+query(name);
+            key=unbase64(delegation_key(fields));
+            message+="\n"+fields;
+            if (version>="2020-02-10") for (auto name: {"saoid","suoid","scid"}) message+="\n"+query(name);
+            if (version>="2025-07-05") for (auto name: {"skdutid","sduoid"}) message+="\n"+query(name);
+        } else message+="\n"+query("si");
+        for (auto name: {"sip","spr","sv"}) message+="\n"+query(name);
         if (version>="2018-11-09") message+="\n"+resource+"\n"+query(resource=="bv"?"versionid":"snapshot");
         if (version>="2020-12-06") message+="\n"+query("ses");
+        if (delegated && version>="2026-04-06") message+="\n\n";
         for (auto name: {"rscc","rscd","rsce","rscl","rsct"}) message+="\n"+query(name);
     }
-    try { verify(query("sig"),sign(message)); }
+    try { verify(query("sig"),delegated?signature(message,key):sign(message)); }
     catch (const http_error&) {throw http_error{403,"AuthenticationFailed"};}
     auto start=query("st"),end=query("se");
     if (q.contains("si")) {
@@ -362,7 +383,7 @@ static void check_sas(const context& ctx,string_view service,const storage& stor
 
 // Only enabled explicitly on a TLS listener. Mirrors Azurite's basic, claims-only
 // emulator mode. Never use this for identity verification outside the emulator.
-static void check_bearer(string_view token,string_view service) {
+static nlohmann::json check_bearer(string_view token,string_view service) {
     const auto first=token.find('.');
     const auto last=token.rfind('.');
     if (first==string_view::npos || first==last || !first || last+1>=token.size())
@@ -396,6 +417,41 @@ static void check_bearer(string_view token,string_view service) {
         valid_audience|=audience=="https://"+string(account)+"."+string(service)+".core."+suffix;
     if (!valid_issuer) throw http_error{403,"AuthenticationFailed","Invalid issuer."};
     if (!valid_audience) throw http_error{403,"AuthenticationFailed","Invalid audience."};
+    return claims;
+}
+
+static string issue_delegation(const context& ctx,const string& body) {
+    const auto claims=check_bearer(ctx.req.get("authorization").substr(7),"blob");
+    for (auto name: {"oid","tid"})
+        if (!claims.contains(name) || !claims[name].is_string() || claims[name].get_ref<const string&>().empty())
+            throw http_error{403,"AuthenticationFailed"};
+    if (body.find("<!DOCTYPE")!=string::npos) throw http_error{400,"InvalidXmlDocument"};
+    std::unique_ptr<xmlDoc,decltype(&xmlFreeDoc)> doc(
+        xmlReadMemory(body.data(),body.size(),nullptr,"UTF-8",XML_PARSE_NONET|XML_PARSE_NOERROR|XML_PARSE_NOWARNING),xmlFreeDoc);
+    auto root=doc?xmlDocGetRootElement(doc.get()):nullptr;
+    if (!root || doc->intSubset || doc->extSubset || !xmlStrEqual(root->name,BAD_CAST "KeyInfo"))
+        throw http_error{400,"InvalidXmlDocument"};
+    properties times;
+    for (auto node=root->children;node;node=node->next) {
+        if (node->type!=XML_ELEMENT_NODE) continue;
+        string name(reinterpret_cast<const char*>(node->name));
+        std::unique_ptr<xmlChar,xmlFreeFunc> value(xmlNodeGetContent(node),xmlFree);
+        if (!value || (name!="Start" && name!="Expiry") || times.contains(name)) throw http_error{400,"InvalidXmlDocument"};
+        times[name]=reinterpret_cast<const char*>(value.get());
+    }
+    auto start=times["Start"],expiry=times["Expiry"];
+    time_t a,b;
+    try { a=sas_date(start); b=sas_date(expiry); }
+    catch (const http_error&) { throw http_error{400,"InvalidXmlDocument"}; }
+    const auto now=std::time(nullptr);
+    if (a>=b || b-a>7*86400 || a<now-7*86400 || b>now+7*86400) throw http_error{400,"InvalidInput"};
+    const auto oid=claims["oid"].get<string>(),tid=claims["tid"].get<string>();
+    const string version="2026-10-06";
+    auto value=delegation_key(oid+"\n"+tid+"\n"+start+"\n"+expiry+"\nb\n"+version);
+    return "<UserDelegationKey><SignedOid>"+xml(oid)+"</SignedOid><SignedTid>"+xml(tid)+
+        "</SignedTid><SignedStart>"+xml(start)+"</SignedStart><SignedExpiry>"+xml(expiry)+
+        "</SignedExpiry><SignedService>b</SignedService><SignedVersion>"+version+
+        "</SignedVersion><Value>"+value+"</Value></UserDelegationKey>";
 }
 
 void context::authenticate(string_view service,const storage& store) const {
@@ -415,7 +471,8 @@ void context::authenticate(string_view service,const storage& store) const {
     }
     if (req.encrypted && req.oauth && actual.starts_with("Bearer ")) {
         if (get(query,"comp")=="acl") throw http_error{403,service=="table"?"AuthorizationFailure":"AuthenticationFailed"};
-        return check_bearer(actual.substr(7),service);
+        check_bearer(actual.substr(7),service);
+        return;
     }
     auto date = req.get("x-ms-date");
     const string timestamp(date.empty() ? req.get("date") : date);
@@ -483,6 +540,11 @@ handler azure_service(storage& store,std::function<promise<void>(const context&,
             if (service=="blob" && get(ctx.query,"comp")=="userdelegationkey" && !req.get("authorization").starts_with("Bearer "))
                 throw http_error{403,"AuthenticationFailed","Only authentication scheme Bearer is supported"};
             if (req.method!="OPTIONS") ctx.authenticate(service,store);
+            if (service=="blob" && req.method=="POST" && ctx.path.empty() && get(ctx.query,"comp")=="userdelegationkey") {
+                auto body=co_await read_text(in,8192);
+                co_await out.reply(200,issue_delegation(ctx,body),ctx.common+"Content-Type: application/xml\r\n");
+                co_return;
+            }
             if (co_await handle_control(store,ctx,in,out)) co_return;
             co_await operation(ctx, in, out);
             co_return;
