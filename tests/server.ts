@@ -4,6 +4,7 @@
 // https://github.com/kekyo/fasrite/
 //
 
+import { testPath, traceChild } from './paths.ts';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
@@ -18,8 +19,7 @@ export const launchServer = (args: string[], accounts?: string) => {
   const wine = process.env.FASRITE_WINE === '1';
   const command = wine
     ? 'wine'
-    : (process.env.FASRITE_BINARY ??
-      resolve(import.meta.dirname, '../build/fasrite'));
+    : (process.env.FASRITE_BINARY ?? testPath('fasrite'));
   const argv = wine
     ? [
         resolve(import.meta.dirname, '../build/windows/fasrite.exe'),
@@ -30,6 +30,7 @@ export const launchServer = (args: string[], accounts?: string) => {
     stdio: ['ignore', 'pipe', 'inherit'],
     env: { ...process.env, AZURITE_ACCOUNTS: accounts },
   });
+  traceChild(child);
   // Mocha may exit after a failed assertion before an inner store's close().
   // An exit handler must synchronously signal the child; it cannot await it.
   const stop = () => {

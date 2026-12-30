@@ -357,7 +357,7 @@ static table_reply operate(const storage& store,const context& ctx,const string&
             auto input=value.get<string>();
             if (data.at(type)=="Edm.Boolean" && (input=="true" || input=="false")) value=input=="true";
             if (data.at(type)=="Edm.Int32") {
-                int32_t number;
+                int32_t number{};
                 auto [end,err]=std::from_chars(input.data(),input.data()+input.size(),number);
                 if (err!=std::errc{} || end!=input.data()+input.size()) throw http_error{400,"InvalidInput"};
                 value=number;

@@ -6,6 +6,9 @@
 
 #include "storage.h"
 #include "tags.h"
+#ifdef FASRITE_MEMCHECK
+#include <valgrind/memcheck.h>
+#endif
 #include "metrics.h"
 #include <algorithm>
 #include <array>
@@ -397,6 +400,10 @@ static promise<string> load(io_engine& io, string path,size_t limit=SIZE_MAX) {
         for (;;) {
             auto n = co_await fs::read(io, fd, std::as_writable_bytes(std::span(buffer)));
             if (!n) break;
+#ifdef FASRITE_MEMCHECK
+            // The kernel writes directly through io_uring, outside Memcheck.
+            VALGRIND_MAKE_MEM_DEFINED_IF_ADDRESSABLE(buffer.data(),n);
+#endif
             if (n>limit-content.size()) throw std::runtime_error("File exceeds configured size limit");
             content.append(buffer.data(),n);
         }
@@ -997,6 +1004,9 @@ promise<void> storage::read_at(std::span<char> dest,uint64_t offset,const bool& 
         auto n=co_await io.submit<size_t>([this,dest,offset](io_uring_sqe* sqe) {
             io_uring_prep_read(sqe,data,dest.data(),dest.size(),offset);
         },transferred);
+#ifdef FASRITE_MEMCHECK
+        VALGRIND_MAKE_MEM_DEFINED_IF_ADDRESSABLE(dest.data(),n);
+#endif
 #endif
         elapsed.finish(n);
         offset+=n;

@@ -328,7 +328,7 @@ static bool permitted_ip(string_view spec) {
     auto parse=[](string_view address) {
         uint32_t ip=0;
         for (int i=0;i<4;++i) {
-            unsigned part;
+            unsigned part{};
             auto end=address.data()+address.size();
             auto [ptr,ec]=std::from_chars(address.data(),end,part);
             if (ec!=std::errc{} || part>255 || (i==3?ptr!=end:ptr==end || *ptr!='.'))

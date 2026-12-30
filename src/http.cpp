@@ -5,6 +5,9 @@
  */
 
 #include "http.h"
+#ifdef FASRITE_MEMCHECK
+#include <valgrind/memcheck.h>
+#endif
 #include "metrics.h"
 #include <llhttp.h>
 #include <openssl/ssl.h>
@@ -299,6 +302,10 @@ class connection {
         const int n = co_await io.submit<int>([this,bytes](io_uring_sqe* sqe) {
             io_uring_prep_recv(sqe, socket.fd, bytes.data(), bytes.size(), 0);
         }, completed);
+#ifdef FASRITE_MEMCHECK
+        // Only the bytes actually received by the kernel have been initialized.
+        VALGRIND_MAKE_MEM_DEFINED_IF_ADDRESSABLE(bytes.data(),n);
+#endif
 #endif
         if (!n) throw std::system_error(ECONNRESET, std::generic_category());
         // Idle time between keep-alive requests is not a transfer stall.
@@ -666,6 +673,19 @@ public:
     }
 };
 
+#ifdef FASRITE_DIAGNOSTICS
+// The test parent closes its pipe after the last request. Wake accept without
+// tearing down the dispatcher, so every outstanding operation can finish.
+static promise<void> finish_listener(io_engine& io, socket_id fd) {
+    char byte;
+    co_await io.submit<int>([&](io_uring_sqe* sqe) {
+        io_uring_prep_read(sqe, STDIN_FILENO, &byte, 1, -1);
+    }, completed);
+    checked(::shutdown(fd, SHUT_RDWR));
+    co_return;
+}
+#endif
+
 promise<void> listen_http(io_engine& io, uint16_t port, handler handle, listener_options options) {
     std::unique_ptr<SSL_CTX,decltype(&SSL_CTX_free)> context(nullptr,SSL_CTX_free);
     if (!options.cert.empty()) {
@@ -699,6 +719,10 @@ promise<void> listen_http(io_engine& io, uint16_t port, handler handle, listener
     checked(::bind(listener.fd, addr, length));
     checked(::listen(listener.fd, SOMAXCONN));
     checked(::getsockname(listener.fd, addr, &length));
+#ifdef FASRITE_DIAGNOSTICS
+    const bool finite=std::getenv("FASRITE_STOP_ON_EOF")!=nullptr;
+    if (finite) cardio::fire_and_forget(finish_listener(io,listener.fd));
+#endif
     if (!options.service.empty()) report("successfully listening");
     else std::cout << "Listening on 127.0.0.1:" << ntohs(address.sin_port) << std::endl;
     for (;;) {
@@ -726,7 +750,21 @@ promise<void> listen_http(io_engine& io, uint16_t port, handler handle, listener
 #else
         socket_id fd = co_await io.submit<int>([&listener](io_uring_sqe* sqe) {
             io_uring_prep_accept(sqe, listener.fd, nullptr, nullptr, SOCK_CLOEXEC);
-        }, completed);
+        }, [](cardio::io_uring_completion event) {
+#ifdef FASRITE_DIAGNOSTICS
+            if (event.result==-EINVAL) return -1;
+#endif
+            return completed(event);
+        });
+#ifdef FASRITE_DIAGNOSTICS
+        if (fd<0 && finite) {
+            // The completed promise still owns its arguments. Release the
+            // route here to let the Queue expiration task drop its weak reference.
+            handle={};
+            co_return;
+        }
+        if (fd<0) throw std::system_error(EINVAL,std::generic_category());
+#endif
         cardio::fire_and_forget(connection::serve(io, fd, handle,context.get(),options.oauth,options.access_log));
 #endif
     }

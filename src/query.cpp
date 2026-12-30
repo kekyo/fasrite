@@ -263,7 +263,7 @@ class filter_parser {
         if (text.size()%2) throw http_error{400,"InvalidInput"};
         string data="b";
         for (size_t i=0;i<text.size();i+=2) {
-            unsigned byte;
+            unsigned byte{};
             auto p=text.data()+i;
             auto [end,ec]=std::from_chars(p,p+2,byte,16);
             if (ec!=std::errc{} || end!=p+2) throw http_error{400,"InvalidInput"};

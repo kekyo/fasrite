@@ -4,6 +4,7 @@
 // https://github.com/kekyo/fasrite/
 //
 
+import { testPath } from '../../paths.ts';
 import { verifiedTarget } from './registration.ts';
 import { readFile, writeFile } from 'node:fs/promises';
 
@@ -97,7 +98,7 @@ const ported:
         status: string;
       }[];
     }
-  | undefined = await readFile('build/ported-tests.json', 'utf8')
+  | undefined = await readFile(testPath('ported-tests.json'), 'utf8')
   .then((text) => JSON.parse(text))
   .catch((error) => {
     if (error.code !== 'ENOENT') throw error;

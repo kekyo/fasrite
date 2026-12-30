@@ -4,6 +4,7 @@
 // https://github.com/kekyo/fasrite/
 //
 
+import { testPath } from '../../paths.ts';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
@@ -245,9 +246,10 @@ for (const suite of inventory) {
       NO_PROXY: '*',
       AZURITE_RUN_VERSIONING_CONTRACT_TESTS: '1',
       FASRITE_SUITE: name,
-      FASRITE_NATIVE_DRIVER: native
-        ? resolve('build/native-driver')
-        : undefined,
+      FASRITE_BUILD_DIR: process.env.FASRITE_BUILD_DIR,
+      ASAN_OPTIONS: process.env.ASAN_OPTIONS,
+      UBSAN_OPTIONS: process.env.UBSAN_OPTIONS,
+      FASRITE_NATIVE_DRIVER: native ? testPath('native-driver') : undefined,
       FASRITE_NATIVE_SUITE: native || name === 'blob/lokidb' ? name : undefined,
       FASRITE_TEST_PORT: String(server?.port ?? 0),
       FASRITE_UNVERSIONED_PORT: plain ? String(plain.port) : undefined,
@@ -255,7 +257,7 @@ for (const suite of inventory) {
       FASRITE_BATCH_DRIVER:
         name === 'blob/apis/blockblob.versioning' &&
         process.env.FASRITE_WINE !== '1'
-          ? resolve('build/batch-driver')
+          ? testPath('batch-driver')
           : undefined,
       FASRITE_MODE: mode,
       FASRITE_VERSION_CONFIG: versionConfig,

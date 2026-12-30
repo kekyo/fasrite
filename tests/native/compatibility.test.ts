@@ -4,13 +4,14 @@
 // https://github.com/kekyo/fasrite/
 //
 
+import { resolve } from 'node:path';
+import { testPath, traceChild } from '../paths.ts';
 import { test, expect } from 'vitest';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { resolve } from 'node:path';
 import { startServer } from '../server.ts';
 import {
   account,
@@ -23,7 +24,7 @@ import {
 const [executable, ...args] =
   process.env.FASRITE_WINE === '1'
     ? ['wine', 'build/windows/fasrite.exe']
-    : ['build/fasrite'];
+    : [testPath('fasrite')];
 test('CLI version flags report the native program and exit', () => {
   for (const flag of ['--version', '-v', 'version'])
     expect(
@@ -35,6 +36,7 @@ test('CLI version flags report the native program and exit', () => {
 });
 test('access log reports the actual response without a SAS signature', async () => {
   const child = spawn(executable, [...args, '--port', '0', '--accessLog']);
+  traceChild(child);
   const stopped = once(child, 'exit');
   try {
     const ready = createInterface({ input: child.stdout });

@@ -4,9 +4,9 @@
 // https://github.com/kekyo/fasrite/
 //
 
+import { testPath } from '../paths.ts';
 import { expect, test } from 'vitest';
 import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
 import { startServer } from '../server.ts';
 import {
   blobSdk,
@@ -123,7 +123,7 @@ test.skipIf(process.env.FASRITE_WINE === '1')(
       await c.create();
       await c.getBlockBlobClient('saved').upload('prior', 5);
       await server.stop();
-      process.env.FASRITE_BINARY = resolve('build/fasrite-test');
+      process.env.FASRITE_BINARY = testPath('fasrite-test');
       process.env.FASRITE_FAIL_AT = 'startup';
       try {
         await expect(
@@ -164,7 +164,7 @@ for (const durability of ['strict', 'group'])
           await c.create();
           await c.getBlockBlobClient('object').upload('prior', 5);
           await server.stop();
-          process.env.FASRITE_BINARY = resolve('build/fasrite-test');
+          process.env.FASRITE_BINARY = testPath('fasrite-test');
           process.env.FASRITE_FAIL_AT = point;
           try {
             server = await start();
@@ -257,7 +257,7 @@ test.skipIf(process.env.FASRITE_WINE === '1')(
     try {
       await queues(server.port).getQueueClient('saved').create();
       await server.stop();
-      process.env.FASRITE_BINARY = resolve('build/fasrite-test');
+      process.env.FASRITE_BINARY = testPath('fasrite-test');
       process.env.FASRITE_FAIL_AT = 'journal-write';
       try {
         server = await start();

@@ -4,6 +4,7 @@
 // https://github.com/kekyo/fasrite/
 //
 
+import { testPath, traceChild } from '../paths.ts';
 import { expect, test } from 'vitest';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { once } from 'node:events';
@@ -104,10 +105,15 @@ for (const point of ['append-written', 'append-synced', 'append-committed'])
           Array.from({ length: 64 }, () => b.appendBlock(block, block.length))
         );
         await s.stop();
-        const child = spawn('build/fasrite-test', [...args, '--port', '0'], {
-          env: { ...process.env, FASRITE_CUT_AT: point },
-          stdio: ['ignore', 'pipe', 'inherit'],
-        });
+        const child = spawn(
+          testPath('fasrite-test'),
+          [...args, '--port', '0'],
+          {
+            env: { ...process.env, FASRITE_CUT_AT: point },
+            stdio: ['ignore', 'pipe', 'inherit'],
+          }
+        );
+        traceChild(child);
         const exited = once(child, 'exit');
         const lines = createInterface({ input: child.stdout });
         try {
@@ -167,10 +173,15 @@ for (const point of ['switch', 'snapshot-ready', 'published', 'retired'])
         } finally {
           await initial.stop();
         }
-        const child = spawn('build/fasrite-test', [...args, '--port', '0'], {
-          env: { ...process.env, FASRITE_CUT_AT: point },
-          stdio: ['ignore', 'pipe', 'inherit'],
-        });
+        const child = spawn(
+          testPath('fasrite-test'),
+          [...args, '--port', '0'],
+          {
+            env: { ...process.env, FASRITE_CUT_AT: point },
+            stdio: ['ignore', 'pipe', 'inherit'],
+          }
+        );
+        traceChild(child);
         const exited = once(child, 'exit');
         const lines = createInterface({ input: child.stdout });
         const deadline = setTimeout(() => child.kill(), 10000);

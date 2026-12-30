@@ -4,13 +4,13 @@
 // https://github.com/kekyo/fasrite/
 //
 
+import { testPath } from '../../paths.ts';
 import { Readable } from 'node:stream';
 import { subscribe } from 'node:diagnostics_channel';
 import type { ClientRequest } from 'node:http';
 import { mkdirSync, symlinkSync } from 'node:fs';
 import { once } from 'node:events';
 import { dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -409,12 +409,9 @@ if (
 const nativeSuite = process.env.FASRITE_NATIVE_SUITE;
 if (nativeSuite === 'linuxbinary' || nativeSuite === 'exe') {
   const windows = nativeSuite === 'exe';
-  const binary = fileURLToPath(
-    new URL(
-      windows ? '../../../build/windows/fasrite.exe' : '../../../build/fasrite',
-      import.meta.url
-    )
-  );
+  const binary = windows
+    ? testPath('windows/fasrite.exe')
+    : testPath('fasrite');
   const alias = windows ? '.\\release\\azurite.exe' : './release/azuritelinux';
   mkdirSync('release', { recursive: true });
   symlinkSync(binary, alias);
@@ -526,19 +523,16 @@ if (nativeSuite === 'blob/BlobServer' || nativeSuite === 'blob/accessLog') {
       return {
         start: async () => {
           await accountStore?.init();
-          const child = spawn(
-            fileURLToPath(new URL('../../../build/fasrite', import.meta.url)),
-            [
-              '--port',
-              '0',
-              ...(config.accessLogWriteStream ? ['--accessLog'] : ['--debug']),
-              '--location',
-              dirname(config.metadataDBPath),
-              ...(accountStore
-                ? ['--accountStorePath', accountStore.lokiDBPath]
-                : []),
-            ]
-          );
+          const child = spawn(testPath('fasrite'), [
+            '--port',
+            '0',
+            ...(config.accessLogWriteStream ? ['--accessLog'] : ['--debug']),
+            '--location',
+            dirname(config.metadataDBPath),
+            ...(accountStore
+              ? ['--accountStorePath', accountStore.lokiDBPath]
+              : []),
+          ]);
           const closed = once(child, 'close');
           const logs = createInterface({ input: child.stderr });
           logs.on('line', (line) => {

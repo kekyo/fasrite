@@ -24,7 +24,7 @@ static int64_t parameter(const context& ctx,string_view name,int64_t fallback,in
     auto it=ctx.query.find(name);
     if (it==ctx.query.end()) return fallback;
     auto& raw=it->second;
-    int64_t value;
+    int64_t value{};
     auto end=raw.data()+raw.size();
     auto parsed=std::from_chars(raw.data(),end,value);
     if (parsed.ec!=std::errc{} || parsed.ptr!=end) throw http_error{400,"InvalidQueryParameterValue"};

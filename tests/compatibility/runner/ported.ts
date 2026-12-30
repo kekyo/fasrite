@@ -4,6 +4,7 @@
 // https://github.com/kekyo/fasrite/
 //
 
+import { testPath } from '../../paths.ts';
 import { readFile, writeFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 
@@ -12,7 +13,7 @@ const report: {
     name: string;
     assertionResults: { title: string; status: string }[];
   }[];
-} = JSON.parse(await readFile('build/native-tests.json', 'utf8'));
+} = JSON.parse(await readFile(testPath('native-tests.json'), 'utf8'));
 const revision = execFileSync('git', ['rev-parse', 'HEAD'], {
   encoding: 'utf8',
 }).trim();
@@ -126,6 +127,6 @@ for (const [suite, line, fragment, native, title, mode = 'file'] of mappings) {
   });
 }
 await writeFile(
-  'build/ported-tests.json',
+  testPath('ported-tests.json'),
   JSON.stringify({ revision, platform: process.platform, results }, null, 2)
 );

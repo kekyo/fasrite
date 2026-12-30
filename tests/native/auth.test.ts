@@ -4,6 +4,7 @@
 // https://github.com/kekyo/fasrite/
 //
 
+import { testPath } from '../paths.ts';
 import { test, expect } from 'vitest';
 import { request } from 'node:https';
 import { once } from 'node:events';
@@ -117,7 +118,7 @@ test('unknown OAuth configuration refuses startup without disclosing the value',
   const argv =
     process.env.FASRITE_WINE === '1'
       ? ['wine', 'build/windows/fasrite.exe']
-      : ['build/fasrite'];
+      : [testPath('fasrite')];
   const level = 'unrecognized-private-setting';
   let reason = '';
   try {
