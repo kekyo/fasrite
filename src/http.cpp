@@ -11,6 +11,7 @@
 #include "metrics.h"
 #include <llhttp.h>
 #include <openssl/ssl.h>
+#include <openssl/pkcs12.h>
 #include <openssl/err.h>
 #ifndef _WIN32
 #include <arpa/inet.h>
@@ -174,7 +175,7 @@ class connection {
     socket_handle socket;
     std::unique_ptr<SSL,decltype(&SSL_free)> tls{nullptr,SSL_free};
     bool oauth;
-    bool logging=false;
+    bool logging=false,loose=false,path_style=false;
     std::ostream* debug=nullptr;
     string peer;
     bool sampling=false;
@@ -576,6 +577,8 @@ class connection {
             req.encrypted=bool(tls);
             req.oauth=oauth;
             req.peer=peer;
+            req.loose=loose;
+            req.path_style=path_style;
             headers_done = done = keep = started = expect = false;
             size_t bytes = 0;
             while (!headers_done) {
@@ -658,6 +661,8 @@ public:
         client.peer=peer;
         client.logging=options.access_log;
         client.debug=options.debug;
+        client.loose=options.loose;
+        client.path_style=options.path_style;
         client.active->keep_seconds=options.keep_seconds;
         cardio::fire_and_forget(watch(client.active,options.keep_seconds));
         int status = 0;
@@ -710,15 +715,34 @@ static promise<void> finish_listener(io_engine& io, socket_id fd) {
 }
 #endif
 
+static bool credentials(SSL_CTX* context,const listener_options& options) {
+    if (options.password.empty())
+        return SSL_CTX_use_certificate_chain_file(context,options.cert.c_str())==1 &&
+            SSL_CTX_use_PrivateKey_file(context,options.key.c_str(),SSL_FILETYPE_PEM)==1;
+
+    std::unique_ptr<BIO,decltype(&BIO_free)> file(BIO_new_file(options.cert.c_str(),"rb"),BIO_free);
+    if (!file) return false;
+    std::unique_ptr<PKCS12,decltype(&PKCS12_free)> bundle(d2i_PKCS12_bio(file.get(),nullptr),PKCS12_free);
+    if (!bundle) return false;
+    EVP_PKEY* key=nullptr;
+    X509* cert=nullptr;
+    STACK_OF(X509)* chain=nullptr;
+    const int parsed=PKCS12_parse(bundle.get(),options.password.c_str(),&key,&cert,&chain);
+    const bool loaded=parsed==1 && key && cert && SSL_CTX_use_cert_and_key(context,cert,key,chain,1)==1;
+    EVP_PKEY_free(key);
+    X509_free(cert);
+    sk_X509_pop_free(chain,X509_free);
+    return loaded;
+}
+
 promise<void> listen_http(io_engine& io, uint16_t port, handler handle, listener_options options) {
     std::unique_ptr<SSL_CTX,decltype(&SSL_CTX_free)> context(nullptr,SSL_CTX_free);
     if (!options.cert.empty()) {
         context.reset(SSL_CTX_new(TLS_server_method()));
         if (!context || !SSL_CTX_set_min_proto_version(context.get(),TLS1_2_VERSION) ||
-            SSL_CTX_use_certificate_chain_file(context.get(),options.cert.c_str())!=1 ||
-            SSL_CTX_use_PrivateKey_file(context.get(),options.key.c_str(),SSL_FILETYPE_PEM)!=1 ||
+            !credentials(context.get(),options) ||
             SSL_CTX_check_private_key(context.get())!=1)
-            throw std::runtime_error("Unable to load TLS certificate and private key");
+            throw std::runtime_error("Unable to load --cert with the supplied --key or --pwd");
     }
     const int yes = 1;
 #ifdef _WIN32

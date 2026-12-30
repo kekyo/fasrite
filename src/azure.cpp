@@ -227,7 +227,7 @@ string request_account(const http_request& req) {
     auto host=lower(req.get("host"));
     auto dot=host.find('.');
     string name;
-    if (dot!=string::npos && (host.find(".blob.")!=string::npos || host.find(".queue.")!=string::npos ||
+    if (!req.path_style && dot!=string::npos && (host.find(".blob.")!=string::npos || host.find(".queue.")!=string::npos ||
         host.find(".table.")!=string::npos || host.substr(dot).starts_with(".localhost"))) name=host.substr(0,dot);
     else if (req.target.starts_with('/')) name=req.target.substr(1,req.target.find_first_of("/?",1)-1);
     if (name.ends_with("-secondary")) name.resize(name.size()-10);
@@ -255,8 +255,8 @@ context::context(const http_request& request,string_view service) : req(request)
     auto q = target.find('?');
     raw_path = target.substr(0,q);
     auto host = lower(req.get("host"));
-    secondary=host.starts_with(string(account)+"-secondary.");
-    if (secondary || host.starts_with(string(account) + ".")) path = decode(string_view(raw_path).substr(1));
+    secondary=!req.path_style && host.starts_with(string(account)+"-secondary.");
+    if (!req.path_style && (secondary || host.starts_with(string(account) + "."))) path = decode(string_view(raw_path).substr(1));
     else {
         auto prefix = "/" + string(account);
         if (raw_path==prefix+"-secondary" || raw_path.starts_with(prefix+"-secondary/")) {
@@ -650,6 +650,15 @@ handler azure_service(storage& store,std::function<promise<void>(const context&,
         std::optional<error_response> internal;
         try {
             auto& ctx=parsed.emplace(req,service);
+            if (service=="blob" && !req.loose) {
+                for (const auto& field:req.fields) {
+                    if (field.first.size()<19) continue;
+                    auto name=lower(field.first);
+                    if (name=="x-ms-range-get-content-crc64" || name=="x-ms-encryption-key" ||
+                        name=="x-ms-encryption-key-sha256" || name=="x-ms-encryption-algorithm")
+                        throw http_error{500,"FeatureNotSupported"};
+                }
+            }
             auto version=req.get("x-ms-version");
             if (!store.skip_api_version_check && !version.empty() && (version.size()!=10 || version[4]!='-' || version[7]!='-' ||
                 version.find_first_not_of("0123456789-")!=string_view::npos)) throw http_error{400,"InvalidHeaderValue"};

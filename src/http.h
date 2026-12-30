@@ -50,6 +50,8 @@ struct http_request {
     string peer="127.0.0.1"; ///< Address of the connected client.
     bool encrypted = false; ///< True on an authenticated TLS transport.
     bool oauth = false; ///< Allow basic emulator claim validation.
+    bool loose = false; ///< Relax unsupported Blob feature checks.
+    bool path_style = false; ///< Resolve accounts from the path only.
 
     /// Look up the first field ignoring ASCII case.
     /// @param name Lowercase header name.
@@ -103,7 +105,10 @@ struct listener_options {
     std::ostream* debug=nullptr; ///< Optional diagnostic output.
     bool access_log=false; ///< Log request lines and response status to stderr.
     string service; ///< Service name for Azurite-compatible CLI diagnostics.
-    string cert; ///< Certificate chain in PEM format.
+    string cert; ///< PEM certificate chain or PKCS#12 bundle.
+    string password; ///< PKCS#12 password. Never included in diagnostics.
+    bool loose=false; ///< Enable loose Blob handling.
+    bool path_style=false; ///< Disable host-based account selection.
     string key; ///< PEM private key.
     bool oauth = false; ///< Enable the emulator's basic OAuth check over TLS.
 };

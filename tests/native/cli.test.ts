@@ -4,16 +4,8 @@
 // https://github.com/kekyo/fasrite/
 //
 
-import { test } from 'vitest';
-import { checkArguments, checkListeners } from '../cli.ts';
-
-test(
-  'help and invalid options exit without creating a workspace',
-  checkArguments,
-  60000
-);
-
-import { expect } from 'vitest';
+import { test, expect } from 'vitest';
+import { checkArguments, checkListeners, withUnifiedCLI } from '../cli.ts';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { launchServer, startServer } from '../server.ts';
@@ -23,6 +15,15 @@ import {
   connectionString,
   tableClient,
 } from '../compatibility/adapter/account.ts';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { testPath } from '../paths.ts';
+import { request } from 'node:http';
+
+test(
+  'help and invalid options exit without creating a workspace',
+  checkArguments,
+  60000
+);
 
 test('shared payload limit charges snapshots once and releases abandoned writes', async () => {
   const proc = launchServer([
@@ -95,10 +96,6 @@ test('zero MB rejects nonempty payloads', async () => {
   }
 });
 
-import { mkdtemp, rm } from 'node:fs/promises';
-import { testPath } from '../paths.ts';
-import { withUnifiedCLI } from '../cli.ts';
-
 for (const memory of [false, true]) {
   test(
     'unified CLI persists only file data across restarts, memory=' + memory,
@@ -166,3 +163,60 @@ for (const memory of [false, true]) {
 }
 
 test('listener settings and log redaction', checkListeners, 30000);
+
+for (const loose of [false, true]) {
+  test('service URLs and strict Blob headers, loose=' + loose, async () => {
+    const s = await startServer(
+      ...(loose ? ['-L', '--disableProductStyleUrl'] : [])
+    );
+    try {
+      const c = blobSdk.BlobServiceClient.fromConnectionString(
+        connectionString(s.port)
+      ).getContainerClient('style');
+      await c.create();
+      const b = c.getBlockBlobClient('item');
+      await b.upload('ok', 2);
+      const url = await b.generateSasUrl({
+        permissions: blobSdk.BlobSASPermissions.parse('rcw'),
+        expiresOn: new Date(Date.now() + 60000),
+      });
+      const get = async (headers: Record<string, string>, target = url) => {
+        const req = request(target, { headers });
+        req.end();
+        const [response] = await once(req, 'response');
+        response.resume();
+        return response.statusCode;
+      };
+      expect(await get({ Host: 'other.blob.localhost' })).toBe(
+        loose ? 200 : 404
+      );
+      expect(
+        await get(
+          { Host: 'other.blob.localhost' },
+          url.replace('devstoreaccount1/', 'devstoreaccount1-secondary/')
+        )
+      ).toBe(loose ? 200 : 404);
+      for (const header of [
+        'x-ms-range-get-content-crc64',
+        'x-ms-encryption-key',
+        'x-ms-encryption-key-sha256',
+        'x-ms-encryption-algorithm',
+      ])
+        expect(await get({ [header]: 'dummy' })).toBe(loose ? 200 : 500);
+      const append = await c.getAppendBlobClient('tail').generateSasUrl({
+        permissions: blobSdk.BlobSASPermissions.parse('cw'),
+        expiresOn: new Date(Date.now() + 60000),
+      });
+      const r = await fetch(append, {
+        method: 'PUT',
+        headers: { 'x-ms-blob-type': 'AppendBlob' },
+        body: 'payload',
+      });
+      await r.text();
+      expect(r.status).toBe(loose ? 201 : 400);
+      expect(await get({}, b.url)).toBe(403);
+    } finally {
+      await s.stop();
+    }
+  });
+}

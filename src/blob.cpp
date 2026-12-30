@@ -672,6 +672,9 @@ static promise<record> local_copy(storage& destination,const context& ctx,checks
     http_request request{"GET",string(source.substr(slash)),{{"Host",host}}};
     request.encrypted=ctx.req.get("x-ms-copy-source").starts_with("https://");
     request.oauth=ctx.req.oauth;
+    request.path_style=ctx.req.path_style;
+    request.loose=ctx.req.loose;
+    request.peer=ctx.req.peer;
     context from(request);
     auto& store=*destination.peers->at(from.account);
     const bool cross_account=&store!=&destination;
@@ -1131,7 +1134,7 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
                 row.fields["x-ms-blob-sequence-number"]=seq.empty()?"0":std::to_string(numeric(seq));
                 extra="x-ms-blob-sequence-number: "+row.fields["x-ms-blob-sequence-number"]+"\r\n";
             } else if (type=="AppendBlob") {
-                validate_append_length(control.size(),true,false);
+                validate_append_length(control.size(),true,req.loose);
                 row.fields["x-ms-blob-committed-block-count"]="0";
                 row.fields["x-ms-blob-sealed"]="false";
             }

@@ -37,9 +37,12 @@ Azurite 3.38.0 compatible options
       --tablePort N                Table port (10002)
       --accountConfigFilePath LIST [ACCOUNT:]FILE entries, separated by commas
       --accountConfigAsJson LIST   [ACCOUNT:]JSON instead of config files
+  -L, --loose                      Allow unsupported Blob headers and Append Blob creation bodies
+      --disableProductStyleUrl     Always take the account from the path
       --disableTelemetry           Accepted for compatibility
       --skipApiVersionCheck        Accept newer API versions
-      --cert PEM --key PEM         Serve HTTPS
+      --cert PEM --key PEM         Serve HTTPS with a PEM certificate and key
+      --cert PFX --pwd PASSWORD    Serve HTTPS with a PKCS#12 archive
       --oauth basic                Enable basic OAuth checks over HTTPS
 
 fasrite extensions
@@ -92,6 +95,7 @@ bool command_line::parse(int argc,char** argv) {
         if (option=="-v" || option=="version") option="--version";
         if (option=="-d") option="--debug";
         if (option=="-s") option="--silent";
+        if (option=="-L") option="--loose";
         if (option=="-l") option="--location";
         bool consumed=false;
         auto value=[&]() {
@@ -130,6 +134,9 @@ bool command_line::parse(int argc,char** argv) {
             return false;
         } else if (option=="--accessLog") options.access_log=true;
         else if (option=="--silent") silent=true;
+        else if (option=="--loose") options.loose=true;
+        else if (option=="--disableProductStyleUrl") options.path_style=true;
+        else if (option=="--pwd") options.password=value();
         else if (option=="--inMemoryPersistence") memory=true;
         else if (option=="--extentMemoryLimit") {
             const auto text=value();
@@ -199,8 +206,10 @@ bool command_line::parse(int argc,char** argv) {
     if (memory && (!location.empty() || !account_path.empty()))
         throw std::invalid_argument("--inMemoryPersistence conflicts with --location or --accountStorePath");
     if (silent && options.access_log) throw std::invalid_argument("--silent conflicts with --accessLog");
-    if (options.cert.empty()!=options.key.empty() || (options.oauth && options.cert.empty()))
-        throw std::invalid_argument("TLS requires --cert and --key. Basic OAuth requires TLS.");
+    if ((!options.key.empty() && !options.password.empty()) ||
+        options.cert.empty()!=(options.key.empty() && options.password.empty()) ||
+        (options.oauth && options.cert.empty()))
+        throw std::invalid_argument("TLS requires --cert with either --key or --pwd. --oauth requires TLS.");
     if (limit_set && !memory) throw std::invalid_argument("--extentMemoryLimit requires --inMemoryPersistence");
     if (memory && !limit_set) extent_limit=default_limit();
     if (!memory && location.empty()) location=".";
