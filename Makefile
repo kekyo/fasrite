@@ -49,6 +49,10 @@ bench-checksum: build/checksum
 bench-http: build/fasrite
 	node benchmarks/http.ts
 
+.PHONY: bench-idle
+bench-idle: build/fasrite
+	node benchmarks/idle.ts
+
 clean:
 	$(RM) build/extents-bench build/sync-bench build/splice-bench
 	$(RM) build/get $(OBJECTS) $(OBJECTS:.o=.d) build/fasrite build/batch-driver build/native-driver build/checksum build/fasrite-test build/storage-test.o build/storage-test.d $(WIN_OBJECTS) $(WIN_OBJECTS:.o=.d) build/windows/fasrite.exe

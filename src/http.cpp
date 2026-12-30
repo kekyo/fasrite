@@ -162,7 +162,8 @@ class connection {
     bool sampling=false;
     std::shared_ptr<activity> active;
     static constexpr size_t header_limit=65536;
-    size_t capacity=header_limit;
+    static constexpr size_t initial_capacity=8*1024;
+    size_t capacity=initial_capacity;
     string buffer=string(capacity,'\0');
     string_view decoded;
     // Large memory uploads retain whole pages. Fill successive unused ranges
@@ -381,13 +382,21 @@ class connection {
     }
 
     promise<void> receive() {
+        // llhttp owns no bytes between calls. Grow only after the previous
+        // window was consumed, leaving pipelined input in its original buffer.
+        if (!active->idle && offset==capacity && capacity<header_limit)
+            capacity=std::min(capacity*2,header_limit);
+        if (headers_done && retaining) capacity=std::max(capacity,header_limit);
 #ifndef _WIN32
         // Pay for a larger receive window only on sustained plain uploads.
-        if (!tls && headers_done && capacity==header_limit && (retaining || offset==capacity)) {
+        if (!tls && headers_done && (retaining || offset>=initial_capacity)) {
             capacity=128*1024;
         }
 #endif
-        if (!retaining && buffer.size()!=capacity) buffer.resize(capacity);
+        if (!retaining && buffer.size()!=capacity) {
+            if (metrics::enabled && buffer.capacity()<capacity) ++metrics::allocations.calls;
+            buffer.resize(capacity);
+        }
         if (retaining) {
             if (!page || cursor+offset+capacity>page->size()) {
                 if (metrics::enabled) ++metrics::allocations.calls;
@@ -524,6 +533,19 @@ class connection {
                 const auto report=metrics::sample();
                 co_await out.reply(200,report,"Content-Type: application/json\r\n");
             } else co_await handle(req, in, out);
+            if (keep && !available && capacity>initial_capacity) {
+                // All handler I/O has drained. A retained page may still be
+                // owned by a Blob, so only drop the connection's reference.
+                decoded={};
+                page.reset();
+                retaining=false;
+                offset=0;
+                capacity=initial_capacity;
+                if (buffer.size()>capacity) {
+                    if (metrics::enabled) ++metrics::allocations.calls;
+                    string(capacity,'\0').swap(buffer);
+                }
+            }
             active->idle=true;
             active->last=std::chrono::steady_clock::now();
         } while (keep);

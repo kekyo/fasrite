@@ -88,6 +88,24 @@ test('rejects ambiguous length and oversized headers', async () => {
     await exchange(post + 'X-Large: ' + 'a'.repeat(67000) + '\r\n' + last)
   ).toMatch(/^HTTP\/1.1 431/);
 });
+test('counts fragmented headers independently of the body and following request', async () => {
+  const prefix = post + 'X-Long: ';
+  const body = 'b'.repeat(256 * 1024 + 3);
+  const suffix = '\r\nContent-Length: ' + body.length + '\r\n\r\n';
+  const head = prefix.padEnd(65536 - suffix.length, 'x') + suffix;
+  const reply = await exchange(
+    head.slice(0, 8191),
+    head.slice(8191, 65535),
+    head.slice(-1) + body + post + 'Content-Length: 1\r\n' + last + 'y'
+  );
+  expect(reply.match(/HTTP\/1.1 200 OK/g)).toHaveLength(2);
+  expect(reply).toContain('\r\n\r\n' + body + 'HTTP');
+  expect(reply.endsWith('\r\n\r\ny')).toBe(true);
+  expect(await exchange(head.slice(0, -4), '0\r\n\r\n')).toMatch(
+    /^HTTP\/1.1 431/
+  );
+});
+
 test('disconnect does not interrupt concurrent transfers', async () => {
   const socket = connect(server.port, '127.0.0.1');
   socket.end(post + 'Content-Length: 1000\r\n\r\nincomplete');
