@@ -6,6 +6,7 @@
 
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
+import { existsSync } from 'node:fs';
 import {
   copyFile,
   mkdir,
@@ -80,6 +81,11 @@ for (const suite of inventory) {
       'common/EnvironmentFunctions',
       'common/LokiAccountModelStore',
       'blob/BlobServer',
+      'blob/accessLog',
+      'linuxbinary',
+      ...(existsSync('build/windows/fasrite.exe') && existsSync('/usr/bin/wine')
+        ? ['exe']
+        : []),
       'common/environment',
       'blob/blobEnvironment',
       'queue/queueEnvironment',
@@ -255,7 +261,7 @@ for (const suite of inventory) {
       FASRITE_CONTRACT:
         name === 'blob/apis/blob.versioning.contract' ? '1' : undefined,
       FASRITE_WINE: process.env.FASRITE_WINE,
-      WINEPREFIX: process.env.WINEPREFIX,
+      WINEPREFIX: process.env.WINEPREFIX ?? resolve('build/wine'),
       WINEARCH: process.env.WINEARCH,
       WINEDEBUG: process.env.WINEDEBUG,
     };

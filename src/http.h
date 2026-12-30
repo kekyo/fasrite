@@ -94,8 +94,10 @@ struct response_writer {
 /// Handler invoked once per request on the dispatcher thread.
 using handler = std::function<promise<void>(const http_request&, body_reader&, response_writer&)>;
 
-/// Optional server credentials and emulator authentication configuration.
-struct security {
+/// Per-listener transport, logging and authentication options.
+struct listener_options {
+    bool access_log=false; ///< Log request lines and response status to stderr.
+    string service; ///< Service name for Azurite-compatible CLI diagnostics.
     string cert; ///< Certificate chain in PEM format.
     string key; ///< PEM private key.
     bool oauth = false; ///< Enable the emulator's basic OAuth check over TLS.
@@ -107,5 +109,5 @@ struct security {
 /// @param handle Handler retained for all accepted connections.
 /// @param options Transport configuration.
 /// @return A root promise which runs for the lifetime of the server.
-promise<void> listen_http(io_engine& io, uint16_t port, handler handle, security options = {});
+promise<void> listen_http(io_engine& io, uint16_t port, handler handle, listener_options options = {});
 } // namespace fasrite

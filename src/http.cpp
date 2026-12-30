@@ -17,6 +17,7 @@
 #include <array>
 #include <chrono>
 #include <iostream>
+#include <ctime>
 #include <memory>
 #include <system_error>
 
@@ -159,6 +160,7 @@ class connection {
     socket_handle socket;
     std::unique_ptr<SSL,decltype(&SSL_free)> tls{nullptr,SSL_free};
     bool oauth;
+    bool logging=false;
     bool sampling=false;
     std::shared_ptr<activity> active;
     static constexpr size_t header_limit=65536;
@@ -465,6 +467,37 @@ class connection {
         co_return decoded;
     }
 
+    void log_request(int status,uint64_t bytes) const {
+        const auto now=std::time(nullptr);
+        std::tm time{};
+#ifdef _WIN32
+        gmtime_s(&time,&now);
+#else
+        gmtime_r(&now,&time);
+#endif
+        char stamp[48];
+        std::strftime(stamp,sizeof(stamp),"%d/%b/%Y:%H:%M:%S +0000",&time);
+        string target;
+        string_view rest=req.target;
+        while (!rest.empty()) {
+            // Do not put a SAS signature in the access log.
+            if ((rest.front()=='?' || rest.front()=='&') && lower(rest.substr(1,4))=="sig=") {
+                target+=rest.front();
+                target+="sig=[redacted]";
+                rest.remove_prefix(5);
+                auto end=rest.find('&');
+                if (end==rest.npos) break;
+                rest.remove_prefix(end);
+                continue;
+            }
+            if (rest.front()=='"' || rest.front()=='\\') target+='\\';
+            target+=rest.front();
+            rest.remove_prefix(1);
+        }
+        std::clog<<"127.0.0.1 - - ["<<stamp<<"] \""<<req.method<<' '<<target<<" HTTP/"
+            <<unsigned(parser.http_major)<<'.'<<unsigned(parser.http_minor)<<"\" "<<status<<' '<<bytes<<std::endl;
+    }
+
     string header(int status, uint64_t size, string_view fields) {
         if (started) throw std::logic_error("Response already started");
         started = true;
@@ -472,6 +505,7 @@ class connection {
 #ifdef _WIN32
         if (waiting_clients) keep=false;
 #endif
+        if (logging) log_request(status,omit_body?0:size);
         keep = keep && done;
         string head = "HTTP/1.1 " + std::to_string(status) + " " + reason(status) + "\r\n";
         if (status != 204 && status != 304) head += "Content-Length: " + std::to_string(size) + "\r\n";
@@ -566,12 +600,13 @@ class connection {
     }
 
 public:
-    static promise<void> serve(io_engine& io, socket_id fd, handler handle, SSL_CTX* context, bool basic
+    static promise<void> serve(io_engine& io, socket_id fd, handler handle, SSL_CTX* context, bool basic,bool logging
 #ifdef _WIN32
         , [[maybe_unused]] cardio::primitives::lock_handle slot
 #endif
     ) {
         connection client(io, fd,context,basic);
+        client.logging=logging;
         cardio::fire_and_forget(watch(client.active));
         int status = 0;
         try {
@@ -597,7 +632,7 @@ public:
     }
 };
 
-promise<void> listen_http(io_engine& io, uint16_t port, handler handle, security options) {
+promise<void> listen_http(io_engine& io, uint16_t port, handler handle, listener_options options) {
     std::unique_ptr<SSL_CTX,decltype(&SSL_CTX_free)> context(nullptr,SSL_CTX_free);
     if (!options.cert.empty()) {
         context.reset(SSL_CTX_new(TLS_server_method()));
@@ -622,10 +657,16 @@ promise<void> listen_http(io_engine& io, uint16_t port, handler handle, security
     address.sin_port = htons(port);
     auto addr = reinterpret_cast<sockaddr*>(&address);
     socklen_t length = sizeof(address);
+    auto report=[&](string_view state) {
+        std::cout<<"Azurite "<<options.service<<" service is "<<state<<" at "
+            <<(context?"https":"http")<<"://127.0.0.1:"<<ntohs(address.sin_port)<<std::endl;
+    };
+    if (!options.service.empty()) report("starting");
     checked(::bind(listener.fd, addr, length));
     checked(::listen(listener.fd, SOMAXCONN));
     checked(::getsockname(listener.fd, addr, &length));
-    std::cout << "Listening on 127.0.0.1:" << ntohs(address.sin_port) << std::endl;
+    if (!options.service.empty()) report("successfully listening");
+    else std::cout << "Listening on 127.0.0.1:" << ntohs(address.sin_port) << std::endl;
     for (;;) {
 #ifdef _WIN32
         // Only the listener has a stable handle for the lifetime of the port.
@@ -647,12 +688,12 @@ promise<void> listen_http(io_engine& io, uint16_t port, handler handle, security
         auto slot=std::move(co_await pending);
         --waiting_clients;
         auto fd=std::exchange(client.fd,INVALID_SOCKET);
-        cardio::fire_and_forget(connection::serve(io,fd,handle,context.get(),options.oauth,std::move(slot)));
+        cardio::fire_and_forget(connection::serve(io,fd,handle,context.get(),options.oauth,options.access_log,std::move(slot)));
 #else
         socket_id fd = co_await io.submit<int>([&listener](io_uring_sqe* sqe) {
             io_uring_prep_accept(sqe, listener.fd, nullptr, nullptr, SOCK_CLOEXEC);
         }, completed);
-        cardio::fire_and_forget(connection::serve(io, fd, handle,context.get(),options.oauth));
+        cardio::fire_and_forget(connection::serve(io, fd, handle,context.get(),options.oauth,options.access_log));
 #endif
     }
 }

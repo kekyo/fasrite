@@ -26,6 +26,9 @@ export const verifiedTarget = (
   line: number
 ) => {
   if (!line || !calls.length) return false;
+  if (suite === 'blob/accessLog') return calls.includes('accessLog');
+  if (suite === 'linuxbinary' || suite === 'exe')
+    return calls.includes(suite === 'exe' ? 'windowsCli' : 'linuxCli');
   if (suite === 'common/LokiAccountModelStore')
     return calls.includes('accountStore');
   if (suite === 'blob/BlobServer') return calls.includes('blobServer');

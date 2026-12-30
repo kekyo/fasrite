@@ -11,6 +11,10 @@
 #include <charconv>
 #include <iostream>
 #include <thread>
+#ifdef _WIN32
+#include <io.h>
+#include <fcntl.h>
+#endif
 
 using namespace fasrite;
 
@@ -28,6 +32,15 @@ static promise<void> echo(const http_request&, body_reader& in, response_writer&
 int main(int argc, char** argv) {
     try {
         uint16_t port = 10000;
+        std::array<uint16_t,3> ports{10000,10001,10002};
+        bool per_service=false;
+        auto parse_port=[](string_view arg) {
+            uint16_t value{};
+            auto end=arg.data()+arg.size();
+            auto parsed=std::from_chars(arg.data(),end,value);
+            if (parsed.ec!=std::errc{} || parsed.ptr!=end) throw std::invalid_argument("Invalid port");
+            return value;
+        };
         bool benchmark = false;
         bool versioning = false;
         bool grouped=false;
@@ -39,10 +52,19 @@ int main(int argc, char** argv) {
         bool debug=false;
         bool skip_check=false;
         bool specified_port = false;
-        security options;
+        listener_options options;
         for (int i = 1; i < argc; ++i) {
             const string_view option = argv[i];
-            if (option == "--echo") benchmark = true;
+            if (option=="--version" || option=="-v" || option=="version") {
+                std::cout<<"fasrite (Azurite 3.38.0 compatibility target)"<<std::endl;
+                return 0;
+            }
+            if (option=="--accessLog") options.access_log=true;
+            else if ((option=="--blobPort" || option=="--queuePort" || option=="--tablePort") && i+1<argc) {
+                per_service=true;
+                ports[option=="--blobPort"?0:option=="--queuePort"?1:2]=parse_port(argv[++i]);
+            }
+            else if (option == "--echo") benchmark = true;
             else if (option == "--metrics") metrics::enabled=true;
 #ifndef _WIN32
             else if (option=="--hash-workers" && i+1<argc) {
@@ -75,11 +97,8 @@ int main(int argc, char** argv) {
             else if (option == "--location" && i+1 < argc) location = argv[++i];
             else if (option == "--port" && i + 1 < argc) {
                 specified_port=true;
-                const string_view arg = argv[++i];
-                auto end = arg.data() + arg.size();
-                auto result = std::from_chars(arg.data(), end, port);
-                if (result.ec != std::errc{} || result.ptr != end) throw std::invalid_argument("Invalid port");
-            } else throw std::invalid_argument("Usage: fasrite [--echo] [--metrics] [--service all|blob|queue|table] [--port PORT] [--location DIR] [--durability strict|group] [--buffers 1|2|4|8]"
+                port=parse_port(argv[++i]);
+            } else throw std::invalid_argument("Usage: fasrite [--echo] [--metrics] [--service all|blob|queue|table] [--port PORT | --blobPort N --queuePort N --tablePort N] [--accessLog] [--version] [--location DIR] [--durability strict|group] [--buffers 1|2|4|8]"
 #ifndef _WIN32
                 " [--hash-workers 0|1|2|4|8]"
 #endif
@@ -88,6 +107,9 @@ int main(int argc, char** argv) {
         if (options.cert.empty()!=options.key.empty() || (options.oauth && options.cert.empty()))
             throw std::invalid_argument("TLS requires --cert and --key. Basic OAuth requires TLS.");
 #ifdef _WIN32
+        // The cross-platform service CLI uses LF-delimited progress records.
+        if (per_service && _setmode(_fileno(stdout),_O_BINARY)==-1)
+            throw std::runtime_error("Cannot configure service output");
         WSADATA winsock{};
         if (WSAStartup(MAKEWORD(2,2),&winsock)) throw std::runtime_error("Winsock initialization failed");
         struct cleanup { ~cleanup(){WSACleanup();} } winsock_cleanup;
@@ -100,6 +122,7 @@ int main(int argc, char** argv) {
         if (hash_workers) digests.emplace(dispatcher,worker_dispatcher.emplace(group),2*hash_workers);
 #endif
         io_engine io(1024);
+        if (per_service && specified_port) throw std::invalid_argument("Conflicting port options");
         if (service.empty()) service=specified_port || benchmark?"blob":"all";
         if (service=="all" && port>65533) throw std::invalid_argument("Insufficient port range");
         if (benchmark && service!="blob") throw std::invalid_argument("Echo requires a single listener");
@@ -157,6 +180,10 @@ int main(int argc, char** argv) {
                 return (it==routes->end()?routes->begin():it)->second(req,in,out);
             };
             auto selected=port && (!specified_port || service=="all")?port+i:port;
+            if (per_service) {
+                selected=ports[i];
+                options.service=i==0?"Blob":i==1?"Queue":"Table";
+            }
             servers.emplace_back(listen_http(io,selected,std::move(handle),options));
             (void)servers.back().try_result();
         }

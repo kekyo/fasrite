@@ -5,6 +5,9 @@
 //
 
 import { Readable } from 'node:stream';
+import { subscribe } from 'node:diagnostics_channel';
+import type { ClientRequest } from 'node:http';
+import { mkdirSync, symlinkSync } from 'node:fs';
 import { once } from 'node:events';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -404,6 +407,69 @@ if (
 }
 
 const nativeSuite = process.env.FASRITE_NATIVE_SUITE;
+if (nativeSuite === 'linuxbinary' || nativeSuite === 'exe') {
+  const windows = nativeSuite === 'exe';
+  const binary = fileURLToPath(
+    new URL(
+      windows ? '../../../build/windows/fasrite.exe' : '../../../build/fasrite',
+      import.meta.url
+    )
+  );
+  const alias = windows ? '.\\release\\azurite.exe' : './release/azuritelinux';
+  mkdirSync('release', { recursive: true });
+  symlinkSync(binary, alias);
+  const childProcess = load('child_process');
+  const execFile = childProcess.execFile;
+  let server: ReturnType<typeof spawn> | undefined;
+  // The upstream command passes joined flags to a shell with an empty
+  // environment. Start the same executable directly so we own its PID.
+  childProcess.execFile = (
+    file: string,
+    args: string[],
+    ...rest: unknown[]
+  ) => {
+    if (file !== alias) return execFile(file, args, ...rest);
+    if (server) throw Error('Duplicate CLI child');
+    const flags = args.flatMap((arg) => arg.split(' '));
+    if (process.env.FASRITE_MODE === 'file')
+      flags.push('--location', 'workspace');
+    const child = spawn(
+      windows ? 'wine' : binary,
+      windows ? [binary, ...flags] : flags,
+      {
+        env: { ...process.env, WINEDEBUG: '-all' },
+      }
+    );
+    server = child;
+    process.once('exit', () => child.kill());
+    child.stderr.pipe(process.stderr);
+    return child;
+  };
+  // A name lookup in upstream teardown can match an unrelated process.
+  // Only the direct child is eligible for termination, even if a PID is reused.
+  const kill = process.kill;
+  process.kill = (pid, signal) => {
+    if (pid !== server?.pid)
+      throw Error('Refusing to terminate an unrelated process');
+    if (server.exitCode !== null || server.signalCode !== null || server.killed)
+      return true;
+    return kill(pid, signal);
+  };
+  subscribe('http.client.request.created', (message: unknown) => {
+    const { request } = message as { request: ClientRequest };
+    request.once('response', (response) => {
+      const port = response.socket.remotePort;
+      if (
+        server?.exitCode === null &&
+        port &&
+        [11000, 11001, 11002].includes(port)
+      ) {
+        process.env.FASRITE_ACTIVE_PORT = String(port);
+        calls.push(windows ? 'windowsCli' : 'linuxCli');
+      }
+    });
+  });
+}
 if (
   nativeSuite === 'common/LokiAccountModelStore' ||
   nativeSuite === 'blob/BlobServer'
@@ -449,7 +515,7 @@ if (
     },
   });
 }
-if (nativeSuite === 'blob/BlobServer') {
+if (nativeSuite === 'blob/BlobServer' || nativeSuite === 'blob/accessLog') {
   const logger = load('./dist/src/common/Logger.js').default;
   const module = load('./dist/src/blob/BlobServer.js');
   module.default = new Proxy(module.default, {
@@ -465,7 +531,7 @@ if (nativeSuite === 'blob/BlobServer') {
             [
               '--port',
               '0',
-              '--debug',
+              ...(config.accessLogWriteStream ? ['--accessLog'] : ['--debug']),
               '--location',
               dirname(config.metadataDBPath),
               ...(accountStore
@@ -475,7 +541,12 @@ if (nativeSuite === 'blob/BlobServer') {
           );
           const closed = once(child, 'close');
           const logs = createInterface({ input: child.stderr });
-          logs.on('line', (line) => logger.info(line));
+          logs.on('line', (line) => {
+            if (config.accessLogWriteStream) {
+              config.accessLogWriteStream.write(line + '\n');
+              calls.push('accessLog');
+            } else logger.info(line);
+          });
           stop = async () => {
             child.kill();
             await closed;
@@ -490,6 +561,7 @@ if (nativeSuite === 'blob/BlobServer') {
           process.env.FASRITE_ACTIVE_PORT = port;
           calls.push('blobServer');
         },
+        clean: async () => {},
         getHttpServerAddress: () => address,
         close: async () => {
           await stop?.();

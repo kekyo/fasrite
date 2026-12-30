@@ -17,7 +17,59 @@ const revision = execFileSync('git', ['rev-parse', 'HEAD'], {
   encoding: 'utf8',
 }).trim();
 const results = [];
-const mappings: [string, number, string, string, string][] = [
+type Mapping = [string, number, string, string, string, ('memory' | 'file')?];
+const mappings: Mapping[] = [
+  [
+    'common/LokiAccountModelStore',
+    173,
+    'reject persisted account names',
+    'combined',
+    'duplicate persisted account names are rejected case-insensitively',
+  ],
+  [
+    'common/cliVersion',
+    29,
+    'prints the package version',
+    'compatibility',
+    'CLI version flags report the native program and exit',
+  ],
+  ...(['memory', 'file'] as const).flatMap((mode): Mapping[] => [
+    [
+      'blob/apis/container',
+      731,
+      'only show uncommitted blobs',
+      'compatibility',
+      mode +
+        ' lists staged and committed blocks through the SDK and signed REST requests',
+      mode,
+    ],
+    [
+      'blob/apis/container',
+      1845,
+      "'+' in query",
+      'compatibility',
+      mode +
+        ' distinguishes encoded plus and space in Shared Key list prefixes',
+      mode,
+    ],
+    [
+      'blob/apis/pageblob',
+      1977,
+      'setAccessTier for Page blob',
+      'compatibility',
+      mode + ' refuses premium page tiers on the standard account',
+      mode,
+    ],
+    [
+      'table/auth/oauth',
+      393,
+      'Should not work with HTTP',
+      'compatibility',
+      mode +
+        ' separates SDK transport refusal from Table HTTP bearer rejection',
+      mode,
+    ],
+  ]),
   ...([472, 514] as const).map(
     (line): [string, number, string, string, string] => {
       const phase = line === 472 ? 'during' : 'before';
@@ -52,7 +104,7 @@ const mappings: [string, number, string, string, string][] = [
     'account versioning settings survive restart independently',
   ],
 ];
-for (const [suite, line, fragment, native, title] of mappings) {
+for (const [suite, line, fragment, native, title, mode = 'file'] of mappings) {
   const upstream = 'tests/' + suite + '.test.ts';
   const declaration = (
     await readFile('deps/azurite/' + upstream, 'utf8')
@@ -67,7 +119,7 @@ for (const [suite, line, fragment, native, title] of mappings) {
   results.push({
     file: upstream,
     line,
-    mode: 'file',
+    mode,
     source: file,
     title,
     status: actual.status,
