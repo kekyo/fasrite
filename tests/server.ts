@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
-import { isAbsolute } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
 
 /** Start a native or cross-compiled test process.
  * @param args Native server arguments.
@@ -9,10 +9,12 @@ import { isAbsolute } from 'node:path';
  */
 export const launchServer = (args: string[]) => {
   const wine = process.env.FASRITE_WINE === '1';
-  const command = wine ? 'wine' : 'build/fasrite';
+  const command = wine
+    ? 'wine'
+    : resolve(import.meta.dirname, '../build/fasrite');
   const argv = wine
     ? [
-        'build/windows/fasrite.exe',
+        resolve(import.meta.dirname, '../build/windows/fasrite.exe'),
         ...args.map((x) => (isAbsolute(x) ? 'Z:' + x : x)),
       ]
     : args;

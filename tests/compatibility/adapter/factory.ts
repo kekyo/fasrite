@@ -15,9 +15,20 @@ const factories: Record<string, string> = {
 // The runner owns the process and its workspace. Some tests build their URLs
 // directly from server.config, even in Azurite's external connection mode.
 const factory = load(factories[service]).default;
-factory.prototype.createServer = () => ({
-  config: { host: '127.0.0.1', port },
-  start: async () => {},
-  close: async () => {},
-  clean: async () => {},
-});
+factory.prototype.createServer = (...args: unknown[]) => {
+  const accountStore = args[4] as
+    { hasBlobVersioningEnabledInConfiguration(): boolean } | undefined;
+  const plain = process.env.FASRITE_UNVERSIONED_PORT;
+  const endpoint =
+    plain &&
+    accountStore &&
+    !accountStore.hasBlobVersioningEnabledInConfiguration()
+      ? Number(plain)
+      : port;
+  return {
+    config: { host: '127.0.0.1', port: endpoint },
+    start: async () => {},
+    close: async () => {},
+    clean: async () => {},
+  };
+};

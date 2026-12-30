@@ -51,7 +51,19 @@ for (const suite of inventory) {
   const [kind, , file] = name.split('/');
   if (service !== 'all' && kind !== service) continue;
   if (!all && selection !== file && selection !== name) continue;
+  const restart = name === 'blob/upgradeRegression' && mode === 'file';
+  if (restart)
+    for (const d of suite.declarations.filter((x) => x.exclusion)) {
+      excluded++;
+      results.push({
+        file: suite.path,
+        ...d,
+        status: 'excluded',
+        reason: d.exclusion,
+      });
+    }
   if (
+    !restart &&
     !(name.includes('/apis/') && !name.includes('production.parity')) &&
     !extra.has(name)
   ) {
@@ -88,7 +100,7 @@ for (const suite of inventory) {
     ...(name.endsWith('/oauth') ? ['--oauth', 'basic'] : []),
     ...(mode === 'file' ? ['--location', path] : []),
   ];
-  let server;
+  let server, plain;
   try {
     await rm(report, { force: true });
     if (tls) await mkdir(path + '/tests');
@@ -114,32 +126,48 @@ for (const suite of inventory) {
         ],
         { stdio: 'ignore' }
       );
-    server = await startServerAt(
-      kind === 'queue' ? 11001 : kind === 'table' ? 11002 : 0,
-      ...flags
-    );
-    const pattern =
-      process.env.CASES ??
-      (all || process.env.SUITE || kind !== 'blob'
-        ? '.'
-        : 'upload with string body|upload .PutBlob.|upload empty blob|upload should fail when metadata');
+    if (!restart)
+      server = await startServerAt(
+        kind === 'queue' ? 11001 : kind === 'table' ? 11002 : 0,
+        ...flags
+      );
+    if (name.includes('versioning'))
+      plain = await startServerAt(
+        0,
+        ...(mode === 'file' ? ['--location', path + '/plain'] : [])
+      );
+    const pattern = restart
+      ? 'should handle startup with multiple existing accounts and containers'
+      : (process.env.CASES ??
+        (all || process.env.SUITE || kind !== 'blob'
+          ? '.'
+          : 'upload with string body|upload .PutBlob.|upload empty blob|upload should fail when metadata'));
     const env: NodeJS.ProcessEnv = {
       PATH: process.env.PATH,
       HOME: path,
       NO_PROXY: '*',
       AZURITE_RUN_VERSIONING_CONTRACT_TESTS: '1',
-      FASRITE_TEST_PORT: String(server.port),
+      FASRITE_TEST_PORT: String(server?.port ?? 0),
+      FASRITE_UNVERSIONED_PORT: plain ? String(plain.port) : undefined,
       FASRITE_TEST_SERVICE: kind,
+      FASRITE_WINE: process.env.FASRITE_WINE,
+      WINEPREFIX: process.env.WINEPREFIX,
+      WINEARCH: process.env.WINEARCH,
+      WINEDEBUG: process.env.WINEDEBUG,
     };
     if (mode === 'memory') env.AZURITE_TEST_INMEMORYPERSISTENCE = 'true';
     if (tls) env.NODE_EXTRA_CA_CERTS = cert;
-    if (kind === 'blob' && !tls)
+    if (server && kind === 'blob' && !tls)
       env.AZURITE_LIVE_TEST_CONNECTION_STRING = connectionString(server.port);
     const child = spawn(
       process.execPath,
       [
         '--import',
-        resolve('tests/compatibility/adapter/factory.ts'),
+        resolve(
+          'tests/compatibility/adapter/' +
+            (restart ? 'restart' : 'factory') +
+            '.ts'
+        ),
         resolve('deps/azurite/node_modules/mocha/bin/mocha.js'),
         '--exit',
         '--timeout',
@@ -147,7 +175,7 @@ for (const suite of inventory) {
         '--grep',
         pattern,
         '--reporter',
-        'json',
+        resolve('tests/compatibility/runner/reporter.ts'),
         '--reporter-option',
         'output=' + report,
         resolve('deps/azurite/dist/tests/' + name + '.test.js'),
@@ -192,7 +220,7 @@ for (const suite of inventory) {
           title: item.fullTitle,
           status,
           reason: item.err.message,
-          port: server.port,
+          port: server?.port,
         });
   } catch (error) {
     console.error(name, error);
@@ -204,12 +232,15 @@ for (const suite of inventory) {
       reason: String(error),
     });
   } finally {
+    if (plain) await plain.stop();
     if (server) await server.stop();
     await rm(path, { recursive: true, force: true });
   }
 }
 const summary = {
   target: 'fasrite',
+  platform:
+    process.env.FASRITE_WINE === '1' ? 'windows-wine' : process.platform,
   mode,
   service,
   executed,

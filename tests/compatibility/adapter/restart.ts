@@ -1,0 +1,23 @@
+import { createRequire } from 'node:module';
+import { startServer } from '../../server.ts';
+
+const load = createRequire(
+  new URL('../../../deps/azurite/package.json', import.meta.url)
+);
+// This test instantiates BlobServer directly. Each start creates a new native
+// process. Reusing the service directory is the only way to retain its data.
+class RestartServer {
+  server?: Awaited<ReturnType<typeof startServer>>;
+  async start() {
+    this.server = await startServer('--location', 'state');
+  }
+  getHttpServerAddress() {
+    if (!this.server) throw new Error('No active Blob listener');
+    return 'http://127.0.0.1:' + this.server.port;
+  }
+  async close() {
+    await this.server?.stop();
+    this.server = undefined;
+  }
+}
+load('./dist/src/blob/BlobServer.js').default = RestartServer;
