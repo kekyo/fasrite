@@ -5,7 +5,7 @@
 //
 
 import assert from 'node:assert/strict';
-import { checkArguments } from '../../cli.ts';
+import { checkArguments, checkListeners } from '../../cli.ts';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -21,6 +21,7 @@ const binary = resolve('build/windows/fasrite.exe');
 process.env.FASRITE_BINARY = binary;
 process.env.NO_PROXY = '*';
 await checkArguments();
+await checkListeners();
 console.log('CLI arguments passed');
 const sandbox = await mkdtemp(resolve('build', 'iocp-'));
 

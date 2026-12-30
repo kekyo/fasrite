@@ -589,6 +589,10 @@ class connection {
                 if (lower(field) != "100-continue") throw http_error{417, "UnsupportedExpectation"};
                 expect = true;
             }
+            // Complete empty requests before authentication. An early error
+            // response can then safely reuse the connection.
+            if (auto length=req.get("content-length"); !expect &&
+                (length.empty() || length=="0") && req.get("transfer-encoding").empty()) parse();
             body_reader in{[this] { return read_body(); },
                 [this](string& target) { return take(target); },[this] { return retain(); }};
             response_writer out{

@@ -5,7 +5,7 @@
 //
 
 import { test } from 'vitest';
-import { checkArguments } from '../cli.ts';
+import { checkArguments, checkListeners } from '../cli.ts';
 
 test(
   'help and invalid options exit without creating a workspace',
@@ -165,12 +165,4 @@ for (const memory of [false, true]) {
   );
 }
 
-import { spawnSync } from 'node:child_process';
-test.skipIf(process.env.FASRITE_WINE === '1')(
-  'reject the legacy valueless debug flag',
-  () => {
-    expect(
-      spawnSync(testPath('fasrite'), ['--debug', '--version']).status
-    ).toBe(1);
-  }
-);
+test('listener settings and log redaction', checkListeners, 30000);

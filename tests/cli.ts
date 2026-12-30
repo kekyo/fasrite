@@ -43,6 +43,13 @@ export const checkArguments = async () => {
     }
     for (const args of [
       ['--unknown'],
+      ['--debug'],
+      ['--debug', '.', '--port', '0'],
+      ['--tableHost', '::1'],
+      ['--queueHost', 'not-a-host'],
+      ['--queueKeepAliveTimeout', '-1'],
+      ['--blobKeepAliveTimeout', '1.5'],
+      ['--blobPort', '11000', '--tablePort', '11000'],
       ['--extentMemoryLimit', '1'],
       ['--inMemoryPersistence', '--extentMemoryLimit=-1'],
       ['--inMemoryPersistence', '--extentMemoryLimit=nan'],
@@ -135,4 +142,61 @@ export const withUnifiedCLI = async (
     await closed;
   }
   return errors;
+};
+
+/** Exercise relative log paths, service options and redaction on each platform. */
+export const checkListeners = async () => {
+  const cwd = await mkdtemp(testPath('listeners-'));
+  try {
+    for (const silent of [false, true]) {
+      const flags = [
+        '--blobHost=localhost',
+        '--tableHost',
+        '127.0.0.1',
+        '--queueHost',
+        'localhost',
+        '--blobPort=0',
+        '--queuePort',
+        '0',
+        '--tablePort',
+        '0',
+        '--queueKeepAliveTimeout=0',
+        '--blobKeepAliveTimeout',
+        '1',
+        '--tableKeepAliveTimeout',
+        '12',
+        '--disableTelemetry',
+        '--inMemoryPersistence',
+        '--extentMemoryLimit',
+        '0.5',
+        '-d',
+        'logs with spaces/debug.log',
+        ...(silent ? ['-s'] : []),
+      ];
+      const output = await withUnifiedCLI(cwd, flags, false, async (ports) => {
+        for (const [i, port] of ports.entries()) {
+          const response = await fetch(
+            'http://127.0.0.1:' + port + '/devstoreaccount1?sig=do-not-print',
+            { headers: { Authorization: 'private-token' } }
+          );
+          await response.text();
+          assert.equal(
+            response.headers.get('keep-alive'),
+            'timeout=' + [1, 5, 12][i]
+          );
+        }
+      });
+      if (silent) assert.equal(output, '');
+      else assert.match(output, /127\.0\.0\.1 .*sig=\[redacted\]/);
+      const file = await readFile(
+        resolve(cwd, 'logs with spaces/debug.log'),
+        'utf8'
+      );
+      assert.equal(file.match(/sig=\[redacted\]/g)?.length, silent ? 6 : 3);
+      assert.doesNotMatch(output + file, /do-not-print|private-token/);
+      assert.deepEqual(await readdir(cwd), ['logs with spaces']);
+    }
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
 };
