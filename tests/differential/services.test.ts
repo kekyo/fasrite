@@ -1,0 +1,124 @@
+import { test, expect } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { startReference } from './reference.ts';
+import { startServer } from '../server.ts';
+import {
+  blobSdk,
+  connectionString,
+  queues,
+  tableClient,
+} from '../compatibility/adapter/account.ts';
+
+const compare = async (
+  service: 'blob' | 'queue' | 'table',
+  run: (port: number) => Promise<unknown>
+) => {
+  const results = [];
+  for (const reference of [true, false]) {
+    const path = await mkdtemp(resolve('build', 'compare-'));
+    try {
+      const server = reference
+        ? await startReference(path, false, service)
+        : await startServer(
+            ...(service === 'blob' ? [] : ['--service', service])
+          );
+      try {
+        results.push(await run(server.port));
+      } finally {
+        await server.stop();
+      }
+    } finally {
+      await rm(path, { recursive: true });
+    }
+  }
+  expect(results[1]).toEqual(results[0]);
+};
+
+const rejectedRequest = async (request: Promise<unknown>) => {
+  try {
+    await request;
+  } catch (error) {
+    const response = error as { statusCode: number; code: string };
+    expect(response.statusCode).toBeGreaterThanOrEqual(400);
+    return [response.statusCode, response.code];
+  }
+  throw new Error('Expected the service to reject the request');
+};
+
+test('Blob range bytes, headers, and error code match the reference', async () => {
+  await compare('blob', async (port) => {
+    const client = blobSdk.BlobServiceClient.fromConnectionString(
+      connectionString(port)
+    ).getContainerClient('differential');
+    await client.create();
+    const blob = client.getBlockBlobClient('dir/a');
+    await blob.upload('abcdef', 6);
+    const reply = await blob.download(1, 3);
+    const parts = [];
+    for await (const part of reply.readableStreamBody!)
+      parts.push(Buffer.from(part));
+    expect(reply.requestId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(reply.date).toBeInstanceOf(Date);
+    await blob.delete();
+    const error = await rejectedRequest(blob.download());
+    return [
+      reply._response.status,
+      reply.contentRange,
+      reply.contentLength,
+      reply.blobType,
+      Buffer.concat(parts).toString(),
+      error,
+    ];
+  });
+});
+
+test('Queue peek, receive and stale receipt match the reference', async () => {
+  await compare('queue', async (port) => {
+    const queue = queues(port).getQueueClient('differential');
+    await queue.create();
+    const posted = await queue.sendMessage('A<&>');
+    const peek = (await queue.peekMessages()).peekedMessageItems[0];
+    const received = (await queue.receiveMessages()).receivedMessageItems[0];
+    const failure = await rejectedRequest(
+      queue.deleteMessage(received.messageId, 'invalid')
+    );
+    await queue.deleteMessage(received.messageId, received.popReceipt);
+    return [
+      posted.messageId === peek.messageId,
+      peek.messageText,
+      peek.dequeueCount,
+      received.dequeueCount,
+      received.messageText,
+      failure,
+      (await queue.getProperties()).approximateMessagesCount,
+    ];
+  });
+});
+
+test('Table query, typed values and failed change sets match the reference', async () => {
+  await compare('table', async (port) => {
+    const table = tableClient(port, 'Differential');
+    await table.createTable();
+    const row = {
+      partitionKey: 'abc',
+      rowKey: 'def',
+      Amount: 40,
+      valid: true,
+      Name: '日本語',
+    };
+    await table.createEntity(row);
+    const failure = await rejectedRequest(
+      table.submitTransaction([
+        ['create', { ...row, rowKey: 'a' }],
+        ['create', row],
+      ])
+    );
+    const data = [];
+    for await (const item of table.listEntities({
+      queryOptions: { filter: "PartitionKey eq 'abc' and Amount gt 10" },
+    }))
+      data.push([item.rowKey, item.Amount, item.valid, item.Name]);
+    return [failure, data];
+  });
+});

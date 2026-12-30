@@ -1,0 +1,114 @@
+#pragma once
+#include "http.h"
+#include <map>
+#include <memory>
+#include <optional>
+
+namespace fasrite {
+/// Metadata and query-string values indexed by name.
+using properties = std::map<string, string, std::less<>>;
+struct allocation;
+struct table_value;
+using free_ranges = std::map<uint64_t,uint64_t>;
+
+/// One immutable slice of a payload.
+struct extent {
+    static constexpr uint64_t hole = UINT64_MAX; ///< Sparse, zero-filled page offset.
+    std::shared_ptr<const string> memory; ///< Shared backing bytes in memory mode.
+    uint64_t offset; ///< First byte within the backing store.
+    uint64_t size;   ///< Number of referenced bytes.
+    std::shared_ptr<allocation> pin{}; ///< Keep the original disk allocation alive across slices.
+};
+
+/// A storage record. Copies pin their payloads across asynchronous reads.
+struct record {
+    properties fields; ///< Persisted service properties.
+    std::vector<extent> chunks; ///< Payload in logical order.
+    uint64_t size = 0; ///< Logical byte length.
+    std::shared_ptr<const table_value> decoded{}; ///< Typed Table data, rebuilt from the journal on restart.
+};
+
+/// Transaction mapping a key to either a replacement record or a deletion.
+using changes = std::map<string, std::optional<record>>;
+
+/// Compute a reflected CRC64/NVME over a chunk.
+/// @param input New bytes.
+/// @param previous Finalized value for preceding chunks.
+/// @return Finalized CRC64.
+uint64_t crc64(string_view input, uint64_t previous = 0);
+
+/// Service-local index with optional journal and immutable file extents.
+class storage {
+    io_engine& io;
+    string directory;
+#ifdef _WIN32
+    HANDLE data = INVALID_HANDLE_VALUE, journal = INVALID_HANDLE_VALUE, folder = INVALID_HANDLE_VALUE;
+    uint64_t journal_offset = 0;
+#else
+    int data = -1, journal = -1, folder = -1;
+#endif
+    uint64_t tail = 0, sequence = 0;
+    std::shared_ptr<free_ranges> available = std::make_shared<free_ranges>();
+    void restore_ranges();
+    bool failed = false;
+    promise<void> checkpoint();
+    void replay(string_view bytes, bool snapshot);
+public:
+    /// Create an empty store.
+    /// @param queue Shared dispatcher ring.
+    explicit storage(io_engine& queue) : io(queue) {}
+    storage(const storage&) = delete;
+    storage& operator=(const storage&) = delete;
+    ~storage();
+
+    using registry=std::map<string,storage*,std::less<>>;
+    string owner; ///< Account owning the metadata and extents.
+    const registry* peers=nullptr; ///< Service-local accounts available for authorized copies.
+    std::map<string, record, std::less<>> rows; ///< Ordered record index.
+    cardio::primitives::mutex writer; ///< Hold from validation through commit, never across network I/O.
+
+    /// Restore a service directory before accepting requests.
+    /// @param root Local storage root, or empty for memory mode.
+    /// @param service Service directory name.
+    /// @return Completion of recovery.
+    promise<void> restore(string root, string service);
+    /// Read a bounded account configuration through the platform I/O backend.
+    /// @param path JSON configuration selected by the operator.
+    /// @return Contents of the configuration.
+    promise<string> read_config(string path);
+    /// Append a bounded slice to a private, uncommitted record.
+    /// @param row Payload to extend.
+    /// @param bytes Data valid until completion.
+    /// @return Write completion.
+    promise<void> append(record& row, string_view bytes);
+    /// Stream the logical contents of a pinned record.
+    /// @param row Stable copy of the record.
+    /// @param out HTTP output stream.
+    /// @return Transfer completion.
+    promise<void> send(const record& row, response_writer& out);
+    /// Publish a transaction while holding the writer mutex.
+    /// @param batch Staged changes.
+    /// @return Completion after journal sync and publication.
+    promise<void> commit(changes batch);
+};
+
+struct context;
+/// Read an account's versioning policy at the start of an authenticated operation.
+using version_policy=std::function<promise<bool>(const context&)>;
+
+/// Configure the Blob handler.
+/// @param store Shared backing store for all connections.
+/// @param versioning Retain previous blob versions when enabled.
+/// @param config Optional account settings file, reread before each operation.
+/// @param policy Optional dynamic policy, also invoked for individual batch operations.
+/// @return Request handler for the Blob listener.
+handler blob_service(storage& store,bool versioning,string config={},version_policy policy={});
+/// Create the Queue request handler and rebuild its visibility indexes.
+/// @param store Queue service store.
+/// @return Request handler.
+handler queue_service(storage& store);
+/// Create the Table service handler.
+/// @param store Table service store.
+/// @return Request handler.
+handler table_service(storage& store);
+} // namespace fasrite

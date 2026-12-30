@@ -1,0 +1,128 @@
+CXX = g++
+CC = gcc
+CPPFLAGS = -Isrc -isystem deps/cardio/include -isystem deps/llhttp/include -DCARDIO_WITH_LINUX_IO_URING=1
+CXXFLAGS = -std=c++20 -O2 -g -Wall -Wextra -Wpedantic
+CFLAGS = -std=c99 -O2
+CPPFLAGS += -isystem deps/json/single_include $(shell pkg-config --cflags libxml-2.0)
+LDLIBS = -luring -pthread -lssl -lcrypto $(shell pkg-config --libs libxml-2.0)
+OBJECTS = $(patsubst src/%.cpp,build/%.o,$(wildcard src/*.cpp)) $(addprefix build/llhttp/,api.o http.o llhttp.o)
+
+.PHONY: all test clean bench-http
+all: build/fasrite
+
+build/fasrite: $(OBJECTS)
+	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
+
+build/%.o: src/%.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+build/llhttp/%.o: deps/llhttp/src/%.c deps/llhttp/include/llhttp.h
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+node_modules/.package-lock.json: package-lock.json
+	npm ci
+
+test: deps/azurite/dist/tests/blob/apis/blockblob.test.js build/fasrite node_modules/.package-lock.json
+	npm run check
+	npm test
+
+bench-http: build/fasrite
+	node benchmarks/http.ts
+
+clean:
+	$(RM) $(OBJECTS) $(OBJECTS:.o=.d) build/fasrite build/batch-driver $(WIN_OBJECTS) $(WIN_OBJECTS:.o=.d) build/windows/fasrite.exe
+
+-include $(OBJECTS:.o=.d)
+
+.PHONY: inventory compatibility
+
+deps/azurite/dist/tests/blob/apis/blockblob.test.js: deps/azurite/package-lock.json
+	cd deps/azurite && npm ci --ignore-scripts --no-audit --no-fund && npm run build
+
+inventory: node_modules/.package-lock.json
+	@mkdir -p build
+	node tests/compatibility/runner/inventory.ts
+
+build/batch-driver: tests/compatibility/adapter/batch.cpp $(filter-out build/main.o,$(OBJECTS))
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
+
+compatibility: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js inventory $(if $(filter blockblob.versioning blob/apis/blockblob.versioning all,$(SUITE)),build/batch-driver)
+	node tests/compatibility/runner/official.ts
+
+.PHONY: bench-blob
+bench-blob: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
+	node benchmarks/blob.ts
+
+.PHONY: bench-stream
+bench-stream: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
+	node benchmarks/stream.ts
+.PHONY: compatibility-all
+compatibility-all: build/fasrite build/batch-driver deps/azurite/dist/tests/blob/apis/blockblob.test.js inventory
+	SERVICE=all SUITE=all node tests/compatibility/runner/official.ts
+
+.PHONY: compatibility-report
+compatibility-report:
+	node tests/compatibility/runner/summary.ts
+
+# Cross compile against the mingw64 OpenSSL and libxml2 development packages.
+# An explicit WIN_PREFIX selects an already provisioned development tree.
+WIN_CACHE ?= build/cross
+WIN_PREFIX ?= $(WIN_CACHE)/mingw64
+WIN_REPO = https://repo.msys2.org/mingw/mingw64
+.PHONY: windows-deps
+windows-deps: $(WIN_CACHE)/.installed
+
+$(WIN_CACHE)/.installed: windows-packages.sha256
+	@mkdir -p $(@D)
+	@set -eu; cd $(@D); \
+	while read -r digest package; do \
+		if test ! -f "$$package" || ! printf '%s  %s\n' "$$digest" "$$package" | sha256sum --check --status -; then \
+			curl --fail --silent --show-error --location --proto '=https' --retry 3 -o "$$package.tmp" "$(WIN_REPO)/$$package"; \
+			printf '%s  %s\n' "$$digest" "$$package.tmp" | sha256sum --check -; \
+			mv "$$package.tmp" "$$package"; \
+		fi; \
+		tar --zstd -xf "$$package" mingw64; \
+	done < "$(abspath $<)"
+	@touch $@
+
+WIN_CXX ?= x86_64-w64-mingw32-g++-posix
+WIN_CC ?= x86_64-w64-mingw32-gcc-posix
+WIN_CPPFLAGS = -Isrc -isystem deps/cardio/include -isystem deps/llhttp/include -isystem deps/json/single_include \
+	-isystem $(WIN_PREFIX)/include -isystem $(WIN_PREFIX)/include/libxml2 -D_WIN32_WINNT=0x0A00 -DWIN32_LEAN_AND_MEAN -DNOMINMAX
+WIN_OBJECTS = $(OBJECTS:build/%=build/windows/%)
+ifeq ($(WIN_PREFIX),$(WIN_CACHE)/mingw64)
+$(WIN_OBJECTS): $(WIN_CACHE)/.installed
+endif
+.PHONY: windows
+windows: build/windows/fasrite.exe
+
+build/windows/%.o: src/%.cpp
+	@mkdir -p $(@D)
+	$(WIN_CXX) $(WIN_CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+build/windows/llhttp/%.o: deps/llhttp/src/%.c deps/llhttp/include/llhttp.h
+	@mkdir -p $(@D)
+	$(WIN_CC) $(WIN_CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+build/windows/fasrite.exe: $(WIN_OBJECTS)
+	$(WIN_CXX) -static-libstdc++ -static-libgcc $^ -L$(WIN_PREFIX)/lib -lssl -lcrypto -lxml2 -lmswsock -lws2_32 -luser32 -o $@
+
+-include $(WIN_OBJECTS:.o=.d)
+
+.PHONY: windows-runtime test-wine
+windows-runtime: windows
+	cp "$$($(WIN_CXX) -print-file-name=libwinpthread-1.dll)" build/windows/
+	cp $(addprefix $(WIN_PREFIX)/bin/,libcrypto-3-x64.dll libssl-3-x64.dll libxml2-2.dll liblzma-5.dll libiconv-2.dll zlib1.dll) build/windows/
+
+test-wine: windows-runtime node_modules/.package-lock.json deps/azurite/dist/tests/blob/apis/blockblob.test.js
+	npm run check
+	WINEARCH=win64 WINEPREFIX="$(CURDIR)/build/wine" WINEDEBUG=-all FASRITE_WINE=1 npm test
+.PHONY: bench-queue bench-table
+bench-queue bench-table: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
+	node benchmarks/$(@:bench-%=%).ts
+
+.PHONY: bench-compare
+bench-compare: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
+	node benchmarks/compare.ts

@@ -1,0 +1,463 @@
+#include "storage.h"
+#include <algorithm>
+#include <array>
+#include <filesystem>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace fasrite {
+#ifndef _WIN32
+namespace fs = cardio::io_urings;
+#endif
+
+// Each allocation owns [first,end). Publication only drops the old reference
+// after the replacing transaction is durable. Readers and snapshots also pin it.
+struct allocation {
+    std::weak_ptr<free_ranges> pool;
+    uint64_t first,end;
+    allocation(const std::shared_ptr<free_ranges>& ranges,uint64_t start,uint64_t limit)
+        : pool(ranges),first(start),end(limit) {}
+    ~allocation() {
+        auto ranges=pool.lock();
+        if (!ranges) return;
+        auto next=ranges->lower_bound(first);
+        if (next!=ranges->end() && next->first==end) {
+            end=next->second;
+            next=ranges->erase(next);
+        }
+        if (next!=ranges->begin() && std::prev(next)->second==first) std::prev(next)->second=end;
+        else ranges->emplace_hint(next,first,end);
+    }
+};
+
+void storage::restore_ranges() {
+    std::vector<extent*> used;
+    for (auto& [key,row]:rows)
+        for (auto& chunk:row.chunks)
+            if (chunk.offset!=extent::hole) used.push_back(&chunk);
+    std::sort(used.begin(),used.end(),[](auto a,auto b){return a->offset<b->offset;});
+    uint64_t cursor=0;
+    std::shared_ptr<allocation> group;
+    for (auto part:used) {
+        if (cursor<part->offset) available->emplace(cursor,part->offset);
+        if (part->offset>=cursor) group=std::make_shared<allocation>(available,part->offset,part->offset+part->size);
+        cursor=std::max(cursor,part->offset+part->size);
+        group->end=cursor;
+        part->pin=group;
+    }
+    if (cursor<tail) available->emplace(cursor,tail);
+}
+
+uint64_t crc64(string_view input, uint64_t previous) {
+    static constexpr auto table = [] {
+        std::array<uint64_t, 256> t{};
+        for (uint64_t i = 0; i < t.size(); ++i) {
+            auto v = i;
+            for (int j = 0; j < 8; ++j) v = (v >> 1) ^ ((v & 1) ? 0x9a6c9329ac4bc9b5ULL : 0);
+            t[i] = v;
+        }
+        return t;
+    }();
+    auto current = ~previous;
+    for (unsigned char c : input) current = table[(current ^ c) & 255] ^ (current >> 8);
+    return ~current;
+}
+
+static void number(string& dest, uint64_t n) {
+    for (unsigned i = 0; i < 8; ++i) dest.push_back(static_cast<char>(n >> (8*i)));
+}
+
+static void field(string& dest, string_view text) {
+    number(dest, text.size());
+    dest += text;
+}
+
+static uint64_t read_number(string_view& src) {
+    if (src.size() < 8) throw std::runtime_error("Truncated metadata");
+    uint64_t n = 0;
+    for (unsigned i = 0; i < 8; ++i) n |= uint64_t(static_cast<unsigned char>(src[i])) << (8*i);
+    src.remove_prefix(8);
+    return n;
+}
+
+static string read_field(string_view& src) {
+    auto n = read_number(src);
+    if (n > src.size()) throw std::runtime_error("Invalid metadata field");
+    string result(src.substr(0,n));
+    src.remove_prefix(n);
+    return result;
+}
+
+static void encode(string& payload, string_view key, const record* row) {
+    field(payload, key);
+    number(payload, row != nullptr);
+    if (!row) return;
+    number(payload, row->size);
+    number(payload, row->fields.size());
+    for (auto& [name,value] : row->fields) {
+        field(payload,name);
+        field(payload,value);
+    }
+    number(payload,row->chunks.size());
+    for (auto& chunk : row->chunks) {
+        number(payload,chunk.offset);
+        number(payload,chunk.size);
+    }
+}
+
+// A complemented length distinguishes an interrupted tail from a corrupt header.
+static string frame(uint64_t seq, string payload) {
+    string result;
+    number(result,payload.size());
+    number(result,~uint64_t(payload.size()));
+    number(result,seq);
+    result += payload;
+    number(result,crc64(result));
+    return result;
+}
+
+void storage::replay(string_view bytes, bool snapshot) {
+    while (!bytes.empty()) {
+        auto start = bytes;
+        if (bytes.size() < 16 && !snapshot) return;
+        auto n = read_number(bytes);
+        if (read_number(bytes) != ~n) throw std::runtime_error("Damaged metadata header");
+        if (!snapshot && (bytes.size() < 16 || n > bytes.size()-16)) return;
+        if (bytes.size() < 16 || n > bytes.size()-16) throw std::runtime_error("Truncated checkpoint");
+        auto seq = read_number(bytes);
+        auto payload = bytes.substr(0,n);
+        bytes.remove_prefix(n);
+        if (read_number(bytes) != crc64(start.substr(0,n+24))) throw std::runtime_error("Metadata checksum mismatch");
+        if (snapshot && !bytes.empty()) throw std::runtime_error("Invalid checkpoint length");
+        if (!snapshot && seq <= sequence) continue; // Crash between checkpoint and journal replacement.
+        if (!snapshot && seq != sequence + 1) throw std::runtime_error("Missing transaction");
+        sequence = seq;
+        while (!payload.empty()) {
+            auto key = read_field(payload);
+            if (!read_number(payload)) {
+                rows.erase(key);
+                continue;
+            }
+            record row;
+            row.size = read_number(payload);
+            for (auto count = read_number(payload); count; --count) {
+                auto name = read_field(payload);
+                row.fields.emplace(std::move(name),read_field(payload));
+            }
+            uint64_t remaining = row.size;
+            for (auto count = read_number(payload); count; --count) {
+                auto offset = read_number(payload);
+                auto size = read_number(payload);
+                if ((offset != extent::hole && (offset > tail || size > tail-offset)) || size > remaining)
+                    throw std::runtime_error("Missing payload extent");
+                row.chunks.push_back({nullptr,offset,size});
+                remaining -= size;
+            }
+            if (remaining) throw std::runtime_error("Incomplete payload");
+            rows.insert_or_assign(std::move(key), std::move(row));
+        }
+    }
+}
+
+#ifdef _WIN32
+static void checked_file(BOOL ok) {
+    if (!ok) throw std::system_error(GetLastError(),std::system_category());
+}
+
+static HANDLE open_file(const string& path,DWORD disposition) {
+    HANDLE file=CreateFileW(std::filesystem::path(path).c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,
+        disposition,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OVERLAPPED,nullptr);
+    checked_file(file!=INVALID_HANDLE_VALUE);
+    return file;
+}
+
+static uint64_t file_length(HANDLE handle) {
+    LARGE_INTEGER size{};
+    checked_file(GetFileSizeEx(handle,&size));
+    return size.QuadPart;
+}
+
+struct local_file {
+    HANDLE handle;
+    explicit local_file(HANDLE file):handle(file) {}
+    local_file(const local_file&)=delete;
+    local_file& operator=(const local_file&)=delete;
+    ~local_file(){CloseHandle(handle);}
+};
+
+static promise<string> load(string path,size_t limit=SIZE_MAX) {
+    if (!std::filesystem::exists(path)) co_return string{};
+    local_file file(open_file(path,OPEN_EXISTING));
+    const auto length=file_length(file.handle);
+    if (length>limit) throw std::runtime_error("File exceeds configured size limit");
+    string content(length,'\0');
+    auto bytes=std::as_writable_bytes(std::span(content));
+    while (!bytes.empty()) {
+        auto n=co_await cardio::win32::read(file.handle,bytes.first(std::min<size_t>(bytes.size(),1<<20)),content.size()-bytes.size());
+        if (!n) throw std::runtime_error("Short metadata read");
+        bytes=bytes.subspan(n);
+    }
+    co_return content;
+}
+
+static promise<void> save(HANDLE file,string content,uint64_t& offset) {
+    auto bytes=std::as_bytes(std::span(content));
+    while (!bytes.empty()) {
+        auto n=co_await cardio::win32::write(file,bytes.first(std::min<size_t>(bytes.size(),1<<20)),offset);
+        if (!n) throw std::runtime_error("Short metadata write");
+        offset+=n;
+        bytes=bytes.subspan(n);
+    }
+    checked_file(FlushFileBuffers(file));
+}
+
+storage::~storage() {
+    if (journal!=INVALID_HANDLE_VALUE) CloseHandle(journal);
+    if (data!=INVALID_HANDLE_VALUE) CloseHandle(data);
+    if (folder!=INVALID_HANDLE_VALUE) CloseHandle(folder);
+}
+#else
+static promise<void> make_directory(io_engine& io, string path) {
+    try {
+        co_await fs::mkdir(io, path, 0700);
+    } catch (const std::system_error& e) {
+        if (e.code().value() != EEXIST) throw;
+    }
+}
+
+static promise<string> load(io_engine& io, string path,size_t limit=SIZE_MAX) {
+    int fd;
+    try {
+        fd = co_await fs::open(io, path, O_RDONLY | O_CLOEXEC);
+    } catch (const std::system_error& e) {
+        if (e.code().value() == ENOENT) co_return string{};
+        throw;
+    }
+    string content;
+    try {
+        std::array<char, 65536> buffer;
+        for (;;) {
+            auto n = co_await fs::read(io, fd, std::as_writable_bytes(std::span(buffer)));
+            if (!n) break;
+            if (n>limit-content.size()) throw std::runtime_error("File exceeds configured size limit");
+            content.append(buffer.data(),n);
+        }
+    } catch (...) {
+        ::close(fd);
+        throw;
+    }
+    co_await fs::close(io,fd);
+    co_return content;
+}
+
+static promise<void> save(io_engine& io, int fd, string content) {
+    auto bytes = std::as_bytes(std::span(content));
+    while (!bytes.empty()) {
+        auto n = co_await fs::write(io, fd, bytes.first(std::min<size_t>(bytes.size(), 1<<20)));
+        if (!n) throw std::runtime_error("Short metadata write");
+        bytes = bytes.subspan(n);
+    }
+    co_await fs::fsync(io,fd);
+}
+
+storage::~storage() {
+    if (journal >= 0) ::close(journal);
+    if (data >= 0) ::close(data);
+    if (folder >= 0) ::close(folder);
+}
+#endif
+
+promise<string> storage::read_config(string path) {
+#ifdef _WIN32
+    return load(std::move(path),65536);
+#else
+    return load(io,std::move(path),65536);
+#endif
+}
+
+promise<void> storage::restore(string root, string service) {
+    if (root.empty()) co_return;
+    directory = root + "/" + service + "/";
+#ifdef _WIN32
+    std::filesystem::create_directories(directory);
+    folder=open_file(directory+".lock",OPEN_ALWAYS);
+    if (service!="table") {
+        std::filesystem::create_directories(directory+"extents");
+        data=open_file(directory+"extents/00000001.dat",OPEN_ALWAYS);
+        tail=file_length(data);
+    }
+    auto snapshot=co_await load(directory+"metadata.snapshot");
+    auto log=co_await load(directory+"metadata.journal");
+#else
+    std::filesystem::path current;
+    for (auto& part : std::filesystem::path(directory)) {
+        current /= part;
+        if (!part.empty() && part != "/") co_await make_directory(io,current.string());
+    }
+    folder = co_await fs::open(io,directory,O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (flock(folder,LOCK_EX | LOCK_NB) < 0) throw std::system_error(errno,std::generic_category(),"Storage directory locked");
+    if (service != "table") {
+        co_await make_directory(io,directory + "extents");
+        data = co_await fs::open(io,directory+"extents/00000001.dat",O_RDWR | O_CREAT | O_CLOEXEC,0600);
+        struct statx info{};
+        co_await fs::statx(io,data,"",AT_EMPTY_PATH,STATX_SIZE,info);
+        tail = info.stx_size;
+        int extents = co_await fs::open(io,directory+"extents",O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        co_await fs::fsync(io,extents);
+        co_await fs::close(io,extents);
+    }
+    auto snapshot = co_await load(io,directory + "metadata.snapshot");
+    auto log = co_await load(io,directory + "metadata.journal");
+#endif
+    replay(snapshot, true);
+    replay(log, false);
+    restore_ranges();
+    co_await checkpoint();
+}
+
+promise<void> storage::checkpoint() {
+    string payload;
+    for (auto& [key,row] : rows) encode(payload,key,&row);
+    const auto next = directory + "metadata.next";
+#ifdef _WIN32
+    {
+        local_file file(open_file(next,CREATE_ALWAYS));
+        uint64_t offset=0;
+        co_await save(file.handle,frame(sequence,std::move(payload)),offset);
+    }
+    checked_file(MoveFileExW(std::filesystem::path(next).c_str(),std::filesystem::path(directory+"metadata.snapshot").c_str(),
+        MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH));
+    if (journal!=INVALID_HANDLE_VALUE) checked_file(CloseHandle(std::exchange(journal,INVALID_HANDLE_VALUE)));
+    journal=open_file(directory+"metadata.journal",CREATE_ALWAYS);
+    journal_offset=0;
+#else
+    auto fd = co_await fs::open(io,next,O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC,0600);
+    try {
+        co_await save(io,fd,frame(sequence,std::move(payload)));
+    } catch (...) {
+        ::close(fd);
+        throw;
+    }
+    co_await fs::close(io,fd);
+    co_await fs::rename(io,next,directory+"metadata.snapshot");
+    co_await fs::fsync(io,folder);
+    if (journal >= 0) co_await fs::close(io,std::exchange(journal,-1));
+    journal = co_await fs::open(io,directory+"metadata.journal",O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC,0600);
+    co_await fs::fsync(io,folder);
+#endif
+}
+
+#ifndef _WIN32
+static size_t transferred(cardio::io_uring_completion event) {
+    if (event.result < 0) throw std::system_error(-event.result,std::generic_category());
+    if (event.result == 0) throw std::runtime_error("Short extent transfer");
+    return event.result;
+}
+#endif
+
+promise<void> storage::append(record& row, string_view bytes) {
+    if (bytes.empty()) co_return;
+    row.size += bytes.size();
+    if (directory.empty()) {
+        row.chunks.push_back({std::make_shared<string>(bytes),0,bytes.size()});
+        co_return;
+    }
+    // Reserve before suspension. Other requests can write disjoint offsets concurrently.
+    while (!bytes.empty()) {
+        uint64_t pos=tail, length=bytes.size();
+        if (!available->empty()) {
+            auto block=available->extract(available->begin());
+            pos=block.key();
+            length=std::min(length,block.mapped()-pos);
+            block.key()+=length;
+            if (block.key()<block.mapped()) available->insert(std::move(block));
+        } else tail+=length;
+        if (!row.chunks.empty() && row.chunks.back().pin && row.chunks.back().pin.unique()
+            && row.chunks.back().pin->end==pos && row.chunks.back().offset+row.chunks.back().size==pos) {
+            row.chunks.back().size+=length;
+            row.chunks.back().pin->end+=length;
+        } else row.chunks.push_back({nullptr,pos,length,std::make_shared<allocation>(available,pos,pos+length)});
+        while (length) {
+#ifdef _WIN32
+            auto chunk=std::as_bytes(std::span(bytes.data(),std::min<uint64_t>(65536,length)));
+            auto n=co_await cardio::iocps::write(io,data,chunk,pos);
+            if (!n) throw std::runtime_error("Short extent write");
+#else
+            auto n = co_await io.submit<size_t>([this,bytes,pos,length](io_uring_sqe* sqe) {
+                io_uring_prep_write(sqe, data, bytes.data(), std::min<uint64_t>(65536,length), pos);
+            }, transferred);
+#endif
+            pos += n;
+            length -= n;
+            bytes.remove_prefix(n);
+        }
+    }
+}
+
+promise<void> storage::send(const record& row, response_writer& out) {
+    string buffer;
+    for (const auto& chunk : row.chunks) {
+        if (chunk.offset == extent::hole) {
+            static constexpr char zeros[65536]{};
+            for (uint64_t left = chunk.size; left;) {
+                auto n = std::min<uint64_t>(left,sizeof(zeros));
+                co_await out.write(string_view(zeros,n));
+                left -= n;
+            }
+            continue;
+        }
+        if (chunk.memory) {
+            co_await out.write(string_view(*chunk.memory).substr(chunk.offset,chunk.size));
+            continue;
+        }
+        buffer.resize(65536);
+        for (uint64_t done = 0; done < chunk.size;) {
+            auto length = std::min<uint64_t>(buffer.size(),chunk.size - done);
+#ifdef _WIN32
+            auto n=co_await cardio::iocps::read(io,data,std::as_writable_bytes(std::span(buffer).first(length)),chunk.offset+done);
+            if (!n) throw std::runtime_error("Short extent read");
+#else
+            auto n = co_await io.submit<size_t>([this, &buffer,length,pos=chunk.offset+done](io_uring_sqe* sqe) {
+                io_uring_prep_read(sqe,data,buffer.data(),length,pos);
+            },transferred);
+#endif
+            co_await out.write(string_view(buffer).substr(0,n));
+            done += n;
+        }
+    }
+}
+
+promise<void> storage::commit(changes batch) {
+    if (failed) throw std::runtime_error("Storage needs recovery");
+    if (!directory.empty()) {
+        try {
+            if (sequence && sequence % 128 == 0) co_await checkpoint();
+            string payload;
+            bool sync = false;
+            for (auto& [key,row] : batch) {
+                encode(payload,key,row ? &*row : nullptr);
+                sync |= row && !row->chunks.empty();
+            }
+#ifdef _WIN32
+            if (sync) checked_file(FlushFileBuffers(data));
+            co_await save(journal,frame(++sequence,std::move(payload)),journal_offset);
+#else
+            if (sync) co_await fs::fsync(io,data);
+            co_await save(io,journal,frame(++sequence,std::move(payload)));
+#endif
+        } catch (...) {
+            // Never append after an uncertain or partial transaction.
+            failed = true;
+            throw;
+        }
+    }
+    for (auto& [key,row] : batch) {
+        if (row) rows.insert_or_assign(key,std::move(*row));
+        else rows.erase(key);
+    }
+}
+} // namespace fasrite

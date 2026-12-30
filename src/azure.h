@@ -1,0 +1,165 @@
+#pragma once
+#include "storage.h"
+#include <ctime>
+#ifdef _WIN32
+#include <iomanip>
+#include <sstream>
+#endif
+
+namespace fasrite {
+#ifdef _WIN32
+/// Convert epoch seconds to UTC using the Windows runtime.
+/// @param stamp Epoch time.
+/// @param out Broken-down UTC output.
+inline void gmtime_r(const time_t* stamp,std::tm* out) { gmtime_s(out,stamp); }
+/// Convert a UTC time to epoch seconds.
+/// @param value Broken-down time.
+/// @return Unix time.
+inline time_t timegm(std::tm* value) {return _mkgmtime(value);}
+/// Parse a UTC date, preserving its unconsumed suffix.
+/// @param input Date string.
+/// @param format Date format.
+/// @param out Parsed fields.
+/// @return Suffix or null for a malformed input.
+inline const char* strptime(const char* input,const char* format,std::tm* out) {
+    std::istringstream stream(input);
+    stream.imbue(std::locale::classic());
+    stream>>std::get_time(out,format);
+    if (stream.fail()) return nullptr;
+    return input+(stream.eof()?std::char_traits<char>::length(input):static_cast<size_t>(stream.tellg()));
+}
+#endif
+/// Development account used by the official emulator and SDK.
+inline constexpr string_view default_account = "devstoreaccount1";
+
+/// Read and validate the configured emulator accounts once on startup.
+/// @return Account names and their binary signing keys.
+const std::map<string,std::vector<string>>& accounts();
+
+/// Identify the account selected by the host or path, including secondary endpoints.
+/// @param req Request received on a loopback listener.
+/// @return Account name without the secondary suffix.
+string request_account(const http_request& req);
+
+/// Decode a Blob account configuration document.
+/// @param json Serialized account model.
+/// @return Whether changes preserve previous versions.
+bool versioning_enabled(const string& json);
+
+/// Decode a URL component, rejecting control characters.
+/// @param text Encoded input.
+/// @return Decoded string.
+string decode(string_view text);
+
+/// Encode text for an XML element or attribute.
+/// @param value Raw text.
+/// @return Escaped XML text.
+string xml(string_view value);
+
+/// Collect a bounded control message.
+/// @param in Request body.
+/// @param limit Maximum decoded bytes.
+/// @return Complete message.
+promise<string> read_text(body_reader& in, size_t limit = 4 * 1024 * 1024);
+
+/// Format an ISO 8601 UTC timestamp with fractional seconds.
+/// @param instant Clock reading to serialize.
+/// @return Timestamp in Azure response format.
+string iso_date(std::chrono::system_clock::time_point instant = std::chrono::system_clock::now());
+
+/// Encode binary data for HTTP headers.
+/// @param bytes Binary data.
+/// @return Standard padded Base64.
+string base64(string_view bytes);
+
+/// Decode a Base64 continuation header.
+/// @param text Encoded bytes.
+/// @return Raw bytes.
+string unbase64(const string& text);
+
+/// Serialize an OData error.
+/// @param error Service failure.
+/// @param id Request identifier.
+/// @param prefix Optional batch operation index.
+/// @return JSON response body.
+string table_error(const http_error& error,const string& id,const string& prefix={});
+
+/// Generate a request or message identifier.
+/// @return Unique UUID string.
+string identifier();
+
+/// Format an HTTP timestamp in GMT.
+/// @param time UTC seconds.
+/// @return RFC 1123 timestamp.
+string http_date(time_t time = std::time(nullptr));
+
+/// Look up a property without inserting missing keys.
+/// @param values Property collection.
+/// @param name Property name.
+/// @return Property value or an empty string.
+string get(const properties& values, string_view name);
+
+/// Serialize non-internal response fields.
+/// @param row Service record.
+/// @return Serialized record fields.
+string fields(const record& row);
+
+/// Validate and attach user metadata.
+/// @param req Request with metadata headers.
+/// @param row Service record.
+void set_properties(const http_request& req, record& row);
+
+/// Serialize a metadata element.
+/// @param row Service record.
+/// @return Serialized record fields.
+string metadata_xml(const record& row);
+
+/// Replace user metadata.
+/// @param req Request with metadata headers.
+/// @param row Service record.
+void set_metadata(const http_request& req, record& row);
+
+/// Store validated access policies and replace any earlier identifiers.
+/// @param row Queue, container or table.
+/// @param body SignedIdentifiers XML.
+/// @param allowed Service-specific permission alphabet.
+void set_acl(record& row,const string& body,string_view allowed);
+
+/// Request routing and common Azure response fields.
+struct context {
+    const http_request& req; ///< Request being served.
+    string account; ///< Selected storage account.
+    string raw_path; ///< Escaped path used for authentication.
+    string path; ///< Decoded resource, relative to the account.
+    properties query; ///< Decoded query parameters.
+    string id; ///< Service request identifier.
+    string common; ///< Response headers shared by service operations.
+    bool secondary = false; ///< Secondary endpoint.
+    bool duplicate_signature = false; ///< Reject ambiguous SAS authentication.
+
+    /// Parse a request target.
+    /// @param request Parsed message head.
+    /// @param service Service whose API version should be reported.
+    explicit context(const http_request& request,string_view service="blob");
+    /// Verify a Shared Key signature before reading the body.
+    /// @param service Target service.
+    /// @throws http_error If the account, timestamp or signature is invalid.
+    /// @param store Service store for access policy lookup.
+    void authenticate(string_view service,const storage& store) const;
+};
+
+/// Serve service properties and CORS requests.
+/// @param store Service-local storage.
+/// @param ctx Request and response fields.
+/// @param in Request body.
+/// @param out Response stream.
+/// @return True if a response was sent.
+promise<bool> handle_control(storage& store,context& ctx,body_reader& in,response_writer& out);
+
+/// Run an operation with Azure error serialization and authentication.
+/// @param store Service-local storage.
+/// @param operation Service function receiving authenticated context and streams.
+/// @param service Storage service name.
+/// @return Handler for the HTTP listener.
+handler azure_service(storage& store,std::function<promise<void>(const context&, body_reader&, response_writer&)> operation,string service="blob");
+} // namespace fasrite

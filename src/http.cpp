@@ -1,0 +1,443 @@
+#include "http.h"
+#include <llhttp.h>
+#include <openssl/ssl.h>
+#include <openssl/err.h>
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/tcp.h>
+#include <unistd.h>
+#endif
+#include <array>
+#include <chrono>
+#include <iostream>
+#include <memory>
+#include <system_error>
+
+namespace fasrite {
+
+string lower(string_view value) {
+    string result(value);
+    for (auto& c : result) if ('A' <= c && c <= 'Z') c += 'a' - 'A';
+    return result;
+}
+
+string_view http_request::get(string_view name) const {
+    for (const auto& [key, value] : fields) {
+        if (key.size() == name.size() && lower(key) == name) return value;
+    }
+    return {};
+}
+
+promise<void> response_writer::reply(int status, string_view body, string_view fields) const {
+    co_await begin(status, body.size(), fields);
+    if (!body.empty()) co_await write(body);
+}
+
+static const char* reason(int status) {
+    switch (status) {
+        case 200: return "OK";
+        case 201: return "Created";
+        case 202: return "Accepted";
+        case 204: return "No Content";
+        case 206: return "Partial Content";
+        case 304: return "Not Modified";
+        case 400: return "Bad Request";
+        case 403: return "Forbidden";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 409: return "Conflict";
+        case 412: return "Precondition Failed";
+        case 413: return "Content Too Large";
+        case 416: return "Range Not Satisfiable";
+        case 417: return "Expectation Failed";
+        case 431: return "Request Header Fields Too Large";
+        case 501: return "Not Implemented";
+        default: return "Internal Server Error";
+    }
+}
+
+#ifdef _WIN32
+static void checked(int value) {
+    if (value==SOCKET_ERROR) throw std::system_error(WSAGetLastError(),std::system_category());
+}
+
+static socket_id create_socket() {
+    auto s=WSASocketW(AF_INET,SOCK_STREAM,IPPROTO_TCP,nullptr,0,WSA_FLAG_OVERLAPPED);
+    if (s==INVALID_SOCKET) checked(SOCKET_ERROR);
+    return s;
+}
+#else
+static int checked(int value) {
+    if (value < 0) throw std::system_error(errno, std::generic_category());
+    return value;
+}
+
+static int completed(cardio::io_uring_completion result) {
+    if (result.result < 0) throw std::system_error(-result.result, std::generic_category());
+    return result.result;
+}
+#endif
+
+struct socket_handle {
+    socket_id fd;
+    explicit socket_handle(socket_id value) : fd(value) {}
+    socket_handle(const socket_handle&) = delete;
+    socket_handle& operator=(const socket_handle&) = delete;
+    ~socket_handle() {
+#ifdef _WIN32
+        if (fd!=INVALID_SOCKET) closesocket(fd);
+#else
+        ::close(fd);
+#endif
+    }
+};
+
+struct activity {
+    socket_id fd;
+    std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+    bool idle = false;
+};
+
+// Shutdown wakes the outstanding recv/send. The coroutine still owns its buffer
+// and descriptor until the kernel completion arrives, even on timeout.
+static promise<void> watch(std::weak_ptr<activity> weak) {
+    uint64_t delay = 5000;
+    for (;;) {
+        co_await cardio::promises::delay(delay);
+        auto active = weak.lock();
+        if (!active) co_return;
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - active->last).count();
+        const int timeout=active->idle?5000:60000;
+        if (elapsed >= timeout) {
+#ifdef _WIN32
+            ::shutdown(active->fd, SD_BOTH);
+#else
+            ::shutdown(active->fd, SHUT_RDWR);
+#endif
+            co_return;
+        }
+        delay = std::min<int64_t>(5000,timeout-elapsed);
+    }
+}
+
+class connection {
+    io_engine& io;
+    socket_handle socket;
+    std::unique_ptr<SSL,decltype(&SSL_free)> tls{nullptr,SSL_free};
+    bool oauth;
+    std::shared_ptr<activity> active;
+    std::array<char, 65536> buffer;
+    size_t offset = 0, available = 0;
+    llhttp_t parser{};
+    http_request req;
+    string key, value, body;
+    bool headers_done = false, done = false, keep = false, started = false, expect = false, omit_body = false;
+
+    static connection& from(llhttp_t* parser) {
+        return *static_cast<connection*>(parser->data);
+    }
+
+    static llhttp_settings_t settings() {
+        llhttp_settings_t callbacks;
+        llhttp_settings_init(&callbacks);
+        callbacks.on_url = [](llhttp_t* p, const char* text, size_t n) {
+            from(p).req.target.append(text, n);
+            return 0;
+        };
+        callbacks.on_header_field = [](llhttp_t* p, const char* text, size_t n) {
+            if (!from(p).headers_done) from(p).key.append(text, n);
+            return 0;
+        };
+        callbacks.on_header_value = [](llhttp_t* p, const char* text, size_t n) {
+            if (!from(p).headers_done) from(p).value.append(text, n);
+            return 0;
+        };
+        callbacks.on_header_value_complete = [](llhttp_t* p) {
+            auto& c = from(p);
+            if (!c.headers_done) {
+                c.req.fields.emplace_back(std::move(c.key), std::move(c.value));
+                c.key.clear();
+                c.value.clear();
+            }
+            return 0;
+        };
+        callbacks.on_headers_complete = [](llhttp_t* p) {
+            auto& c = from(p);
+            c.req.method = llhttp_method_name(static_cast<llhttp_method_t>(llhttp_get_method(p)));
+            c.keep = llhttp_should_keep_alive(p);
+            c.headers_done = true;
+            return int(HPE_PAUSED);
+        };
+        callbacks.on_body = [](llhttp_t* p, const char* text, size_t n) {
+            from(p).body.append(text, n);
+            return 0;
+        };
+        callbacks.on_message_complete = [](llhttp_t* p) {
+            from(p).done = true;
+            return int(HPE_PAUSED);
+        };
+        return callbacks;
+    }
+
+    promise<int> receive_raw(std::span<char> bytes) {
+#ifdef _WIN32
+        // Client sockets can be closed and reused. Keep them off the port's
+        // persistent association list and use a per-operation event instead.
+        WSABUF buffer{static_cast<ULONG>(bytes.size()),bytes.data()};
+        DWORD flags=0;
+        auto result=co_await cardio::win32::submit(reinterpret_cast<HANDLE>(socket.fd),
+            [&](HANDLE,OVERLAPPED& op)->DWORD {
+                if (WSARecv(socket.fd,&buffer,1,nullptr,&flags,&op,nullptr)==0) return ERROR_SUCCESS;
+                return WSAGetLastError();
+            });
+        int n=static_cast<int>(result.bytes_transferred);
+#else
+        const int n = co_await io.submit<int>([this,bytes](io_uring_sqe* sqe) {
+            io_uring_prep_recv(sqe, socket.fd, bytes.data(), bytes.size(), 0);
+        }, completed);
+#endif
+        if (!n) throw std::system_error(ECONNRESET, std::generic_category());
+        active->last = std::chrono::steady_clock::now();
+        co_return n;
+    }
+
+    promise<void> send_raw(string_view data) {
+        while (!data.empty()) {
+            auto part = data.substr(0, 1024 * 1024);
+#ifdef _WIN32
+            WSABUF buffer{static_cast<ULONG>(part.size()),const_cast<char*>(part.data())};
+            auto result=co_await cardio::win32::submit(reinterpret_cast<HANDLE>(socket.fd),
+                [&](HANDLE,OVERLAPPED& op)->DWORD {
+                    if (WSASend(socket.fd,&buffer,1,nullptr,0,&op,nullptr)==0) return ERROR_SUCCESS;
+                    return WSAGetLastError();
+                });
+            int n=static_cast<int>(result.bytes_transferred);
+#else
+            int n = co_await io.submit<int>([this, part](io_uring_sqe* sqe) {
+                io_uring_prep_send(sqe, socket.fd, part.data(), part.size(), MSG_NOSIGNAL);
+            }, completed);
+#endif
+            if (n == 0) throw std::system_error(EPIPE, std::generic_category());
+            active->last = std::chrono::steady_clock::now();
+            data.remove_prefix(n);
+        }
+    }
+
+    // The TLS engine owns only memory BIOs. All socket I/O stays on cardio.
+    promise<void> exchange_tls(int error) {
+        auto output=SSL_get_wbio(tls.get());
+        std::array<char,16384> block;
+        while (BIO_ctrl_pending(output)) {
+            size_t n=0;
+            if (!BIO_read_ex(output,block.data(),block.size(),&n) || !n)
+                throw std::runtime_error("TLS output failed");
+            co_await send_raw(string_view(block.data(),n));
+        }
+        if (error==SSL_ERROR_WANT_READ) {
+            auto n=co_await receive_raw(block);
+            size_t consumed=0;
+            if (!BIO_write_ex(SSL_get_rbio(tls.get()),block.data(),n,&consumed) || consumed!=size_t(n))
+                throw std::runtime_error("TLS input failed");
+        } else if (error!=SSL_ERROR_NONE && error!=SSL_ERROR_WANT_WRITE)
+            throw std::system_error(ECONNRESET,std::generic_category());
+    }
+
+    promise<void> receive() {
+        offset=0;
+        if (!tls) {
+            available=co_await receive_raw(buffer);
+            co_return;
+        }
+        do {
+            ERR_clear_error();
+            int result=SSL_read_ex(tls.get(),buffer.data(),buffer.size(),&available);
+            int error=result==1?SSL_ERROR_NONE:SSL_get_error(tls.get(),result);
+            co_await exchange_tls(error);
+        } while (!available);
+    }
+
+    promise<void> send(string_view bytes) {
+        if (!tls) {
+            co_await send_raw(bytes);
+            co_return;
+        }
+        while (!bytes.empty()) {
+            size_t n=0;
+            ERR_clear_error();
+            int result=SSL_write_ex(tls.get(),bytes.data(),std::min<size_t>(65536,bytes.size()),&n);
+            int error=result==1?SSL_ERROR_NONE:SSL_get_error(tls.get(),result);
+            co_await exchange_tls(error);
+            if (result==1) bytes.remove_prefix(n);
+        }
+    }
+
+    size_t parse() {
+        const auto start = buffer.data() + offset;
+        const auto result = llhttp_execute(&parser, start, available);
+        size_t consumed = available;
+        if (result == HPE_PAUSED) {
+            consumed = llhttp_get_error_pos(&parser) - start;
+            llhttp_resume(&parser);
+        } else if (result != HPE_OK) {
+            throw http_error{400, "InvalidHttpRequest"};
+        }
+        available -= consumed;
+        offset += consumed;
+        return consumed;
+    }
+
+    promise<string_view> read_body() {
+        if (expect) {
+            expect = false;
+            co_await send("HTTP/1.1 100 Continue\r\n\r\n");
+        }
+        body.clear();
+        while (!done) {
+            // Resume even with zero bytes so llhttp can finish an empty message.
+            parse();
+            if (!body.empty() || done) break;
+            co_await receive();
+        }
+        co_return string_view(body);
+    }
+
+    promise<void> begin(int status, uint64_t size, string_view fields) {
+        if (started) throw std::logic_error("Response already started");
+        started = true;
+        omit_body = req.method == "HEAD" || status == 204 || status == 304;
+        keep = keep && done;
+        string head = "HTTP/1.1 " + std::to_string(status) + " " + reason(status) + "\r\n";
+        if (status != 204 && status != 304) head += "Content-Length: " + std::to_string(size) + "\r\n";
+        head += fields;
+        head += keep ? "Connection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\n" : "Connection: close\r\n\r\n";
+        co_await send(head);
+    }
+
+    promise<void> run(const handler& handle) {
+        static const auto callbacks = settings();
+        do {
+            llhttp_init(&parser, HTTP_REQUEST, &callbacks);
+            parser.data = this;
+            req = {};
+            req.encrypted=bool(tls);
+            req.oauth=oauth;
+            headers_done = done = keep = started = expect = false;
+            size_t bytes = 0;
+            while (!headers_done) {
+                if (!available) co_await receive();
+                active->idle=false;
+                bytes += parse();
+                if (bytes > buffer.size()) throw http_error{431, "RequestHeaderTooLarge"};
+            }
+            if (llhttp_get_upgrade(&parser)) throw http_error{400, "UnsupportedUpgrade"};
+            if (auto field = req.get("expect"); !field.empty()) {
+                if (lower(field) != "100-continue") throw http_error{417, "UnsupportedExpectation"};
+                expect = true;
+            }
+            body_reader in{[this] { return read_body(); }};
+            response_writer out{
+                [this](int status, uint64_t n, string_view fields) { return begin(status, n, fields); },
+                [this](string_view data) { return send(omit_body ? string_view{} : data); }
+            };
+            co_await handle(req, in, out);
+            active->idle=true;
+            active->last=std::chrono::steady_clock::now();
+        } while (keep);
+    }
+
+    connection(io_engine& queue, socket_id fd, SSL_CTX* context, bool basic)
+        : io(queue), socket(fd), oauth(basic), active(std::make_shared<activity>(activity{fd})) {
+        if (context) {
+            tls.reset(SSL_new(context));
+            if (!tls) throw std::runtime_error("TLS initialization failed");
+            SSL_set0_rbio(tls.get(),BIO_new(BIO_s_mem()));
+            SSL_set0_wbio(tls.get(),BIO_new(BIO_s_mem()));
+            if (!SSL_get_rbio(tls.get()) || !SSL_get_wbio(tls.get())) throw std::bad_alloc();
+            SSL_set_accept_state(tls.get());
+        }
+    }
+
+public:
+    static promise<void> serve(io_engine& io, socket_id fd, handler handle, SSL_CTX* context, bool basic) {
+        connection client(io, fd,context,basic);
+        cardio::fire_and_forget(watch(client.active));
+        int status = 0;
+        try {
+            co_await client.run(handle);
+        } catch (const http_error& error) {
+            status = error.status;
+        } catch (const std::system_error& error) {
+            if (error.code().value() == ECONNRESET || error.code().value() == EPIPE) co_return;
+            std::cerr << error.what() << '\n';
+            status = 500;
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            status = 500;
+        }
+        if (status && !client.started) {
+            client.keep = false;
+            try {
+                co_await client.begin(status, 0, {});
+            } catch (const std::system_error&) {
+                // The peer may have closed while the error was being sent.
+            }
+        }
+    }
+};
+
+promise<void> listen_http(io_engine& io, uint16_t port, handler handle, security options) {
+    std::unique_ptr<SSL_CTX,decltype(&SSL_CTX_free)> context(nullptr,SSL_CTX_free);
+    if (!options.cert.empty()) {
+        context.reset(SSL_CTX_new(TLS_server_method()));
+        if (!context || !SSL_CTX_set_min_proto_version(context.get(),TLS1_2_VERSION) ||
+            SSL_CTX_use_certificate_chain_file(context.get(),options.cert.c_str())!=1 ||
+            SSL_CTX_use_PrivateKey_file(context.get(),options.key.c_str(),SSL_FILETYPE_PEM)!=1 ||
+            SSL_CTX_check_private_key(context.get())!=1)
+            throw std::runtime_error("Unable to load TLS certificate and private key");
+    }
+    const int yes = 1;
+#ifdef _WIN32
+    socket_handle listener(create_socket());
+    checked(setsockopt(listener.fd,SOL_SOCKET,SO_EXCLUSIVEADDRUSE,reinterpret_cast<const char*>(&yes),sizeof(yes)));
+#else
+    socket_handle listener(checked(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)));
+    checked(setsockopt(listener.fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)));
+    checked(setsockopt(listener.fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes)));
+#endif
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons(port);
+    auto addr = reinterpret_cast<sockaddr*>(&address);
+    socklen_t length = sizeof(address);
+    checked(::bind(listener.fd, addr, length));
+    checked(::listen(listener.fd, SOMAXCONN));
+    checked(::getsockname(listener.fd, addr, &length));
+    std::cout << "Listening on 127.0.0.1:" << ntohs(address.sin_port) << std::endl;
+    for (;;) {
+#ifdef _WIN32
+        // Only the listener has a stable handle for the lifetime of the port.
+        socket_handle client(create_socket());
+        constexpr DWORD space=sizeof(sockaddr_in)+16;
+        std::array<char,space*2> buffer{};
+        auto event=co_await cardio::iocps::submit(io,reinterpret_cast<HANDLE>(listener.fd),
+            [&](HANDLE,OVERLAPPED& op)->DWORD {
+                DWORD received=0;
+                if (AcceptEx(listener.fd,client.fd,buffer.data(),0,space,space,&received,&op)) return ERROR_SUCCESS;
+                return WSAGetLastError();
+            });
+        if (event.error==ERROR_NETNAME_DELETED || event.error==WSAECONNRESET) continue;
+        if (event.error) throw std::system_error(event.error,std::system_category());
+        checked(setsockopt(client.fd,SOL_SOCKET,SO_UPDATE_ACCEPT_CONTEXT,reinterpret_cast<const char*>(&listener.fd),sizeof(listener.fd)));
+        checked(setsockopt(client.fd,IPPROTO_TCP,TCP_NODELAY,reinterpret_cast<const char*>(&yes),sizeof(yes)));
+        auto fd=std::exchange(client.fd,INVALID_SOCKET);
+#else
+        socket_id fd = co_await io.submit<int>([&listener](io_uring_sqe* sqe) {
+            io_uring_prep_accept(sqe, listener.fd, nullptr, nullptr, SOCK_CLOEXEC);
+        }, completed);
+#endif
+        cardio::fire_and_forget(connection::serve(io, fd, handle,context.get(),options.oauth));
+    }
+}
+} // namespace fasrite
