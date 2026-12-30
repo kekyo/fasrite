@@ -165,6 +165,67 @@ test('operation-specific transactional checksum headers match Azurite', async ()
   });
 });
 
+test('Put Blob From URL checks all digest shapes but compares the highest priority MD5', async () => {
+  await compare('blob', async (port) => {
+    const c = blobSdk.BlobServiceClient.fromConnectionString(
+      connectionString(port)
+    ).getContainerClient('copydigests');
+    await c.create();
+    const source = c.getBlockBlobClient('source');
+    const target = c.getBlockBlobClient('target');
+    await source.upload('123456789', 9);
+    const expiresOn = new Date(Date.now() + 60000);
+    const from = await source.generateSasUrl({
+      permissions: blobSdk.BlobSASPermissions.parse('r'),
+      expiresOn,
+    });
+    const to = await target.generateSasUrl({
+      permissions: blobSdk.BlobSASPermissions.parse('cw'),
+      expiresOn,
+    });
+    const md5 = 'JfnnlDI7RTiF9RgfG2JNCw==';
+    const other = 'AAAAAAAAAAAAAAAAAAAAAA==';
+    const put = async (headers: Record<string, string>, block = false) => {
+      const response = await fetch(
+        block ? to + '&comp=block&blockid=MQ%3D%3D' : to,
+        {
+          method: 'PUT',
+          headers: {
+            'x-ms-version': '2023-11-03',
+            ...(block ? {} : { 'x-ms-blob-type': 'BlockBlob' }),
+            'x-ms-copy-source': from,
+            ...headers,
+          },
+        }
+      );
+      await response.arrayBuffer();
+      return [
+        response.status,
+        response.headers.get('x-ms-error-code'),
+        response.headers.get('content-md5'),
+        response.headers.get('x-ms-content-crc64'),
+      ];
+    };
+    return [
+      await put({}),
+      await put({ 'x-ms-source-content-md5': md5, 'content-md5': other }),
+      await put({ 'x-ms-source-content-md5': other, 'content-md5': md5 }),
+      await put({ 'x-ms-source-content-md5': md5, 'content-md5': 'YQ==' }),
+      await put({ 'x-ms-blob-content-md5': md5, 'content-md5': 'YQ==' }),
+      await put({ 'x-ms-content-crc64': 'AAAAAAAAAAAA' }),
+      await put({ 'x-ms-source-content-crc64': 'AAAAAAAAAAA=' }),
+      await put({ 'content-md5': other }, true),
+      await put({ 'x-ms-source-content-md5': md5 }, true),
+      await put({ 'x-ms-source-content-crc64': 'AAAAAAAAAAAA' }, true),
+      await put({
+        'x-ms-copy-source': from.replace('/source?', '/missing?'),
+        'x-ms-source-content-md5': 'YQ==',
+      }),
+      (await target.downloadToBuffer()).toString(),
+    ];
+  });
+});
+
 test('flat listing exposes staged blocks on request and decodes plus as space with a container SAS', async () => {
   await compare('blob', async (port) => {
     const c = blobSdk.BlobServiceClient.fromConnectionString(

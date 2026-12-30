@@ -21,21 +21,45 @@ static void stamp(record& row) {
 
 // Only transactional hashes allow omitted Base64 padding. Account keys,
 // signatures and other fields continue to use the strict decoder.
-static bool matches_digest(string_view value,const string& encoded,const http_error& malformed) {
-    if (value==encoded) return true;
-    if (value.size()>encoded.size() || value.size()+2<encoded.size()) throw malformed;
+static string digest_header(string_view value,const http_error& malformed,bool crc=false) {
+    if (value.ends_with("===")) throw malformed;
+    while (value.ends_with('=')) value.remove_suffix(1);
     string padded(value);
-    padded.append(encoded.size()-padded.size(),'=');
-    string decoded;
+    padded.append((4-value.size()%4)%4,'=');
+    size_t size;
     try {
-        decoded=unbase64(padded);
+        size=unbase64(padded).size();
     } catch (const http_error&) {
         throw malformed;
     }
-    auto expected=unbase64(encoded);
-    if (decoded.size()!=expected.size()) throw malformed;
-    return decoded==expected;
+    // A longer CRC is well formed but will not match the eight computed bytes.
+    if (crc ? size<8 : size!=16) throw malformed;
+    return padded;
 }
+
+struct expected_checksums {
+    string md5,crc;
+    expected_checksums(const http_request& req,bool copy,string_view comp) {
+        const bool blob=comp.empty() && req.get("x-ms-blob-type")=="BlockBlob";
+        const bool source_only=copy && !blob;
+        const auto source=copy?req.get("x-ms-source-content-md5"):string_view{};
+        const auto property=blob?req.get("x-ms-blob-content-md5"):string_view{};
+        const auto content=source_only?string_view{}:req.get("content-md5");
+        const auto crc_name=source_only?"x-ms-source-content-crc64":"x-ms-content-crc64";
+        const auto value=req.get(crc_name);
+        if ((!source.empty() || !property.empty() || !content.empty()) && !value.empty())
+            throw http_error{400,"BothCrc64AndMd5HeaderPresent"};
+        // Put Blob From URL validates all three headers before opening the
+        // source, but only compares the first one present in this order.
+        for (auto candidate:{source,property,content}) {
+            if (candidate.empty()) continue;
+            auto normalized=digest_header(candidate,{400,"InvalidMd5"});
+            if (md5.empty()) md5=std::move(normalized);
+            if (!copy) break;
+        }
+        if (!value.empty()) crc=digest_header(value,{400,"InvalidHeaderValue",crc_name},true);
+    }
+};
 
 class checksums {
     std::unique_ptr<EVP_MD_CTX,decltype(&EVP_MD_CTX_free)> md;
@@ -60,7 +84,7 @@ public:
         }
         elapsed.finish(bytes.size());
     }
-    std::pair<string,string> finish(const http_request& req,bool copy) {
+    std::pair<string,string> finish(const expected_checksums& expected) {
         string hash,encoded_crc;
         if (md) {
             unsigned char digest[EVP_MAX_MD_SIZE];
@@ -73,49 +97,31 @@ public:
             for (int i=0;i<8;++i) little+=static_cast<char>(crc>>(8*i));
             encoded_crc=base64(little);
         }
-        auto expected=req.get("content-md5");
-        if (req.get("x-ms-blob-type")=="BlockBlob" && !req.get("x-ms-blob-content-md5").empty())
-            expected=req.get("x-ms-blob-content-md5");
-        auto expected_crc=req.get("x-ms-content-crc64");
-        auto source_md5=copy?req.get("x-ms-source-content-md5"):string_view{};
-        auto source_crc=copy?req.get("x-ms-source-content-crc64"):string_view{};
-        if ((!expected.empty() || !source_md5.empty()) && (!expected_crc.empty() || !source_crc.empty()))
-            throw http_error{400,"BothCrc64AndMd5HeaderPresent"};
-        for (auto value:{expected,source_md5}) {
-            if (value.empty()) continue;
-            if (!matches_digest(value,hash,{400,"InvalidMd5"})) throw http_error{400,"Md5Mismatch"};
-        }
-        for (auto value:{expected_crc,source_crc}) {
-            if (value.empty()) continue;
-            if (!matches_digest(value,encoded_crc,{400,"InvalidHeaderValue",
-                    value==source_crc?"x-ms-source-content-crc64":"x-ms-content-crc64"}))
-                throw http_error{400,"Crc64Mismatch"};
-        }
+        if (!expected.md5.empty() && expected.md5!=hash) throw http_error{400,"Md5Mismatch"};
+        if (!expected.crc.empty() && expected.crc!=encoded_crc) throw http_error{400,"Crc64Mismatch"};
         return {std::move(hash),std::move(encoded_crc)};
     }
 };
 
 std::pair<string,string> blob_checksums(const http_request& req,const std::vector<string>& chunks) {
+    expected_checksums expected(req,false,{});
     checksums hash(true,true);
     for (auto& bytes:chunks) hash.add(bytes);
-    return hash.finish(req,false);
+    return hash.finish(expected);
 }
 
 // A digest may be needed for validation even when it must not be echoed.
 // Keep transactional headers separate from the persisted Blob properties.
 static promise<string> transfer(storage& store,const http_request& req,body_reader& in,
-                                record& row,string_view comp,bool copy) {
-    bool supplied_md5=!req.get("content-md5").empty();
-    bool source_md5=copy && !req.get("x-ms-source-content-md5").empty();
-    bool supplied_crc=!req.get("x-ms-content-crc64").empty() ||
-                      (copy && !req.get("x-ms-source-content-crc64").empty());
+                                record& row,string_view comp,bool copy,const expected_checksums& expected) {
+    bool supplied_md5=!expected.md5.empty();
     bool clear=comp=="page" && req.get("x-ms-page-write")=="clear";
     auto version=req.get("x-ms-version");
     bool echo_md5=!clear && (comp.empty() || (comp=="block" && copy) ||
         (supplied_md5 && (comp!="block" || version.empty() || version>="2019-02-02")));
-    bool echo_crc=comp.empty()?copy && req.get("x-ms-blob-type")=="BlockBlob":
-        comp=="block"?(copy?!source_md5:!supplied_md5):!clear;
-    checksums hash(echo_md5 || supplied_md5 || source_md5,echo_crc || supplied_crc);
+    bool echo_crc=comp.empty() ? copy && req.get("x-ms-blob-type")=="BlockBlob" :
+        comp=="block" ? !supplied_md5 : !clear;
+    checksums hash(echo_md5 || supplied_md5,echo_crc || !expected.crc.empty());
     if (copy) {
         response_writer consumer{{},[&](string_view bytes)->promise<void>{hash.add(bytes);co_return;}};
         co_await store.send(row,consumer);
@@ -124,7 +130,7 @@ static promise<string> transfer(storage& store,const http_request& req,body_read
         co_await store.upload(row,in,comp.empty(),[&](string_view part) { hash.add(part); });
         uploading.finish(row.size);
     }
-    auto [md5,crc]=hash.finish(req,copy);
+    auto [md5,crc]=hash.finish(expected);
     if (comp.empty()) row.fields["Content-MD5"]=md5;
     string result;
     if (echo_md5) result="Content-MD5: "+md5+"\r\n";
@@ -692,11 +698,14 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
         if (req.get("x-ms-copy-source-tag-option")=="COPY" && !req.get("x-ms-tags").empty())
             throw http_error{400,"BothUserTagsAndSourceTagsCopyPresentException"};
         if (!(co_await in.next()).empty()) throw http_error{400,"InvalidHeaderValue"};
+        expected_checksums expected(req,true,comp);
         payload=co_await local_copy(store,ctx);
         if (writing || !req.get("x-ms-source-content-md5").empty() || !req.get("x-ms-source-content-crc64").empty())
-            integrity=co_await transfer(store,req,in,payload,comp,true);
-    } else if (writing) integrity=co_await transfer(store,req,in,payload,comp,false);
-    else control=co_await read_text(in);
+            integrity=co_await transfer(store,req,in,payload,comp,true,expected);
+    } else if (writing) {
+        expected_checksums expected(req,false,comp);
+        integrity=co_await transfer(store,req,in,payload,comp,false,expected);
+    } else control=co_await read_text(in);
 
     if (comp=="batch" && req.method=="POST") {
         if (req.get("content-type").empty()) throw http_error{400,"MissingRequiredHeader"};
