@@ -244,3 +244,47 @@ test('account versioning settings survive restart independently', async () => {
     await rm(path, { recursive: true, force: true });
   }
 });
+
+test('inline account flags select versioning per account, defaulting to disabled', async () => {
+  const server = await startConfiguredServerAt(
+    0,
+    account + ':' + key + ';another:' + key,
+    '--accountConfigAsJson',
+    'DevStoreAccount1:{"extra":{"name":"a,b"}}, ANOTHER:{"isBlobVersioningEnabled":true}'
+  );
+  try {
+    for (const name of [account, 'another']) {
+      const c = new blobSdk.BlobServiceClient(
+        'http://127.0.0.1:' + server.port + '/' + name,
+        new blobSdk.StorageSharedKeyCredential(name, key),
+        { retryOptions: { maxTries: 1 } }
+      ).getContainerClient('config');
+      await c.create();
+      const result = await c.getBlockBlobClient('item').upload('v', 1);
+      expect(Boolean(result.versionId)).toBe(name === 'another');
+    }
+  } finally {
+    await server.stop();
+  }
+});
+
+test('the CLI can bypass service API version validation', async () => {
+  for (const enabled of [true, false]) {
+    const server = await startConfiguredServerAt(
+      0,
+      undefined,
+      ...(enabled ? ['--skipApiVersionCheck'] : [])
+    );
+    try {
+      const response = await fetch(
+        'http://127.0.0.1:' + server.port + '/' + account + '?comp=list',
+        {
+          headers: { 'x-ms-version': 'invalid' },
+        }
+      );
+      expect(response.status).toBe(enabled ? 403 : 400);
+    } finally {
+      await server.stop();
+    }
+  }
+});

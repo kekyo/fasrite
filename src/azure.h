@@ -81,8 +81,33 @@ string request_account(const http_request& req);
 
 /// Decode a Blob account configuration document.
 /// @param json Serialized account model.
+/// @param owner Account for error diagnostics.
 /// @return Whether changes preserve previous versions.
-bool versioning_enabled(const string& json);
+bool versioning_enabled(const string& json,string_view owner=default_account);
+
+/// Account settings selected at startup and any files to refresh on requests.
+struct account_options {
+    std::map<string,bool,std::less<>> versions; ///< Explicit choices by normalized name.
+    properties files; ///< Optional configuration paths.
+};
+
+/// Parse inline or file-backed account flags using the server's async file reader.
+/// @param store Storage providing the I/O engine.
+/// @param paths Comma-separated paths with optional account prefixes.
+/// @param documents Inline JSON documents with optional account prefixes.
+/// @return Validated startup options.
+promise<account_options> parse_accounts(storage& store,string paths,string documents);
+
+/// Resolve the command line and AZURITE_SKIP_API_VERSION_CHECK.
+/// @param cli Explicit command-line switch.
+/// @param env Environment variable, or empty when absent.
+/// @return Whether to skip version validation.
+bool skip_version_check(bool cli,string_view env);
+
+/// Validate the argument of an explicit OAuth switch.
+/// @param level Requested OAuth level.
+/// @return Whether basic OAuth is enabled.
+bool startup_oauth(string_view level);
 
 /// Decode a URL component, rejecting control characters.
 /// @param text Encoded input.

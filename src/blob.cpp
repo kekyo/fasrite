@@ -1191,7 +1191,7 @@ handler blob_service(storage& store,bool versioning,string config,version_policy
         if (policy) enabled=co_await policy(ctx);
         else if (!config.empty()) {
             auto data=co_await store.read_config(config);
-            enabled=versioning_enabled(data);
+            enabled=versioning_enabled(data,store.owner);
         }
         co_await serve_blob(store,enabled,ctx,in,out,policy);
     });

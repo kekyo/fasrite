@@ -190,6 +190,7 @@ public:
     ~storage();
 
     using registry=std::map<string,storage*,std::less<>>;
+    bool skip_api_version_check=false; ///< Bypass the HTTP API version check.
     string owner; ///< Account owning the metadata and extents.
     digest_pool* digests=nullptr; ///< Optional process-wide checksum workers.
     const registry* peers=nullptr; ///< Service-local accounts available for authorized copies.

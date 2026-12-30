@@ -5,6 +5,7 @@
  */
 
 #include "azure.h"
+#include "startup.h"
 #include "metrics.h"
 #include <array>
 #include <charconv>
@@ -34,7 +35,8 @@ int main(int argc, char** argv) {
 #ifndef _WIN32
         unsigned hash_workers=0;
 #endif
-        string location, service, config;
+        string location, service, config, documents;
+        bool skip_check=false;
         bool specified_port = false;
         security options;
         for (int i = 1; i < argc; ++i) {
@@ -61,10 +63,12 @@ int main(int argc, char** argv) {
             }
             else if (option == "--versioning") versioning = true;
             else if (option == "--accountConfigFilePath" && i+1<argc) config=argv[++i];
+            else if (option == "--accountConfigAsJson" && i+1<argc) documents=argv[++i];
+            else if (option == "--skipApiVersionCheck") skip_check=true;
             else if (option == "--service" && i+1 < argc) service = argv[++i];
             else if (option == "--cert" && i+1 < argc) options.cert = argv[++i];
             else if (option == "--key" && i+1 < argc) options.key = argv[++i];
-            else if (option=="--oauth" && i+1 < argc) options.oauth=basic_oauth(argv[++i]);
+            else if (option=="--oauth") options.oauth=startup_oauth(i+1<argc?argv[++i]:"");
             else if (option == "--location" && i+1 < argc) location = argv[++i];
             else if (option == "--port" && i + 1 < argc) {
                 specified_port=true;
@@ -76,7 +80,7 @@ int main(int argc, char** argv) {
 #ifndef _WIN32
                 " [--hash-workers 0|1|2|4|8]"
 #endif
-                " [--versioning | --accountConfigFilePath [ACCOUNT:]FILE,...] [--cert PEM --key PEM [--oauth basic]]");
+                " [--versioning | --accountConfigFilePath [ACCOUNT:]FILE,... | --accountConfigAsJson [ACCOUNT:]JSON,...] [--skipApiVersionCheck] [--cert PEM --key PEM [--oauth basic]]");
         }
         if (options.cert.empty()!=options.key.empty() || (options.oauth && options.cert.empty()))
             throw std::invalid_argument("TLS requires --cert and --key. Basic OAuth requires TLS.");
@@ -96,22 +100,14 @@ int main(int argc, char** argv) {
         if (service.empty()) service=specified_port || benchmark?"blob":"all";
         if (service=="all" && port>65533) throw std::invalid_argument("Insufficient port range");
         if (benchmark && service!="blob") throw std::invalid_argument("Echo requires a single listener");
-        if (versioning && !config.empty()) throw std::invalid_argument("Conflicting Blob versioning settings");
-        properties files;
-        for (string_view remaining(config);!remaining.empty();) {
-            auto end=remaining.find(',');
-            auto item=remaining.substr(0,end);
-            remaining.remove_prefix(end==string_view::npos?remaining.size():end+1);
-            const auto colon=item.find(':');
-            string owner(default_account);
-            if (colon!=string_view::npos && colon>1) {
-                owner=item.substr(0,colon);
-                item.remove_prefix(colon+1);
-            }
-            if (item.empty() || !accounts().contains(owner) || files.contains(owner))
-                throw std::invalid_argument("Invalid account configuration path");
-            files[owner]=item;
-        }
+        if (versioning && (!config.empty() || !documents.empty()))
+            throw std::invalid_argument("Conflicting Blob versioning settings");
+        const auto* env=std::getenv("AZURITE_SKIP_API_VERSION_CHECK");
+        skip_check=skip_version_check(skip_check,env?env:"");
+        storage reader(io);
+        auto settings=initialize(dispatcher,parse_accounts(reader,config,documents));
+        for (const auto& item:settings.versions)
+            if (!accounts().contains(item.first)) throw std::invalid_argument("Unknown storage account");
         const string names[]={"blob","queue","table"};
         std::vector<std::unique_ptr<storage>> stores;
         std::array<storage::registry,3> registries;
@@ -122,6 +118,7 @@ int main(int argc, char** argv) {
             for (const auto& [owner,keys]:accounts()) {
                 auto& store=*stores.emplace_back(std::make_unique<storage>(io,grouped,buffers));
                 store.owner=owner;
+                store.skip_api_version_check=skip_check;
 #ifndef _WIN32
                 if (i==0 && digests) store.digests=&*digests;
 #endif
@@ -132,13 +129,6 @@ int main(int argc, char** argv) {
                 auto recovery=store.restore(root,name);
                 dispatcher.park();
                 if (!recovery.try_result()) throw std::runtime_error("Incomplete recovery");
-                if (i==0 && files.contains(owner)) {
-                    auto content=store.read_config(files.at(owner));
-                    dispatcher.park();
-                    auto result=content.try_result();
-                    if (!result) throw std::runtime_error("Incomplete account configuration");
-                    versioning_enabled(*result);
-                }
             }
         }
         if (stores.empty()) throw std::invalid_argument("Unknown service");
@@ -146,7 +136,7 @@ int main(int argc, char** argv) {
             if (service!="all" && service!=names[i]) continue;
             auto routes=std::make_shared<std::map<string,handler>>();
             for (const auto& [owner,store]:registries[i])
-                routes->emplace(owner,benchmark?handler(echo):i==0?blob_service(*store,versioning,get(files,owner)):
+                routes->emplace(owner,benchmark?handler(echo):i==0?blob_service(*store,versioning || (settings.versions.contains(owner) && settings.versions.at(owner)),get(settings.files,owner)):
                     i==1?queue_service(*store):table_service(*store));
             handler handle=routes->begin()->second;
             if (routes->size()>1) handle=[routes](const http_request& req,body_reader& in,response_writer& out) {

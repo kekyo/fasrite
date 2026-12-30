@@ -211,10 +211,15 @@ const std::map<string,std::vector<string>>& accounts() {
     return configured;
 }
 
-bool versioning_enabled(const string& json) {
+bool versioning_enabled(const string& json,string_view owner) {
     auto config=nlohmann::json::parse(json,nullptr,false);
+    const auto suffix=" for account '"+string(owner)+"'";
+    if (config.is_discarded()) throw std::invalid_argument("Invalid JSON in account configuration"+suffix);
+    if (!config.is_object()) throw std::invalid_argument("Account configuration must be a JSON object"+suffix);
     auto value=config.find("isBlobVersioningEnabled");
-    if (value==config.end() || !value->is_boolean()) throw std::invalid_argument("Invalid Blob account configuration");
+    if (value==config.end()) return false;
+    if (!value->is_boolean())
+        throw std::invalid_argument("Account configuration value 'isBlobVersioningEnabled' must be a boolean"+suffix);
     return value->get<bool>();
 }
 
@@ -645,7 +650,7 @@ handler azure_service(storage& store,std::function<promise<void>(const context&,
         try {
             auto& ctx=parsed.emplace(req,service);
             auto version=req.get("x-ms-version");
-            if (!version.empty() && (version.size()!=10 || version[4]!='-' || version[7]!='-' ||
+            if (!store.skip_api_version_check && !version.empty() && (version.size()!=10 || version[4]!='-' || version[7]!='-' ||
                 version.find_first_not_of("0123456789-")!=string_view::npos)) throw http_error{400,"InvalidHeaderValue"};
             if (service=="blob" && get(ctx.query,"comp")=="userdelegationkey" && !req.get("authorization").starts_with("Bearer "))
                 throw http_error{403,"AuthenticationFailed","Only authentication scheme Bearer is supported"};

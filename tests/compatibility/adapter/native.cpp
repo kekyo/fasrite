@@ -5,6 +5,7 @@
  */
 
 #include "conditions.h"
+#include "startup.h"
 #include "blob.h"
 #include "multipart.h"
 #include "query.h"
@@ -187,6 +188,24 @@ static promise<json> extent_operation(storage& store,const string& op,const json
 }
 
 static json invoke(const string& op,const json& args) {
+    if (op=="parseAccounts") {
+        cardio::dispatcher_host dispatcher;
+        io_engine io(16);
+        storage reader(io);
+        auto settings=initialize(dispatcher,parse_accounts(reader,args.value("accountConfigFilePath",""),args.value("accountConfigAsJson","")));
+        if (settings.versions.empty()) return nullptr;
+        json entries=json::array();
+        for (const auto& [key,enabled]:settings.versions)
+            entries.push_back({key,{{"key",key},{"isBlobVersioningEnabled",enabled}}});
+        return entries;
+    }
+    if (op=="environment") {
+        const auto value=args.value("value","");
+        if (args.value("oauth",false))
+            return value.empty() && !args.value("explicit",false) ? json(nullptr) :
+                json(startup_oauth(value)?"basic":"");
+        return skip_version_check(args.value("skipApiVersionCheck",false),value);
+    }
     if (op=="createAppend" || op=="appendBlock") {
         validate_append_length(args.at("length"),op=="createAppend",args.value("loose",false));
         if (op=="appendBlock") {
@@ -319,6 +338,8 @@ int main(int argc,char** argv) {
                         throw http_error{400,result->at("interrupted").get<string>()};
                     reply["result"]=*result;
                 } else reply["result"]=invoke(op,request.at("args"));
+            } catch (const std::invalid_argument& e) {
+                reply["error"]={{"storageErrorMessage",e.what()}};
             } catch (const http_error& e) {
                 reply["error"]={{"statusCode",e.status},{"storageErrorCode",e.code},
                     {"storageErrorMessage",e.detail.empty()?condition_message(e.code):e.detail}};

@@ -401,6 +401,53 @@ if (
 }
 
 const nativeSuite = process.env.FASRITE_NATIVE_SUITE;
+if (nativeSuite === 'common/EnvironmentFunctions') {
+  const flags = load('./dist/src/common/EnvironmentFunctions.js');
+  flags.parseAccountModelFlags = (input: object) => {
+    const entries = invoke('parseAccounts', input);
+    return entries === null ? undefined : new Map(entries);
+  };
+}
+if (
+  nativeSuite === 'common/environment' ||
+  nativeSuite?.endsWith('Environment')
+) {
+  const helpers = load('./dist/src/common/utils/environment.js');
+  helpers.parseOAuthLevel = (value: string | undefined) =>
+    invoke('environment', { oauth: true, value }) ?? undefined;
+  helpers.shouldSkipApiVersionCheck = (flags: object = {}) =>
+    invoke('environment', {
+      ...flags,
+      value: process.env.AZURITE_SKIP_API_VERSION_CHECK,
+    });
+  const [service, name] = nativeSuite.split('/');
+  const environment = load(
+    './dist/src/' +
+      service +
+      '/' +
+      name[0].toUpperCase() +
+      name.slice(1) +
+      '.js'
+  );
+  environment.default = new Proxy(environment.default, {
+    construct: () => ({
+      skipApiVersionCheck: () =>
+        helpers.shouldSkipApiVersionCheck({
+          skipApiVersionCheck: process.argv.includes('--skipApiVersionCheck'),
+        }),
+      oauth: () => {
+        const index = process.argv.indexOf('--oauth');
+        return (
+          invoke('environment', {
+            oauth: true,
+            explicit: index >= 0,
+            value: index < 0 ? undefined : process.argv[index + 1],
+          }) ?? undefined
+        );
+      },
+    }),
+  });
+}
 if (nativeSuite?.endsWith('TokenAuthenticator.unit')) {
   const [service, , file] = nativeSuite.split('/');
   const m = load(

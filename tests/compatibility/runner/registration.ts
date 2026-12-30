@@ -26,6 +26,10 @@ export const verifiedTarget = (
   line: number
 ) => {
   if (!line || !calls.length) return false;
+  if (suite === 'common/EnvironmentFunctions')
+    return calls.includes('parseAccounts');
+  if (suite === 'common/environment' || suite.endsWith('Environment'))
+    return calls.includes('environment');
   if (suite === 'blob/lokidb')
     return (
       calls.includes(line === 206 ? 'deleteBlob' : 'readBlob') &&
@@ -112,6 +116,12 @@ export const unsupportedReason = (
   line: number,
   mode = process.env.FASRITE_MODE
 ): string | undefined => {
+  if (
+    name === 'common/EnvironmentFunctions' &&
+    line === 583 &&
+    process.platform !== 'win32'
+  )
+    return 'The declaration only invokes the parser on Windows';
   if (name === 'queue/startupErrorRecovery' && line !== 51)
     return 'Constructs a corrupted Loki collection to test JavaScript GC initialization';
   if (name === 'blob/startupErrorRecovery' && line !== 104)

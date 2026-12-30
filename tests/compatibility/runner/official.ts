@@ -77,6 +77,11 @@ for (const suite of inventory) {
   if (!all && selection !== file && selection !== name) continue;
   const native =
     [
+      'common/EnvironmentFunctions',
+      'common/environment',
+      'blob/blobEnvironment',
+      'queue/queueEnvironment',
+      'table/tableEnvironment',
       'blob/handlers/AppendBlobHandler',
       'blob/handlers/PageBlobRangesManager',
       'blob/unit/blobSASSignatureValues.unit',
