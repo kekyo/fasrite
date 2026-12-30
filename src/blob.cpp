@@ -129,6 +129,7 @@ public:
             metrics::crc.merge(local.crc);
         }
         if (failure) std::rethrow_exception(failure);
+        co_return;
     }
     std::pair<string,string> finish(const expected_checksums& expected) {
         auto hash=std::move(verified_md5);
@@ -177,7 +178,7 @@ static promise<string> transfer(storage& store,const context& ctx,body_reader& i
     } else {
         metrics::timer uploading(metrics::upload);
         co_await store.upload(row,in,comp.empty() || comp=="appendblock",
-            [&](string_view part) { return hash.submit(part,store.digests); });
+            [&](string_view part) { return hash.submit(part,store.digests); },req.get("content-length"));
         uploading.finish(row.size);
     }
     auto [md5,crc]=hash.finish(expected);
@@ -627,6 +628,7 @@ static promise<void> download(storage& store, const context& ctx, const record& 
     }
     co_await out.begin(status,row.size,headers);
     if (ctx.req.method=="GET") co_await store.send(row,out);
+    co_return;
 }
 
 bool blank(string_view value) {
@@ -670,6 +672,9 @@ static promise<record> local_copy(storage& destination,const context& ctx,checks
     http_request request{"GET",string(source.substr(slash)),{{"Host",host}}};
     request.encrypted=ctx.req.get("x-ms-copy-source").starts_with("https://");
     request.oauth=ctx.req.oauth;
+    request.path_style=ctx.req.path_style;
+    request.loose=ctx.req.loose;
+    request.peer=ctx.req.peer;
     context from(request);
     auto& store=*destination.peers->at(from.account);
     const bool cross_account=&store!=&destination;
@@ -1129,7 +1134,7 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
                 row.fields["x-ms-blob-sequence-number"]=seq.empty()?"0":std::to_string(numeric(seq));
                 extra="x-ms-blob-sequence-number: "+row.fields["x-ms-blob-sequence-number"]+"\r\n";
             } else if (type=="AppendBlob") {
-                validate_append_length(control.size(),true,false);
+                validate_append_length(control.size(),true,req.loose);
                 row.fields["x-ms-blob-committed-block-count"]="0";
                 row.fields["x-ms-blob-sealed"]="false";
             }

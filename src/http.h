@@ -14,6 +14,7 @@
 #include <cardio.h>
 #include <cstdint>
 #include <functional>
+#include <iosfwd>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -41,13 +42,22 @@ using headers = std::vector<std::pair<string, string>>;
 /// @return Converted identifier.
 string lower(string_view value);
 
+/// Decode a URL component, rejecting control characters by default.
+/// @param text Encoded input.
+/// @param filter Allow the additional control characters accepted in Table filters.
+/// @return Decoded string.
+string decode(string_view text,bool filter=false);
+
 /// Parsed HTTP message head, valid for the duration of the handler.
 struct http_request {
     string method;  ///< HTTP verb.
     string target;  ///< Original, escaped request target.
     headers fields; ///< Ordered header fields.
+    string peer="127.0.0.1"; ///< Address of the connected client.
     bool encrypted = false; ///< True on an authenticated TLS transport.
     bool oauth = false; ///< Allow basic emulator claim validation.
+    bool loose = false; ///< Relax unsupported Blob feature checks.
+    bool path_style = false; ///< Resolve accounts from the path only.
 
     /// Look up the first field ignoring ASCII case.
     /// @param name Lowercase header name.
@@ -96,14 +106,20 @@ using handler = std::function<promise<void>(const http_request&, body_reader&, r
 
 /// Per-listener transport, logging and authentication options.
 struct listener_options {
+    string host="127.0.0.1"; ///< IPv4 bind address.
+    unsigned keep_seconds=5; ///< Advertised idle timeout.
+    std::ostream* debug=nullptr; ///< Optional diagnostic output.
     bool access_log=false; ///< Log request lines and response status to stderr.
     string service; ///< Service name for Azurite-compatible CLI diagnostics.
-    string cert; ///< Certificate chain in PEM format.
+    string cert; ///< PEM certificate chain or PKCS#12 bundle.
+    string password; ///< PKCS#12 password. Never included in diagnostics.
+    bool loose=false; ///< Enable loose Blob handling.
+    bool path_style=false; ///< Disable host-based account selection.
     string key; ///< PEM private key.
     bool oauth = false; ///< Enable the emulator's basic OAuth check over TLS.
 };
 
-/// Serve HTTP/1.1 on loopback.
+/// Serve HTTP/1.1 on the configured address.
 /// @param io Dispatcher-owned shared ring.
 /// @param port Requested TCP port or zero for an ephemeral port.
 /// @param handle Handler retained for all accepted connections.

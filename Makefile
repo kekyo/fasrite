@@ -1,61 +1,126 @@
+ALLOCATOR ?= jemalloc
+ifeq ($(ALLOCATOR),jemalloc)
+OUT ?= build
+JEMALLOC_LIBS ?= -ljemalloc
+SERVER_LIBS = $(JEMALLOC_LIBS)
+ALLOCATOR_CHECK = check-jemalloc
+else ifeq ($(ALLOCATOR),system)
+OUT ?= build/system
+else
+$(error ALLOCATOR must be system or jemalloc)
+endif
+export FASRITE_BUILD_DIR := $(abspath $(OUT))
 CXX = g++
 CC = gcc
 CPPFLAGS = -Isrc -isystem deps/cardio/include -isystem deps/llhttp/include -DCARDIO_WITH_LINUX_IO_URING=1
 CXXFLAGS = -std=c++20 -O2 -g -Wall -Wextra -Wpedantic
 CFLAGS = -std=c99 -O2
+ifneq ($(DIAGNOSTIC),)
+CPPFLAGS += -DFASRITE_DIAGNOSTICS $(if $(filter valgrind,$(DIAGNOSTIC)),-DFASRITE_MEMCHECK)
+SANITIZE_asan = -fsanitize=address -fno-pie
+SANITIZE_ubsan = -fsanitize=undefined -fno-sanitize-recover=undefined
+CFLAGS += -O1 -g -fno-omit-frame-pointer $(SANITIZE_$(DIAGNOSTIC))
+CXXFLAGS += -O1 -g -fno-omit-frame-pointer $(SANITIZE_$(DIAGNOSTIC))
+LDFLAGS += $(SANITIZE_$(DIAGNOSTIC)) $(if $(filter asan,$(DIAGNOSTIC)),-no-pie)
+endif
 CPPFLAGS += -isystem deps/json/single_include $(shell pkg-config --cflags libxml-2.0)
 LDLIBS = -luring -pthread -lssl -lcrypto $(shell pkg-config --libs libxml-2.0)
-OBJECTS = $(patsubst src/%.cpp,build/%.o,$(wildcard src/*.cpp)) $(addprefix build/llhttp/,api.o http.o llhttp.o)
+OBJECTS = $(patsubst src/%.cpp,$(OUT)/%.o,$(wildcard src/*.cpp)) $(addprefix $(OUT)/llhttp/,api.o http.o llhttp.o)
 
 .PHONY: all test clean bench-http
-all: build/fasrite
+all: $(OUT)/fasrite
 
-build/fasrite: $(OBJECTS)
-	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
+CPPCHECK ?= cppcheck
+CHECK_FLAGS = --quiet -j4 --std=c++20 --enable=warning,performance,portability --inline-suppr \
+    --error-exitcode=1 -Isrc -D__GNUC__=1 -D__x86_64__=1
+CHECK_NATIVE = $(filter -DFASRITE_DIAGNOSTICS -DFASRITE_MEMCHECK,$(CPPFLAGS)) --platform=unix64 -DCARDIO_WITH_LINUX_IO_URING=1
+CHECK_WINDOWS = --platform=win64 -D_WIN32=1 -D_WIN64=1 $(filter -D%,$(WIN_CPPFLAGS))
 
-build/%.o: src/%.cpp
+# Keep Cppcheck's per-file cache separate for each preprocessing environment.
+define analyze
+	@command -v $(CPPCHECK) >/dev/null || { echo "Install cppcheck to build fasrite." >&2; exit 1; }
+	@mkdir -p $(OUT)/check/$@
+	$(CPPCHECK) $(CHECK_FLAGS) $(1) --cppcheck-build-dir=$(OUT)/check/$@ $(2)
+endef
+
+.PHONY: cppcheck check-linux check-storage check-drivers check-windows check-win-storage
+cppcheck: check-linux check-storage check-drivers
+check-linux:
+	$(call analyze,$(CHECK_NATIVE),$(wildcard src/*.cpp))
+check-storage:
+	$(call analyze,$(CHECK_NATIVE) -DFASRITE_TEST,src/storage.cpp)
+check-drivers:
+	$(call analyze,$(CHECK_NATIVE),$(wildcard benchmarks/*.cpp tests/compatibility/adapter/*.cpp))
+check-windows:
+	$(call analyze,$(CHECK_WINDOWS),$(wildcard src/*.cpp) benchmarks/checksum.cpp tests/compatibility/adapter/native.cpp)
+check-win-storage:
+	$(call analyze,$(CHECK_WINDOWS) -DFASRITE_TEST,src/storage.cpp)
+
+$(OUT)/fasrite $(OUT)/fasrite-test $(OUT)/native-driver $(OUT)/batch-driver: | check-linux
+# Relink binaries left by the old default or a different allocator in the same OUT.
+$(OUT)/.allocator-$(ALLOCATOR):
+	@mkdir -p $(@D)
+	@$(RM) $(OUT)/.allocator-jemalloc $(OUT)/.allocator-system
+	@touch $@
+
+$(OUT)/fasrite $(OUT)/fasrite-test: $(OUT)/.allocator-$(ALLOCATOR) | $(ALLOCATOR_CHECK)
+.PHONY: check-jemalloc
+check-jemalloc:
+	@$(CC) -shared -x c /dev/null -x none $(JEMALLOC_LIBS) -o /dev/null || { echo "Install libjemalloc-dev, set JEMALLOC_LIBS, or use ALLOCATOR=system." >&2; exit 1; }
+
+$(OUT)/fasrite-test: | check-storage
+$(OUT)/native-driver $(OUT)/batch-driver $(OUT)/checksum $(OUT)/get $(OUT)/extents-bench $(OUT)/sync-bench $(OUT)/splice-bench: | check-drivers
+build/windows/fasrite.exe build/windows/fasrite-test.exe build/windows/native-driver.exe build/windows/checksum.exe: | check-windows
+build/windows/fasrite-test.exe: | check-win-storage
+
+$(OUT)/fasrite: $(OBJECTS)
+	$(CXX) $(LDFLAGS) $(filter %.o,$^) $(SERVER_LIBS) $(LDLIBS) -o $@
+
+$(OUT)/%.o: src/%.cpp
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
-build/llhttp/%.o: deps/llhttp/src/%.c deps/llhttp/include/llhttp.h
+$(OUT)/llhttp/%.o: deps/llhttp/src/%.c deps/llhttp/include/llhttp.h
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
 node_modules/.package-lock.json: package-lock.json
 	npm ci
 
-test: build/fasrite-test build/checksum deps/azurite/dist/tests/blob/apis/blockblob.test.js build/fasrite node_modules/.package-lock.json
-	build/checksum --verify
+test: $(OUT)/fasrite-test $(OUT)/checksum deps/azurite/dist/tests/blob/apis/blockblob.test.js $(OUT)/fasrite node_modules/.package-lock.json
+	$(OUT)/checksum --verify
 	npm run check
-	npm test -- --reporter=default --reporter=json --outputFile.json=build/native-tests.json
+	FASRITE_TEST_REPORT=$(OUT)/native-tests.json npm test
 	node tests/compatibility/runner/ported.ts
 
-build/storage-test.o: src/storage.cpp
+$(OUT)/storage-test.o: src/storage.cpp
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -DFASRITE_TEST -MMD -MP -c $< -o $@
 
--include build/storage-test.d
+-include $(OUT)/storage-test.d
 
-build/fasrite-test: build/storage-test.o $(filter-out build/storage.o,$(OBJECTS))
-	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
+$(OUT)/fasrite-test: $(OUT)/storage-test.o $(filter-out $(OUT)/storage.o,$(OBJECTS))
+	$(CXX) $(LDFLAGS) $(filter %.o,$^) $(SERVER_LIBS) $(LDLIBS) -o $@
 
-build/checksum: benchmarks/checksum.cpp build/crc64.o
+$(OUT)/checksum: benchmarks/checksum.cpp $(OUT)/crc64.o
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 .PHONY: bench-checksum
-bench-checksum: build/checksum
-	build/checksum
+bench-checksum: $(OUT)/checksum
+	$(OUT)/checksum
 
-bench-http: build/fasrite
+bench-http: $(OUT)/fasrite
 	node benchmarks/http.ts
 
 .PHONY: bench-idle
-bench-idle: build/fasrite
+bench-idle: $(OUT)/fasrite
 	node benchmarks/idle.ts
 
 clean:
-	$(RM) build/extents-bench build/sync-bench build/splice-bench
-	$(RM) build/get $(OBJECTS) $(OBJECTS:.o=.d) build/fasrite build/batch-driver build/native-driver build/checksum build/fasrite-test build/storage-test.o build/storage-test.d $(WIN_OBJECTS) $(WIN_OBJECTS:.o=.d) build/windows/fasrite.exe build/windows/storage-test.o build/windows/storage-test.d build/windows/fasrite-test.exe build/windows/native-driver.exe
+	$(RM) -r build/check build/asan build/ubsan build/valgrind build/system
+	$(RM) $(OUT)/.allocator-jemalloc $(OUT)/.allocator-system
+	$(RM) $(OUT)/extents-bench $(OUT)/sync-bench $(OUT)/splice-bench
+	$(RM) $(OUT)/get $(OBJECTS) $(OBJECTS:.o=.d) $(OUT)/fasrite $(OUT)/batch-driver $(OUT)/native-driver $(OUT)/checksum $(OUT)/fasrite-test $(OUT)/storage-test.o $(OUT)/storage-test.d $(WIN_OBJECTS) $(WIN_OBJECTS:.o=.d) build/windows/fasrite.exe build/windows/storage-test.o build/windows/storage-test.d build/windows/fasrite-test.exe build/windows/native-driver.exe build/windows/checksum.exe
 
 -include $(OBJECTS:.o=.d)
 
@@ -68,24 +133,24 @@ inventory: node_modules/.package-lock.json
 	@mkdir -p build
 	node tests/compatibility/runner/inventory.ts
 
-build/native-driver: tests/compatibility/adapter/native.cpp $(filter-out build/main.o,$(OBJECTS))
+$(OUT)/native-driver: tests/compatibility/adapter/native.cpp $(filter-out $(OUT)/main.o,$(OBJECTS))
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
-build/batch-driver: tests/compatibility/adapter/batch.cpp $(filter-out build/main.o,$(OBJECTS))
+$(OUT)/batch-driver: tests/compatibility/adapter/batch.cpp $(filter-out $(OUT)/main.o,$(OBJECTS))
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
-compatibility: build/fasrite build/native-driver deps/azurite/dist/tests/blob/apis/blockblob.test.js inventory $(if $(filter blockblob.versioning blob/apis/blockblob.versioning all,$(SUITE)),build/batch-driver)
+compatibility: $(OUT)/fasrite $(OUT)/native-driver deps/azurite/dist/tests/blob/apis/blockblob.test.js inventory $(if $(filter blockblob.versioning blob/apis/blockblob.versioning all,$(SUITE)),$(OUT)/batch-driver)
 	node tests/compatibility/runner/official.ts
 
 .PHONY: bench-blob
-bench-blob: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
+bench-blob: $(OUT)/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	node benchmarks/blob.ts
 
 .PHONY: bench-stream
-bench-stream: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
+bench-stream: $(OUT)/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	node benchmarks/stream.ts
 .PHONY: compatibility-all
-compatibility-all: build/fasrite build/batch-driver build/native-driver deps/azurite/dist/tests/blob/apis/blockblob.test.js inventory
+compatibility-all: $(OUT)/fasrite $(OUT)/batch-driver $(OUT)/native-driver deps/azurite/dist/tests/blob/apis/blockblob.test.js inventory
 	SERVICE=all SUITE=all node tests/compatibility/runner/official.ts
 
 .PHONY: compatibility-report
@@ -117,7 +182,7 @@ WIN_CXX ?= x86_64-w64-mingw32-g++-posix
 WIN_CC ?= x86_64-w64-mingw32-gcc-posix
 WIN_CPPFLAGS = -Isrc -isystem deps/cardio/include -isystem deps/llhttp/include -isystem deps/json/single_include \
 	-isystem $(WIN_PREFIX)/include -isystem $(WIN_PREFIX)/include/libxml2 -D_WIN32_WINNT=0x0A00 -DWIN32_LEAN_AND_MEAN -DNOMINMAX
-WIN_OBJECTS = $(OBJECTS:build/%=build/windows/%)
+WIN_OBJECTS = $(OBJECTS:$(OUT)/%=build/windows/%)
 ifeq ($(WIN_PREFIX),$(WIN_CACHE)/mingw64)
 $(WIN_OBJECTS) build/windows/storage-test.o: $(WIN_CACHE)/.installed
 endif
@@ -150,66 +215,123 @@ build/windows/native-driver.exe: tests/compatibility/adapter/native.cpp $(filter
 -include $(WIN_OBJECTS:.o=.d) build/windows/storage-test.d
 
 .PHONY: windows-runtime windows-tests test-wine
-windows-tests: windows-runtime build/windows/fasrite-test.exe build/windows/native-driver.exe
+windows-tests: windows-runtime build/windows/fasrite-test.exe build/windows/native-driver.exe build/windows/checksum.exe
+
+build/windows/checksum.exe: benchmarks/checksum.cpp build/windows/crc64.o
+	$(WIN_CXX) $(WIN_CPPFLAGS) $(CXXFLAGS) -static-libstdc++ -static-libgcc $^ $(WIN_LDLIBS) -o $@
+
+.PHONY: test-simd
+test-simd: $(OUT)/checksum
+	$(OUT)/checksum --verify
+	qemu-x86_64 -cpu max,+pclmulqdq $< --expect-pclmul
+	qemu-x86_64 -cpu max,-pclmulqdq $< --expect-table
 
 windows-runtime: windows
 	cp "$$($(WIN_CXX) -print-file-name=libwinpthread-1.dll)" build/windows/
 	cp $(addprefix $(WIN_PREFIX)/bin/,libcrypto-3-x64.dll libssl-3-x64.dll libxml2-2.dll liblzma-5.dll libiconv-2.dll zlib1.dll) build/windows/
 
+test-wine: export WINEARCH = win64
+test-wine: export FASRITE_BUILD_DIR := $(abspath build)
+test-wine: export WINEPREFIX = $(CURDIR)/build/wine
+test-wine: export WINEDEBUG = -all
 test-wine: windows-runtime node_modules/.package-lock.json deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	npm run check
-	WINEARCH=win64 WINEPREFIX="$(CURDIR)/build/wine" WINEDEBUG=-all FASRITE_WINE=1 npm test
+	# Wine 9 starts services in system32 before it finishes creating a new prefix.
+	mkdir -p "$$WINEPREFIX/drive_c/windows/system32"
+	# Keep Wine running between short CLI tests. Exit 2 means it is already running.
+	@set -e; \
+	if wineserver -p60; then \
+		trap 'wineserver -k && wineserver -w' EXIT; \
+	else \
+		test $$? -eq 2; \
+	fi; \
+	wineboot --init; \
+	FASRITE_WINE=1 FASRITE_TEST_REPORT=build/windows/native-tests.json npm test
 .PHONY: bench-queue bench-table
-bench-queue bench-table: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
+bench-queue bench-table: $(OUT)/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	node benchmarks/$(@:bench-%=%).ts
 
 .PHONY: bench-checkpoint
-bench-checkpoint: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
+bench-checkpoint: $(OUT)/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	node benchmarks/checkpoint.ts
 
 .PHONY: bench-compare
-bench-compare: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
+bench-compare: $(OUT)/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	node benchmarks/compare.ts
 
 .PHONY: bench-writes
-bench-writes: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
+bench-writes: $(OUT)/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	MODE=file node benchmarks/writes.ts
 
-build/get: benchmarks/get.cpp
+$(OUT)/get: benchmarks/get.cpp
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -luring -pthread -o $@
 
 .PHONY: bench-get
-bench-get: build/get build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
+bench-get: $(OUT)/get $(OUT)/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	node benchmarks/get.ts
 
 .PHONY: bench-mixed
-bench-mixed: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
+bench-mixed: $(OUT)/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	node benchmarks/mixed.ts
 
 .PHONY: bench-fragments
-bench-fragments: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
+bench-fragments: $(OUT)/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	node benchmarks/fragments.ts
 
 .PHONY: bench-extents
-bench-extents: build/extents-bench
-	build/extents-bench
+bench-extents: $(OUT)/extents-bench
+	$(OUT)/extents-bench
 
-build/extents-bench: benchmarks/extents.cpp build/extents.o
+$(OUT)/extents-bench: benchmarks/extents.cpp $(OUT)/extents.o
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 .PHONY: bench-sync
-bench-sync: build/sync-bench
-	build/sync-bench
+bench-sync: $(OUT)/sync-bench
+	$(OUT)/sync-bench
 
-build/sync-bench: benchmarks/sync.cpp
+$(OUT)/sync-bench: benchmarks/sync.cpp
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $< -luring -pthread -o $@
 
 .PHONY: bench-splice
-bench-splice: build/splice-bench
-	build/splice-bench
+bench-splice: $(OUT)/splice-bench
+	$(OUT)/splice-bench
 
-build/splice-bench: benchmarks/splice.cpp
+$(OUT)/splice-bench: benchmarks/splice.cpp
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $< -luring -pthread -lcrypto -o $@
+
+.PHONY: test-asan test-ubsan test-valgrind diagnostic-test
+test-asan test-ubsan test-valgrind: DIAG = $(@:test-%=%)
+test-asan test-ubsan test-valgrind: node_modules/.package-lock.json deps/azurite/dist/tests/blob/apis/blockblob.test.js
+	@mkdir -p build/$(DIAG)/logs
+	@$(RM) build/$(DIAG)/logs/*
+	+env -u FASRITE_BINARY -u LD_PRELOAD -u FASRITE_WINE FASRITE_DIAGNOSTIC=1 \
+	    ASAN_OPTIONS=halt_on_error=1:log_path=$(abspath build/asan/logs/asan) \
+	    UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1:log_path=$(abspath build/ubsan/logs/ubsan) \
+	    $(MAKE) ALLOCATOR=system OUT=build/$(DIAG) DIAGNOSTIC=$(DIAG) diagnostic-test
+
+diagnostic-test: $(OUT)/checksum $(OUT)/fasrite $(OUT)/fasrite-test $(OUT)/native-driver $(OUT)/batch-driver deps/azurite/dist/tests/blob/apis/blockblob.test.js node_modules/.package-lock.json $(if $(filter asan ubsan,$(DIAGNOSTIC)),test)
+	node tests/diagnostics.ts $(DIAGNOSTIC)
+	@test -z "$$(find $(OUT)/logs -name '$(DIAGNOSTIC).*' -print)" || { echo "See $(OUT)/logs" >&2; exit 1; }
+
+.PHONY: windows-test-package test-windows-rover
+windows-test-package: windows-tests deps/azurite/dist/tests/blob/apis/blockblob.test.js node_modules/.package-lock.json
+	node tests/rover/package.ts
+
+test-windows-rover: windows-test-package
+	node tests/rover/run.ts
+
+.PHONY: bench-allocator bench-allocator-report
+# The A/B benchmark needs an unmodified system malloc for its baseline.
+ifeq ($(ALLOCATOR),system)
+bench-allocator: $(OUT)/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js node_modules/.package-lock.json
+	node benchmarks/allocator.ts
+
+bench-allocator-report: node_modules/.package-lock.json
+	node benchmarks/allocator-report.ts
+else
+bench-allocator bench-allocator-report:
+	$(MAKE) ALLOCATOR=system $@
+endif

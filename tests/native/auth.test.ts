@@ -4,6 +4,7 @@
 // https://github.com/kekyo/fasrite/
 //
 
+import { testPath } from '../paths.ts';
 import { test, expect } from 'vitest';
 import { request } from 'node:https';
 import { once } from 'node:events';
@@ -117,7 +118,7 @@ test('unknown OAuth configuration refuses startup without disclosing the value',
   const argv =
     process.env.FASRITE_WINE === '1'
       ? ['wine', 'build/windows/fasrite.exe']
-      : ['build/fasrite'];
+      : [testPath('fasrite')];
   const level = 'unrecognized-private-setting';
   let reason = '';
   try {
@@ -130,4 +131,91 @@ test('unknown OAuth configuration refuses startup without disclosing the value',
   }
   expect(reason).toContain('Unknown OAuth level');
   expect(reason).not.toContain(level);
+});
+
+test('PFX credentials authenticate HTTPS and invalid passwords never start HTTP', async () => {
+  const root = await mkdtemp('build/pfx-');
+  const cert = root + '/cert.pem',
+    key = root + '/key.pem',
+    pfx = root + '/credentials.pfx';
+  const password = 'test-credential-123';
+  try {
+    execFileSync(
+      'openssl',
+      [
+        'req',
+        '-x509',
+        '-newkey',
+        'rsa:2048',
+        '-noenc',
+        '-keyout',
+        key,
+        '-out',
+        cert,
+        '-days',
+        '1',
+        '-subj',
+        '/CN=localhost',
+        '-addext',
+        'subjectAltName=IP:127.0.0.1',
+      ],
+      { stdio: 'ignore' }
+    );
+    execFileSync(
+      'openssl',
+      [
+        'pkcs12',
+        '-export',
+        '-in',
+        cert,
+        '-inkey',
+        key,
+        '-out',
+        pfx,
+        '-passout',
+        'env:TEST_PFX_PASS',
+      ],
+      { env: { ...process.env, TEST_PFX_PASS: password }, stdio: 'ignore' }
+    );
+    const otherKey = root + '/other-key.pem';
+    execFileSync('openssl', ['genrsa', '-out', otherKey, '2048'], {
+      stdio: 'ignore',
+    });
+    await expect(
+      startServer('--cert', cert, '--key', otherKey)
+    ).rejects.toThrow('Server startup failed');
+    await expect(
+      startServer('--cert', pfx, '--pwd', 'bad-password')
+    ).rejects.toThrow('Server startup failed');
+    const log = root + '/debug.log';
+    const s = await startServer(
+      '--cert',
+      pfx,
+      '--pwd',
+      password,
+      '--oauth',
+      'basic',
+      '--debug',
+      log
+    );
+    try {
+      const req = request({
+        hostname: '127.0.0.1',
+        port: s.port,
+        ca: await readFile(cert),
+        path: '/devstoreaccount1/private?sig=hidden-token',
+      });
+      req.end();
+      const [res] = await once(req, 'response');
+      res.resume();
+      expect(res.statusCode).toBe(403);
+    } finally {
+      await s.stop();
+    }
+    expect(await readFile(log, 'utf8')).not.toMatch(
+      /test-credential-123|bad-password|hidden-token|PRIVATE KEY/
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

@@ -116,6 +116,19 @@ struct append_delta {
     size_t extents{}; ///< Additional payload slices.
 };
 
+/// CRC64 value and implementation used for this call.
+struct crc64_result {
+    uint64_t value;
+    bool simd;
+};
+
+/// Compute a checksum while reporting the selected implementation.
+/// @param input New bytes.
+/// @param previous Finalized value for preceding chunks.
+/// @param disable_simd Mask detected acceleration for verification.
+/// @return Finalized checksum and actual execution path.
+crc64_result inspect_crc64(string_view input, uint64_t previous, bool disable_simd);
+
 /// Compute a reflected CRC64/NVME over a chunk.
 /// @param input New bytes.
 /// @param previous Finalized value for preceding chunks.
@@ -192,6 +205,7 @@ public:
     using registry=std::map<string,storage*,std::less<>>;
     bool skip_api_version_check=false; ///< Bypass the HTTP API version check.
     string owner; ///< Account owning the metadata and extents.
+    std::shared_ptr<uint64_t> remaining_bytes; ///< Payload capacity shared by all in-memory Blob and Queue stores.
     digest_pool* digests=nullptr; ///< Optional process-wide checksum workers.
     const registry* peers=nullptr; ///< Service-local accounts available for authorized copies.
     std::map<string, record, std::less<>> rows; ///< Ordered record index.
@@ -242,8 +256,9 @@ public:
     /// @param in Bounded HTTP input.
     /// @param allow_inline Consider embedding the entire body in the journal.
     /// @param consume Checksum callback before ownership transfer.
+    /// @param length Announced Content-Length, empty for a chunked stream.
     /// @return Completion of all payload writes.
-    promise<void> upload(record& row,body_reader& in,bool allow_inline,const observer& consume);
+    promise<void> upload(record& row,body_reader& in,bool allow_inline,const observer& consume,string_view length={});
     /// Stream the logical contents of a pinned record.
     /// @param row Stable copy of the record.
     /// @param out HTTP output stream.

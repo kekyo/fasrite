@@ -97,7 +97,7 @@ promise<account_flags> account_store::persisted(storage& reader) const {
     if (content.empty() && !std::filesystem::exists(path)) co_return values;
     auto doc=nlohmann::json::parse(content,nullptr,false);
     if (!doc.is_object() || !doc.contains("fasriteAccounts") || !doc.at("fasriteAccounts").is_object())
-        throw std::invalid_argument("Invalid account database");
+        throw std::invalid_argument("Incompatible account database. Choose a separate --location or --accountStorePath.");
     for (const auto& [name,flag]:doc.at("fasriteAccounts").items()) {
         const auto key=lower(trimmed(name));
         if (key.empty() || !flag.is_boolean()) throw std::invalid_argument("Invalid stored account");

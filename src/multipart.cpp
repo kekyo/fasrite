@@ -89,6 +89,9 @@ static std::vector<part> parse_parts(const http_request& outer,string_view text,
             for (auto& sub:inner) {
                 sub.request.encrypted=outer.encrypted;
                 sub.request.oauth=outer.oauth;
+                sub.request.peer=outer.peer;
+                sub.request.loose=outer.loose;
+                sub.request.path_style=outer.path_style;
             }
             return inner;
         }
@@ -103,6 +106,9 @@ static std::vector<part> parse_parts(const http_request& outer,string_view text,
         req.fields=batch_headers(fragment);
         req.encrypted=outer.encrypted;
         req.oauth=outer.oauth;
+        req.peer=outer.peer;
+        req.loose=outer.loose;
+        req.path_style=outer.path_style;
         if (req.get("host").empty()) req.fields.emplace_back("Host",outer.get("host"));
         if (fragment.ends_with("\r\n")) fragment.remove_suffix(2);
         item.body=fragment;

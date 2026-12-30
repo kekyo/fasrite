@@ -106,27 +106,6 @@ string http_date(time_t time) {
     return text;
 }
 
-static string decode_component(string_view text,bool filter) {
-    string result;
-    for (size_t i = 0; i < text.size(); ++i) {
-        unsigned char c = text[i];
-        if (c == '%') {
-            if (i + 2 >= text.size()) throw http_error{400, "InvalidUri"};
-            auto begin = text.data() + i + 1;
-            const auto parsed = std::from_chars(begin, begin + 2, c, 16);
-            if (parsed.ec != std::errc{} || parsed.ptr != begin + 2) throw http_error{400, "InvalidUri"};
-            i += 2;
-        }
-        if (c==0 || c=='\r' || c=='\n' || (!filter && (c<32 || c==127))) throw http_error{400, "InvalidUri"};
-        result += static_cast<char>(c);
-    }
-    return result;
-}
-
-string decode(string_view text) {
-    return decode_component(text,false);
-}
-
 string fields(const record& row) {
     string result;
     for (auto& [name,value] : row.fields) {
@@ -227,7 +206,7 @@ string request_account(const http_request& req) {
     auto host=lower(req.get("host"));
     auto dot=host.find('.');
     string name;
-    if (dot!=string::npos && (host.find(".blob.")!=string::npos || host.find(".queue.")!=string::npos ||
+    if (!req.path_style && dot!=string::npos && (host.find(".blob.")!=string::npos || host.find(".queue.")!=string::npos ||
         host.find(".table.")!=string::npos || host.substr(dot).starts_with(".localhost"))) name=host.substr(0,dot);
     else if (req.target.starts_with('/')) name=req.target.substr(1,req.target.find_first_of("/?",1)-1);
     if (name.ends_with("-secondary")) name.resize(name.size()-10);
@@ -255,8 +234,8 @@ context::context(const http_request& request,string_view service) : req(request)
     auto q = target.find('?');
     raw_path = target.substr(0,q);
     auto host = lower(req.get("host"));
-    secondary=host.starts_with(string(account)+"-secondary.");
-    if (secondary || host.starts_with(string(account) + ".")) path = decode(string_view(raw_path).substr(1));
+    secondary=!req.path_style && host.starts_with(string(account)+"-secondary.");
+    if (!req.path_style && (secondary || host.starts_with(string(account) + "."))) path = decode(string_view(raw_path).substr(1));
     else {
         auto prefix = "/" + string(account);
         if (raw_path==prefix+"-secondary" || raw_path.starts_with(prefix+"-secondary/")) {
@@ -278,7 +257,7 @@ context::context(const http_request& request,string_view service) : req(request)
             string value(eq == string::npos ? "" : part.substr(eq+1));
             std::replace(value.begin(), value.end(), '+', ' ');
             if (query.contains(name) && name=="sig") duplicate_signature=true;
-            query[name] = decode_component(value,service=="table" && name=="$filter");
+            query[name] = decode(value,service=="table" && name=="$filter");
             if (end == string::npos) break;
             target.remove_prefix(end+1);
         }
@@ -324,11 +303,11 @@ static time_t sas_date(const string& date) {
     return timegm(&tm);
 }
 
-static bool permitted_ip(string_view spec) {
+static bool permitted_ip(string_view spec,string_view peer) {
     auto parse=[](string_view address) {
         uint32_t ip=0;
         for (int i=0;i<4;++i) {
-            unsigned part;
+            unsigned part{};
             auto end=address.data()+address.size();
             auto [ptr,ec]=std::from_chars(address.data(),end,part);
             if (ec!=std::errc{} || part>255 || (i==3?ptr!=end:ptr==end || *ptr!='.'))
@@ -339,8 +318,9 @@ static bool permitted_ip(string_view spec) {
         return ip;
     };
     auto sep=spec.find('-');
-    if (sep==string_view::npos) return spec=="127.0.0.1";
-    return parse(spec.substr(0,sep))<=0x7f000001 && parse(spec.substr(sep+1))>=0x7f000001;
+    if (sep==string_view::npos) return spec==peer;
+    const auto ip=parse(peer);
+    return parse(spec.substr(0,sep))<=ip && parse(spec.substr(sep+1))>=ip;
 }
 
 bool basic_oauth(string_view level) {
@@ -445,7 +425,7 @@ static void check_sas(const context& ctx,string_view service,const storage& stor
     const auto now=std::time(nullptr);
     if (permissions.empty() || end.empty() || now>=sas_date(end) || (!start.empty() && now<sas_date(start)))
         throw http_error{403,"AuthenticationFailed"};
-    if (q.contains("sip") && !permitted_ip(query("sip"))) throw http_error{403,"AuthorizationSourceIPMismatch"};
+    if (q.contains("sip") && !permitted_ip(query("sip"),ctx.req.peer)) throw http_error{403,"AuthorizationSourceIPMismatch"};
     if (q.contains("spr") && query("spr")!="https,http" && !(ctx.req.encrypted && query("spr")=="https"))
         throw http_error{403,"AuthorizationProtocolMismatch"};
     const auto& method=ctx.req.method;
@@ -649,6 +629,15 @@ handler azure_service(storage& store,std::function<promise<void>(const context&,
         std::optional<error_response> internal;
         try {
             auto& ctx=parsed.emplace(req,service);
+            if (service=="blob" && !req.loose) {
+                for (const auto& field:req.fields) {
+                    if (field.first.size()<19) continue;
+                    auto name=lower(field.first);
+                    if (name=="x-ms-range-get-content-crc64" || name=="x-ms-encryption-key" ||
+                        name=="x-ms-encryption-key-sha256" || name=="x-ms-encryption-algorithm")
+                        throw http_error{500,"FeatureNotSupported"};
+                }
+            }
             auto version=req.get("x-ms-version");
             if (!store.skip_api_version_check && !version.empty() && (version.size()!=10 || version[4]!='-' || version[7]!='-' ||
                 version.find_first_not_of("0123456789-")!=string_view::npos)) throw http_error{400,"InvalidHeaderValue"};
@@ -684,6 +673,10 @@ handler azure_service(storage& store,std::function<promise<void>(const context&,
             co_await out.reply(failure.status,table_error(failure,ctx.id),ctx.common+"Content-Type: application/json;odata=minimalmetadata;charset=utf-8\r\nx-ms-error-code: "+failure.code+"\r\n");
             co_return;
         }
+        // Drain an upload that is already in flight. Closing a socket with
+        // unread bytes can turn the quota response into a TCP reset.
+        if (failure.code=="MemoryExtentStoreAtSizeLimit" && req.get("expect").empty())
+            while (!(co_await in.next()).empty()) {}
         auto message=failure.code;
         if (failure.code=="CannotVerifyCopySource" && failure.status==403)
             message="This request is not authorized to perform this operation using this permission.";

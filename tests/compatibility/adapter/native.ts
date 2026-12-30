@@ -4,13 +4,14 @@
 // https://github.com/kekyo/fasrite/
 //
 
+import { testPath } from '../../paths.ts';
 import { Readable } from 'node:stream';
 import { subscribe } from 'node:diagnostics_channel';
 import type { ClientRequest } from 'node:http';
 import { mkdirSync, symlinkSync } from 'node:fs';
 import { once } from 'node:events';
-import { dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+import { readFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -409,12 +410,9 @@ if (
 const nativeSuite = process.env.FASRITE_NATIVE_SUITE;
 if (nativeSuite === 'linuxbinary' || nativeSuite === 'exe') {
   const windows = nativeSuite === 'exe';
-  const binary = fileURLToPath(
-    new URL(
-      windows ? '../../../build/windows/fasrite.exe' : '../../../build/fasrite',
-      import.meta.url
-    )
-  );
+  const binary = windows
+    ? testPath('windows/fasrite.exe')
+    : testPath('fasrite');
   const alias = windows ? '.\\release\\azurite.exe' : './release/azuritelinux';
   mkdirSync('release', { recursive: true });
   symlinkSync(binary, alias);
@@ -433,6 +431,8 @@ if (nativeSuite === 'linuxbinary' || nativeSuite === 'exe') {
     const flags = args.flatMap((arg) => arg.split(' '));
     if (process.env.FASRITE_MODE === 'file')
       flags.push('--location', 'workspace');
+    else flags.push('--inMemoryPersistence');
+    flags.push('--silent');
     const child = spawn(
       windows ? 'wine' : binary,
       windows ? [binary, ...flags] : flags,
@@ -526,30 +526,36 @@ if (nativeSuite === 'blob/BlobServer' || nativeSuite === 'blob/accessLog') {
       return {
         start: async () => {
           await accountStore?.init();
-          const child = spawn(
-            fileURLToPath(new URL('../../../build/fasrite', import.meta.url)),
-            [
-              '--port',
-              '0',
-              ...(config.accessLogWriteStream ? ['--accessLog'] : ['--debug']),
-              '--location',
-              dirname(config.metadataDBPath),
-              ...(accountStore
-                ? ['--accountStorePath', accountStore.lokiDBPath]
-                : []),
-            ]
+          const debug = join(
+            dirname(config.metadataDBPath),
+            'fasrite-debug.log'
           );
+          const child = spawn(testPath('fasrite'), [
+            '--port',
+            '0',
+            ...(config.accessLogWriteStream
+              ? ['--accessLog']
+              : ['--silent', '--debug', debug]),
+            '--location',
+            dirname(config.metadataDBPath),
+            ...(accountStore
+              ? ['--accountStorePath', accountStore.lokiDBPath]
+              : []),
+          ]);
           const closed = once(child, 'close');
           const logs = createInterface({ input: child.stderr });
           logs.on('line', (line) => {
             if (config.accessLogWriteStream) {
               config.accessLogWriteStream.write(line + '\n');
               calls.push('accessLog');
-            } else logger.info(line);
+            } else process.stderr.write(line + '\n');
           });
           stop = async () => {
             child.kill();
             await closed;
+            if (!config.accessLogWriteStream)
+              for (const line of (await readFile(debug, 'utf8')).split('\n'))
+                if (line) logger.info(line);
           };
           const lines = createInterface({ input: child.stdout });
           const [line] = await Promise.race([once(lines, 'line'), closed]);

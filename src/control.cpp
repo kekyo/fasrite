@@ -23,7 +23,7 @@ void set_acl(record& row,const string& body,string_view allowed) {
         for (auto field=node->children;field;field=field->next) {
             if (!xmlStrEqual(field->name,BAD_CAST key)) continue;
             std::unique_ptr<xmlChar,xmlFreeFunc> value(xmlNodeGetContent(field),xmlFree);
-            if (value) return reinterpret_cast<char*>(value.get());
+            if (value) return string(reinterpret_cast<const char*>(value.get()));
         }
         return {};
     };

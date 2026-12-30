@@ -4,6 +4,7 @@
 // https://github.com/kekyo/fasrite/
 //
 
+import { testPath, traceChild } from '../paths.ts';
 import { test, expect } from 'vitest';
 import {
   mkdtemp,
@@ -25,10 +26,15 @@ for (const point of ['switch', 'snapshot-ready', 'published', 'retired'])
     async () => {
       const root = await mkdtemp('build/cut-');
       const args = ['--service', 'table', '--location', root];
-      const child = spawn('build/fasrite-test', [...args, '--port', '0'], {
-        env: { ...process.env, FASRITE_CUT_AT: point },
-        stdio: ['ignore', 'pipe', 'inherit'],
-      });
+      const child = spawn(
+        testPath('fasrite-test'),
+        [...args, '--silent', '--port', '0'],
+        {
+          env: { ...process.env, FASRITE_CUT_AT: point },
+          stdio: ['ignore', 'pipe', 'inherit'],
+        }
+      );
+      traceChild(child);
       const exited = once(child, 'exit');
       const deadline = setTimeout(() => child.kill(), 8000);
       const lines = createInterface({ input: child.stdout });
@@ -80,14 +86,19 @@ test.skipIf(process.env.FASRITE_WINE === '1')(
   async () => {
     const root = await mkdtemp('build/view-');
     const args = ['--service', 'table', '--location', root];
-    const child = spawn('build/fasrite-test', [...args, '--port', '0'], {
-      env: {
-        ...process.env,
-        FASRITE_CUT_AT: 'test-threshold',
-        FASRITE_TRACE_STREAM: 'slice',
-      },
-      stdio: ['pipe', 'pipe', 'inherit'],
-    });
+    const child = spawn(
+      testPath('fasrite-test'),
+      [...args, '--silent', '--port', '0'],
+      {
+        env: {
+          ...process.env,
+          FASRITE_CUT_AT: 'test-threshold',
+          FASRITE_TRACE_STREAM: 'slice',
+        },
+        stdio: ['pipe', 'pipe', 'inherit'],
+      }
+    );
+    traceChild(child);
     const exited = once(child, 'exit');
     const deadline = setTimeout(() => child.kill(), 8000);
     const iterator = createInterface({ input: child.stdout })[
@@ -170,10 +181,15 @@ for (const point of [
     async () => {
       const root = await mkdtemp('build/generation-');
       const args = ['--service', 'table', '--location', root];
-      const child = spawn('build/fasrite-test', [...args, '--port', '0'], {
-        env: { ...process.env, FASRITE_CUT_AT: point },
-        stdio: ['ignore', 'pipe', 'inherit'],
-      });
+      const child = spawn(
+        testPath('fasrite-test'),
+        [...args, '--silent', '--port', '0'],
+        {
+          env: { ...process.env, FASRITE_CUT_AT: point },
+          stdio: ['ignore', 'pipe', 'inherit'],
+        }
+      );
+      traceChild(child);
       const exited = once(child, 'exit');
       const stop = setTimeout(() => child.kill(), 8000);
       try {

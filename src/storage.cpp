@@ -6,9 +6,13 @@
 
 #include "storage.h"
 #include "tags.h"
+#ifdef FASRITE_MEMCHECK
+#include <valgrind/memcheck.h>
+#endif
 #include "metrics.h"
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <filesystem>
 #if defined(FASRITE_TEST) && !defined(_WIN32)
 #include <iostream>
@@ -215,7 +219,7 @@ static void encode_update(string& payload,const string& key,record& row,const re
 }
 
 // A complemented length distinguishes an interrupted tail from a corrupt header.
-static string frame(uint64_t seq, string payload) {
+static string frame(uint64_t seq, string_view payload) {
     string result;
     number(result,payload.size());
     number(result,~uint64_t(payload.size()));
@@ -397,6 +401,10 @@ static promise<string> load(io_engine& io, string path,size_t limit=SIZE_MAX) {
         for (;;) {
             auto n = co_await fs::read(io, fd, std::as_writable_bytes(std::span(buffer)));
             if (!n) break;
+#ifdef FASRITE_MEMCHECK
+            // The kernel writes directly through io_uring, outside Memcheck.
+            VALGRIND_MAKE_MEM_DEFINED_IF_ADDRESSABLE(buffer.data(),n);
+#endif
             if (n>limit-content.size()) throw std::runtime_error("File exceeds configured size limit");
             content.append(buffer.data(),n);
         }
@@ -441,6 +449,8 @@ promise<string> storage::read_config(string path) {
 #endif
 }
 
+// Own the path components in the coroutine frame across suspended recovery.
+// cppcheck-suppress passedByValue
 promise<void> storage::restore(string root, string service) {
     if (root.empty()) co_return;
     directory = root + "/" + service + "/";
@@ -536,6 +546,7 @@ promise<void> storage::restore_deltas() {
         replay(bytes,true,true);
     }
     if (sequence!=last) throw std::runtime_error("Incomplete checkpoint chain");
+    co_return;
 }
 
 promise<void> storage::publish(const string& name) {
@@ -810,12 +821,48 @@ static size_t transferred(cardio::io_uring_completion event) {
 }
 #endif
 
+// A shared page may outlive its row through snapshots, copies and active reads.
+// Charge logical payload bytes on the I/O dispatcher until its last slice dies.
+struct memory_payload {
+    std::shared_ptr<const string> page;
+    std::shared_ptr<uint64_t> remaining;
+    uint64_t charged=0;
+
+    void reserve(size_t size) {
+        if (!remaining) return;
+        if (size>*remaining) throw http_error{409,"MemoryExtentStoreAtSizeLimit"};
+        *remaining-=size;
+        charged+=size;
+    }
+    void release(size_t size) {
+        if (!charged) return;
+        const auto count=std::min<uint64_t>(size,charged);
+        *remaining+=count;
+        charged-=count;
+    }
+    ~memory_payload() {
+        if (remaining) *remaining+=charged;
+    }
+};
+
+static std::shared_ptr<const string> retain_payload(std::shared_ptr<memory_payload>& owner,
+        const std::shared_ptr<uint64_t>& remaining,std::shared_ptr<const string> page,size_t bytes) {
+    if (!remaining) return page;
+    owner=std::make_shared<memory_payload>();
+    owner->page=std::move(page);
+    owner->remaining=remaining;
+    owner->reserve(bytes);
+    return {owner,owner->page.get()};
+}
+
 promise<void> storage::append(record& row, string_view bytes,const bool* cancel) {
     if (bytes.empty()) co_return;
     row.size += bytes.size();
     if (directory.empty()) {
         metrics::timer elapsed(metrics::copy);
-        row.chunks.push_back({std::make_shared<string>(bytes),0,bytes.size()});
+        std::shared_ptr<memory_payload> owner;
+        auto payload=retain_payload(owner,remaining_bytes,std::make_shared<string>(bytes),bytes.size());
+        row.chunks.push_back({std::move(payload),0,bytes.size()});
         if (metrics::enabled) ++metrics::allocations.calls;
         elapsed.finish(bytes.size());
         co_return;
@@ -907,7 +954,7 @@ bool storage::embed(record& row,string& bytes) const {
     return true;
 }
 
-promise<void> storage::upload(record& row,body_reader& in,bool allow_inline,const observer& consume) {
+promise<void> storage::upload(record& row,body_reader& in,bool allow_inline,const observer& consume,string_view length) {
     string_view first;
     if (allow_inline && !directory.empty()) {
         string prefix;
@@ -925,17 +972,34 @@ promise<void> storage::upload(record& row,body_reader& in,bool allow_inline,cons
         if (!prefix.empty()) co_await append(row,prefix);
     }
     if (directory.empty() || buffers==1) {
+        // A known-size write must not strand capacity in two half-finished
+        // uploads. Transfer its reservation to each retained page as it arrives.
+        memory_payload reservation{nullptr,remaining_bytes};
+        if (remaining_bytes && !length.empty()) {
+            uint64_t size{};
+            auto end=length.data()+length.size();
+            auto parsed=std::from_chars(length.data(),end,size);
+            if (parsed.ec!=std::errc{} || parsed.ptr!=end) throw http_error{400,"InvalidHeaderValue"};
+            reservation.reserve(size);
+        }
+        std::shared_ptr<memory_payload> retained;
         for (;;) {
             auto part=std::exchange(first,{});
             if (part.empty()) part=co_await in.next();
             if (part.empty()) co_return;
             if (auto pending=consume(part)) co_await *pending;
+            reservation.release(part.size());
             if (directory.empty() && in.retain) {
                 if (auto page=in.retain()) {
                     const auto offset=static_cast<size_t>(part.data()-page->data());
                     if (!row.chunks.empty() && row.chunks.back().memory==page &&
-                        row.chunks.back().offset+row.chunks.back().size==offset) row.chunks.extend(part.size());
-                    else row.chunks.push_back({std::move(page),offset,part.size()});
+                        row.chunks.back().offset+row.chunks.back().size==offset) {
+                        if (retained) retained->reserve(part.size());
+                        row.chunks.extend(part.size());
+                    } else {
+                        auto owned=retain_payload(retained,remaining_bytes,std::move(page),part.size());
+                        row.chunks.push_back({std::move(owned),offset,part.size()});
+                    }
                     row.size+=part.size();
                     continue;
                 }
@@ -980,6 +1044,7 @@ promise<void> storage::upload(record& row,body_reader& in,bool allow_inline,cons
         co_await drain_slots(slots);
         std::rethrow_exception(failure);
     }
+    co_return;
 }
 
 promise<void> storage::read_at(std::span<char> dest,uint64_t offset,const bool& cancel,
@@ -993,12 +1058,16 @@ promise<void> storage::read_at(std::span<char> dest,uint64_t offset,const bool& 
         auto n=co_await io.submit<size_t>([this,dest,offset](io_uring_sqe* sqe) {
             io_uring_prep_read(sqe,data,dest.data(),dest.size(),offset);
         },transferred);
+#ifdef FASRITE_MEMCHECK
+        VALGRIND_MAKE_MEM_DEFINED_IF_ADDRESSABLE(dest.data(),n);
+#endif
 #endif
         elapsed.finish(n);
         offset+=n;
         dest=dest.subspan(n);
     }
     if (trace) trace->parts[part].ready=trace->now();
+    co_return;
 }
 
 #if defined(FASRITE_TEST) && !defined(_WIN32)
@@ -1010,6 +1079,7 @@ static promise<void> stream_event(io_engine& io,string_view event) {
         std::array<std::byte,1> ack{};
         if (!(co_await fs::read(io,STDIN_FILENO,ack))) throw std::runtime_error("Observer exited");
     }
+    co_return;
 }
 #endif
 
@@ -1105,6 +1175,7 @@ promise<void> storage::send(const record& row,response_writer& out) {
 #endif
     if (failure) std::rethrow_exception(failure);
     if (trace.count) trace.publish();
+    co_return;
 }
 
 // Pack the inline bytes in one write. Larger intervening appends stay in
@@ -1190,6 +1261,8 @@ promise<void> storage::transact(std::function<void(changes&)> prepare,const appe
     if (failed) throw std::runtime_error("Storage needs recovery");
     transaction tx{std::move(prepare),delta};
     auto completion=tx.done.get_promise();
+    // drain() removes the entry before completing the suspended coroutine.
+    // cppcheck-suppress danglingLifetime
     waiting.push_back(&tx);
     if (!running) {
         running=true;
@@ -1286,7 +1359,7 @@ promise<void> storage::drain() {
                             if (part.pin && part.pin->dirty) dirty.push_back(part.pin.get());
                         }
                     }
-                    log+=frame(++sequence,std::move(payload));
+                    log+=frame(++sequence,payload);
                 }
                 updates.push_back(std::move(batch));
                 if (limit>1) exchange_rows(*this,updates.back());

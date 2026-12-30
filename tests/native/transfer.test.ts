@@ -4,6 +4,7 @@
 // https://github.com/kekyo/fasrite/
 //
 
+import { testPath, traceChild } from '../paths.ts';
 import { test, expect } from 'vitest';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -61,13 +62,14 @@ for (const phase of ['before', 'during'])
     async () => {
       const root = await mkdtemp('build/disconnect-');
       const child = spawn(
-        'build/fasrite-test',
-        ['--location', root, '--buffers', '8', '--port', '0'],
+        testPath('fasrite-test'),
+        ['--location', root, '--buffers', '8', '--silent', '--port', '0'],
         {
           env: { ...process.env, FASRITE_TRACE_STREAM: phase },
           stdio: ['pipe', 'pipe', 'inherit'],
         }
       );
+      traceChild(child);
       const exited = once(child, 'exit');
       const lines = createInterface({ input: child.stdout })[
         Symbol.asyncIterator

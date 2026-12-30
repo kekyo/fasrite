@@ -5,6 +5,7 @@
 //
 
 import assert from 'node:assert/strict';
+import { checkArguments, checkListeners } from '../../cli.ts';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -19,6 +20,9 @@ if (process.platform !== 'win32') throw Error('Requires native Windows');
 const binary = resolve('build/windows/fasrite.exe');
 process.env.FASRITE_BINARY = binary;
 process.env.NO_PROXY = '*';
+await checkArguments();
+await checkListeners();
+console.log('CLI arguments passed');
 const sandbox = await mkdtemp(resolve('build', 'iocp-'));
 
 // This is an independent run on Windows. Its results must never be counted
@@ -93,7 +97,13 @@ const testServer = async (name: string, fault?: string, cut?: string) => {
 };
 
 const resetDuringUpload = async () => {
-  const child = spawn(binary, ['--echo', '--port', '0']);
+  const child = spawn(binary, [
+    '--echo',
+    '--port',
+    '0',
+    '--inMemoryPersistence',
+    '--silent',
+  ]);
   const closed = once(child, 'close');
   let errors = '';
   child.stderr.on('data', (data) => {

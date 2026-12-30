@@ -83,11 +83,16 @@ static uint64_t update_blocks(string_view input,uint64_t crc) {
 }
 #endif
 
-uint64_t crc64(string_view input,uint64_t previous) {
+crc64_result inspect_crc64(string_view input,uint64_t previous,[[maybe_unused]] bool disable_simd) {
 #if defined(__x86_64__) && defined(__GNUC__)
-    if (input.size()>=256 && __builtin_cpu_supports("pclmul"))
-        return ~update_blocks(input,~previous);
+    static const bool supported=__builtin_cpu_supports("sse2") && __builtin_cpu_supports("pclmul");
+    if (supported && !disable_simd && input.size()>=256)
+        return {~update_blocks(input,~previous),true};
 #endif
-    return ~update_table(input,~previous);
+    return {~update_table(input,~previous),false};
+}
+
+uint64_t crc64(string_view input,uint64_t previous) {
+    return inspect_crc64(input,previous,false).value;
 }
 } // namespace fasrite

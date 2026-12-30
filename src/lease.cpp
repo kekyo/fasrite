@@ -15,7 +15,7 @@ static int64_t now_ms() {
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 static int64_t seconds(string_view input) {
-    int64_t value;
+    int64_t value{};
     auto end=input.data()+input.size();
     auto result=std::from_chars(input.data(),end,value);
     if (result.ptr!=end || result.ec!=std::errc{}) throw http_error{400,"InvalidHeaderValue"};

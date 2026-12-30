@@ -5,9 +5,13 @@
  */
 
 #include "http.h"
+#ifdef FASRITE_MEMCHECK
+#include <valgrind/memcheck.h>
+#endif
 #include "metrics.h"
 #include <llhttp.h>
 #include <openssl/ssl.h>
+#include <openssl/pkcs12.h>
 #include <openssl/err.h>
 #ifndef _WIN32
 #include <arpa/inet.h>
@@ -16,6 +20,7 @@
 #endif
 #include <array>
 #include <chrono>
+#include <charconv>
 #include <iostream>
 #include <ctime>
 #include <memory>
@@ -26,6 +31,57 @@ namespace fasrite {
 string lower(string_view value) {
     string result(value);
     for (auto& c : result) if ('A' <= c && c <= 'Z') c += 'a' - 'A';
+    return result;
+}
+
+string decode(string_view text,bool filter) {
+    string result;
+    for (size_t i = 0; i < text.size(); ++i) {
+        unsigned char c = text[i];
+        if (c == '%') {
+            if (i + 2 >= text.size()) throw http_error{400, "InvalidUri"};
+            auto begin = text.data() + i + 1;
+            const auto parsed = std::from_chars(begin, begin + 2, c, 16);
+            if (parsed.ec != std::errc{} || parsed.ptr != begin + 2) throw http_error{400, "InvalidUri"};
+            i += 2;
+        }
+        if (c==0 || c=='\r' || c=='\n' || (!filter && (c<32 || c==127))) throw http_error{400, "InvalidUri"};
+        result += static_cast<char>(c);
+    }
+    return result;
+}
+
+static string log_target(string_view request) {
+    string result;
+    const auto append=[&](string_view text) {
+        for (auto c:text) {
+            if (c=='"' || c=='\\') result+='\\';
+            result+=c;
+        }
+    };
+    auto boundary=request.find('?');
+    append(request.substr(0,boundary));
+    while (boundary!=request.npos) {
+        result+=request[boundary];
+        request.remove_prefix(boundary+1);
+        boundary=request.find('&');
+        const auto field=request.substr(0,boundary);
+        const auto equal=field.find('=');
+        // Do not put a SAS signature in the access log.
+        if (equal!=field.npos) {
+            try {
+                if (lower(decode(field.substr(0,equal)))=="sig") {
+                    result+="sig=[redacted]";
+                    continue;
+                }
+            } catch (const http_error&) {
+                // A malformed key must not prevent logging an error response.
+                result+="[invalid]=[redacted]";
+                continue;
+            }
+        }
+        append(field);
+    }
     return result;
 }
 
@@ -46,6 +102,7 @@ promise<void> response_writer::reply(int status, string_view body, string_view f
     }
     co_await begin(status, body.size(), fields);
     if (!body.empty()) co_await write(body);
+    co_return;
 }
 
 static const char* reason(int status) {
@@ -111,13 +168,14 @@ struct activity {
     socket_id fd;
     std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
     bool idle = false;
+    unsigned keep_seconds=5;
     uint64_t id=0;
 };
 
-// Keep an extra second beyond the advertised five while a client may still
+// Keep an extra second beyond the advertised timeout while a client may still
 // be assigning a reused connection. An active transfer has its own deadline.
-static constexpr int64_t remaining_ms(bool idle,int64_t elapsed) {
-    return (idle ? 6000 : 60000)-elapsed;
+static constexpr int64_t remaining_ms(bool idle,int64_t elapsed,int64_t seconds=5) {
+    return (idle ? (seconds+1)*1000 : 60000)-elapsed;
 }
 static_assert(remaining_ms(true,4999)>0 && remaining_ms(true,5000)>0 &&
     remaining_ms(true,5999)>0 && remaining_ms(true,6000)==0 &&
@@ -125,15 +183,16 @@ static_assert(remaining_ms(true,4999)>0 && remaining_ms(true,5000)>0 &&
 
 // Shutdown wakes the outstanding recv/send. The coroutine still owns its buffer
 // and descriptor until the kernel completion arrives, even on timeout.
-static promise<void> watch(std::weak_ptr<activity> weak) {
-    uint64_t delay = 5000;
+static promise<void> watch(std::weak_ptr<activity> weak,unsigned seconds) {
+    const auto interval=std::min<int64_t>(6000,(int64_t(seconds)+1)*1000);
+    uint64_t delay=std::min<int64_t>(5000,interval);
     for (;;) {
         co_await cardio::promises::delay(delay);
         auto active = weak.lock();
         if (!active) co_return;
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - active->last).count();
-        const auto remaining=remaining_ms(active->idle,elapsed);
+        const auto remaining=remaining_ms(active->idle,elapsed,seconds);
         if (remaining<=0) {
             if (metrics::enabled && active->idle) metrics::idle(active->id,elapsed);
 #ifdef _WIN32
@@ -143,7 +202,7 @@ static promise<void> watch(std::weak_ptr<activity> weak) {
 #endif
             co_return;
         }
-        delay = std::min<int64_t>(6000,remaining);
+        delay = std::min(interval,remaining);
     }
 }
 
@@ -168,7 +227,9 @@ class connection {
     socket_handle socket;
     std::unique_ptr<SSL,decltype(&SSL_free)> tls{nullptr,SSL_free};
     bool oauth;
-    bool logging=false;
+    bool logging=false,loose=false,path_style=false;
+    std::ostream* debug=nullptr;
+    string peer;
     bool sampling=false;
     std::shared_ptr<activity> active;
     static constexpr size_t header_limit=65536;
@@ -298,6 +359,10 @@ class connection {
         const int n = co_await io.submit<int>([this,bytes](io_uring_sqe* sqe) {
             io_uring_prep_recv(sqe, socket.fd, bytes.data(), bytes.size(), 0);
         }, completed);
+#ifdef FASRITE_MEMCHECK
+        // Only the bytes actually received by the kernel have been initialized.
+        VALGRIND_MAKE_MEM_DEFINED_IF_ADDRESSABLE(bytes.data(),n);
+#endif
 #endif
         if (!n) throw std::system_error(ECONNRESET, std::generic_category());
         // Idle time between keep-alive requests is not a transfer stall.
@@ -352,6 +417,7 @@ class connection {
             }
         }
         if (!sampling) batch.finish(total);
+        co_return;
     }
 #endif
 
@@ -399,6 +465,7 @@ class connection {
                 throw std::runtime_error("TLS input failed");
         } else if (error!=SSL_ERROR_NONE && error!=SSL_ERROR_WANT_WRITE)
             throw std::system_error(ECONNRESET,std::generic_category());
+        co_return;
     }
 
     promise<void> receive() {
@@ -495,25 +562,16 @@ class connection {
 #endif
         char stamp[48];
         std::strftime(stamp,sizeof(stamp),"%d/%b/%Y:%H:%M:%S +0000",&time);
-        string target;
-        string_view rest=req.target;
-        while (!rest.empty()) {
-            // Do not put a SAS signature in the access log.
-            if ((rest.front()=='?' || rest.front()=='&') && lower(rest.substr(1,4))=="sig=") {
-                target+=rest.front();
-                target+="sig=[redacted]";
-                rest.remove_prefix(5);
-                auto end=rest.find('&');
-                if (end==rest.npos) break;
-                rest.remove_prefix(end);
-                continue;
-            }
-            if (rest.front()=='"' || rest.front()=='\\') target+='\\';
-            target+=rest.front();
-            rest.remove_prefix(1);
+        const auto target=log_target(req.target);
+        auto write=[&](std::ostream& out) {
+            out<<peer<<" - - ["<<stamp<<"] \""<<req.method<<' '<<target<<" HTTP/"
+               <<unsigned(parser.http_major)<<'.'<<unsigned(parser.http_minor)<<"\" "<<status<<' '<<bytes<<std::endl;
+        };
+        if (logging) write(std::clog);
+        if (debug && *debug) {
+            write(*debug);
+            if (!*debug) std::cerr<<"Cannot write --debug file\n";
         }
-        std::clog<<"127.0.0.1 - - ["<<stamp<<"] \""<<req.method<<' '<<target<<" HTTP/"
-            <<unsigned(parser.http_major)<<'.'<<unsigned(parser.http_minor)<<"\" "<<status<<' '<<bytes<<std::endl;
     }
 
     string header(int status, uint64_t size, string_view fields) {
@@ -523,13 +581,13 @@ class connection {
 #ifdef _WIN32
         if (waiting_clients) keep=false;
 #endif
-        if (logging) log_request(status,omit_body?0:size);
+        if (logging || debug) log_request(status,omit_body?0:size);
         keep = keep && done;
         string head = "HTTP/1.1 " + std::to_string(status) + " " + reason(status) + "\r\n";
         if (status != 204 && status != 304) head += "Content-Length: " + std::to_string(size) + "\r\n";
         head += fields;
         if (metrics::enabled) head+="X-Fasrite-Connection: "+std::to_string(active->id)+"\r\n";
-        head += keep ? "Connection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\n" : "Connection: close\r\n\r\n";
+        head += keep ? "Connection: keep-alive\r\nKeep-Alive: timeout="+std::to_string(active->keep_seconds)+"\r\n\r\n" : "Connection: close\r\n\r\n";
         return head;
     }
 
@@ -554,6 +612,9 @@ class connection {
             req = {};
             req.encrypted=bool(tls);
             req.oauth=oauth;
+            req.peer=peer;
+            req.loose=loose;
+            req.path_style=path_style;
             headers_done = done = keep = started = expect = false;
             size_t bytes = 0;
             while (!headers_done) {
@@ -567,6 +628,10 @@ class connection {
                 if (lower(field) != "100-continue") throw http_error{417, "UnsupportedExpectation"};
                 expect = true;
             }
+            // Complete empty requests before authentication. An early error
+            // response can then safely reuse the connection.
+            if (auto length=req.get("content-length"); !expect &&
+                (length.empty() || length=="0") && req.get("transfer-encoding").empty()) parse();
             body_reader in{[this] { return read_body(); },
                 [this](string& target) { return take(target); },[this] { return retain(); }};
             response_writer out{
@@ -618,14 +683,24 @@ class connection {
     }
 
 public:
-    static promise<void> serve(io_engine& io, socket_id fd, handler handle, SSL_CTX* context, bool basic,bool logging
+    static promise<void> serve(io_engine& io, socket_id fd, handler handle, SSL_CTX* context,const listener_options& options
 #ifdef _WIN32
         , [[maybe_unused]] cardio::primitives::lock_handle slot
 #endif
     ) {
-        connection client(io, fd,context,basic);
-        client.logging=logging;
-        cardio::fire_and_forget(watch(client.active));
+        connection client(io,fd,context,options.oauth);
+        sockaddr_in address{};
+        socklen_t length=sizeof(address);
+        char peer[INET_ADDRSTRLEN]{};
+        if (getpeername(fd,reinterpret_cast<sockaddr*>(&address),&length)!=0 ||
+            !inet_ntop(AF_INET,&address.sin_addr,peer,sizeof(peer))) co_return;
+        client.peer=peer;
+        client.logging=options.access_log;
+        client.debug=options.debug;
+        client.loose=options.loose;
+        client.path_style=options.path_style;
+        client.active->keep_seconds=options.keep_seconds;
+        cardio::fire_and_forget(watch(client.active,options.keep_seconds));
         int status = 0;
         try {
             co_await client.run(handle);
@@ -659,18 +734,51 @@ public:
                 // The peer may have closed while the error was being sent.
             }
         }
+        co_return;
     }
 };
+
+#ifdef FASRITE_DIAGNOSTICS
+// The test parent closes its pipe after the last request. Wake accept without
+// tearing down the dispatcher, so every outstanding operation can finish.
+static promise<void> finish_listener(io_engine& io, socket_id fd) {
+    char byte;
+    co_await io.submit<int>([&](io_uring_sqe* sqe) {
+        io_uring_prep_read(sqe, STDIN_FILENO, &byte, 1, -1);
+    }, completed);
+    checked(::shutdown(fd, SHUT_RDWR));
+    co_return;
+}
+#endif
+
+static bool credentials(SSL_CTX* context,const listener_options& options) {
+    if (options.password.empty())
+        return SSL_CTX_use_certificate_chain_file(context,options.cert.c_str())==1 &&
+            SSL_CTX_use_PrivateKey_file(context,options.key.c_str(),SSL_FILETYPE_PEM)==1;
+
+    std::unique_ptr<BIO,decltype(&BIO_free)> file(BIO_new_file(options.cert.c_str(),"rb"),BIO_free);
+    if (!file) return false;
+    std::unique_ptr<PKCS12,decltype(&PKCS12_free)> bundle(d2i_PKCS12_bio(file.get(),nullptr),PKCS12_free);
+    if (!bundle) return false;
+    EVP_PKEY* key=nullptr;
+    X509* cert=nullptr;
+    STACK_OF(X509)* chain=nullptr;
+    const int parsed=PKCS12_parse(bundle.get(),options.password.c_str(),&key,&cert,&chain);
+    const bool loaded=parsed==1 && key && cert && SSL_CTX_use_cert_and_key(context,cert,key,chain,1)==1;
+    EVP_PKEY_free(key);
+    X509_free(cert);
+    sk_X509_pop_free(chain,X509_free);
+    return loaded;
+}
 
 promise<void> listen_http(io_engine& io, uint16_t port, handler handle, listener_options options) {
     std::unique_ptr<SSL_CTX,decltype(&SSL_CTX_free)> context(nullptr,SSL_CTX_free);
     if (!options.cert.empty()) {
         context.reset(SSL_CTX_new(TLS_server_method()));
         if (!context || !SSL_CTX_set_min_proto_version(context.get(),TLS1_2_VERSION) ||
-            SSL_CTX_use_certificate_chain_file(context.get(),options.cert.c_str())!=1 ||
-            SSL_CTX_use_PrivateKey_file(context.get(),options.key.c_str(),SSL_FILETYPE_PEM)!=1 ||
+            !credentials(context.get(),options) ||
             SSL_CTX_check_private_key(context.get())!=1)
-            throw std::runtime_error("Unable to load TLS certificate and private key");
+            throw std::runtime_error("Unable to load --cert with the supplied --key or --pwd");
     }
     const int yes = 1;
 #ifdef _WIN32
@@ -683,20 +791,25 @@ promise<void> listen_http(io_engine& io, uint16_t port, handler handle, listener
 #endif
     sockaddr_in address{};
     address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (inet_pton(AF_INET,options.host.c_str(),&address.sin_addr)!=1)
+        throw std::invalid_argument("Invalid IPv4 bind address");
     address.sin_port = htons(port);
     auto addr = reinterpret_cast<sockaddr*>(&address);
     socklen_t length = sizeof(address);
     auto report=[&](string_view state) {
         std::cout<<"Azurite "<<options.service<<" service is "<<state<<" at "
-            <<(context?"https":"http")<<"://127.0.0.1:"<<ntohs(address.sin_port)<<std::endl;
+            <<(context?"https":"http")<<"://"<<options.host<<":"<<ntohs(address.sin_port)<<std::endl;
     };
     if (!options.service.empty()) report("starting");
     checked(::bind(listener.fd, addr, length));
     checked(::listen(listener.fd, SOMAXCONN));
     checked(::getsockname(listener.fd, addr, &length));
+#ifdef FASRITE_DIAGNOSTICS
+    const bool finite=std::getenv("FASRITE_STOP_ON_EOF")!=nullptr;
+    if (finite) cardio::fire_and_forget(finish_listener(io,listener.fd));
+#endif
     if (!options.service.empty()) report("successfully listening");
-    else std::cout << "Listening on 127.0.0.1:" << ntohs(address.sin_port) << std::endl;
+    else std::cout << "Listening on " << options.host << ":" << ntohs(address.sin_port) << std::endl;
     for (;;) {
 #ifdef _WIN32
         // Only the listener has a stable handle for the lifetime of the port.
@@ -718,12 +831,26 @@ promise<void> listen_http(io_engine& io, uint16_t port, handler handle, listener
         auto slot=std::move(co_await pending);
         --waiting_clients;
         auto fd=std::exchange(client.fd,INVALID_SOCKET);
-        cardio::fire_and_forget(connection::serve(io,fd,handle,context.get(),options.oauth,options.access_log,std::move(slot)));
+        cardio::fire_and_forget(connection::serve(io,fd,handle,context.get(),options,std::move(slot)));
 #else
         socket_id fd = co_await io.submit<int>([&listener](io_uring_sqe* sqe) {
             io_uring_prep_accept(sqe, listener.fd, nullptr, nullptr, SOCK_CLOEXEC);
-        }, completed);
-        cardio::fire_and_forget(connection::serve(io, fd, handle,context.get(),options.oauth,options.access_log));
+        }, [](cardio::io_uring_completion event) {
+#ifdef FASRITE_DIAGNOSTICS
+            if (event.result==-EINVAL) return -1;
+#endif
+            return completed(event);
+        });
+#ifdef FASRITE_DIAGNOSTICS
+        if (fd<0 && finite) {
+            // The completed promise still owns its arguments. Release the
+            // route here to let the Queue expiration task drop its weak reference.
+            handle={};
+            co_return;
+        }
+        if (fd<0) throw std::system_error(EINVAL,std::generic_category());
+#endif
+        cardio::fire_and_forget(connection::serve(io, fd, handle,context.get(),options));
 #endif
     }
 }
