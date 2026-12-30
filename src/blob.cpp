@@ -773,6 +773,13 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
         }
         else if (type=="BlockBlob") extra="Content-MD5: "+row.fields["Content-MD5"]+"\r\n";
         else throw http_error{400,"InvalidBlobType"};
+        if (versioning) {
+            auto old=store.rows.lower_bound(versions);
+            auto previous=current;
+            if (!previous && old!=store.rows.end() && old->first.starts_with(versions)) previous=&old->second;
+            if (previous && get(previous->fields,"x-ms-blob-type")!=row.fields.at("x-ms-blob-type"))
+                throw http_error{409,"InvalidBlobType"};
+        }
         extra+=update_headers(row);
         erase_prefix(store,batch,block_prefix(ctx));
         batch[key]=std::move(row);

@@ -1,6 +1,5 @@
-import { execFileSync, spawn } from 'node:child_process';
-import { once } from 'node:events';
-import { createInterface } from 'node:readline';
+import { execFileSync } from 'node:child_process';
+import { startReference } from '../tests/differential/reference.ts';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { startServer } from '../tests/server.ts';
@@ -11,38 +10,6 @@ import {
 import { measure } from './measure.ts';
 
 const fileMode = process.env.MODE === 'file';
-const startReference = async (path: string) => {
-  const child = spawn(
-    process.execPath,
-    [
-      resolve('deps/azurite/dist/src/blob/main.js'),
-      '--blobPort',
-      '0',
-      '--silent',
-      '--disableTelemetry',
-      ...(fileMode ? [] : ['--inMemoryPersistence']),
-    ],
-    { cwd: path, stdio: ['ignore', 'pipe', 'inherit'] }
-  );
-  const exited = once(child, 'exit');
-  const lines = createInterface({ input: child.stdout });
-  for await (const line of lines) {
-    const match = /successfully listens on http:\/\/127\.0\.0\.1:(\d+)/.exec(
-      line
-    );
-    if (match)
-      return {
-        pid: child.pid!,
-        port: Number(match[1]),
-        stop: async () => {
-          child.kill();
-          await exited;
-        },
-      };
-  }
-  throw new Error('Azurite startup failed');
-};
-
 const sample = async (pid: number) => {
   const fields = (await readFile('/proc/' + pid + '/stat', 'utf8')).split(' ');
   const status = await readFile('/proc/' + pid + '/status', 'utf8');
@@ -57,7 +24,7 @@ const run = async (name: string) => {
   const path = await mkdtemp(resolve('build', 'bench-'));
   const server =
     name === 'Azurite'
-      ? await startReference(path)
+      ? await startReference(path, fileMode)
       : await startServer(...(fileMode ? ['--location', path] : []));
   const rev = execFileSync('git', ['rev-parse', 'HEAD'], {
     cwd: name === 'Azurite' ? 'deps/azurite' : '.',
