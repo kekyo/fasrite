@@ -325,3 +325,32 @@ test('file GET combines adjacent slices and never reads across unrelated data', 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('a queued GET still returns its original bytes after the file range is reused', async () => {
+  const root = await mkdtemp('build/queued-');
+  const server = await startServer('--location', root);
+  try {
+    const c = container(server.port);
+    await c.create();
+    const first = c.getBlockBlobClient('first');
+    // Small enough to fit in the socket's send queue. Delay consuming the
+    // response until a new Blob has had a chance to reuse the freed extent.
+    const original = Buffer.alloc(1 << 20, 65);
+    await first.upload(original, original.length);
+    const response = await first.download(0, undefined, {
+      maxRetryRequests: 0,
+    });
+    await first.delete();
+    const replacement = Buffer.alloc(original.length, 66);
+    await c
+      .getBlockBlobClient('replacement')
+      .upload(replacement, replacement.length);
+    const chunks: Buffer[] = [];
+    for await (const data of response.readableStreamBody!)
+      chunks.push(Buffer.from(data));
+    expect(Buffer.concat(chunks).equals(original)).toBe(true);
+  } finally {
+    await server.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+});
