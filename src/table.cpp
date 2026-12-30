@@ -1,5 +1,6 @@
 #include "table.h"
 #include "multipart.h"
+#include "metrics.h"
 #include <algorithm>
 #include <charconv>
 #include <set>
@@ -231,7 +232,8 @@ static table_reply tables(const storage& store,const context& ctx,const string& 
     return reply;
 }
 
-static table_reply operate(const storage& store,const context& ctx,const string& body,changes& batch,string* group=nullptr) {
+static table_reply operate(const storage& store,const context& ctx,const string& body,changes& batch,
+                           string* group=nullptr,entity* parsed=nullptr) {
     auto& req=ctx.req;
     string method=req.method;
     auto override=req.get("x-http-method");
@@ -275,7 +277,9 @@ static table_reply operate(const storage& store,const context& ctx,const string&
     bool inserting=method=="POST";
     bool merge=method=="MERGE" || method=="PATCH";
     bool write=inserting || merge || method=="PUT";
-    auto data=write?parse_object(body):entity::object();
+    // Delay reporting malformed JSON until the original validation point.
+    auto data=!write?entity::object():parsed?std::move(*parsed):parse_object(body);
+    if (!data.is_object()) throw http_error{400,"InvalidInput"};
     auto [pk,rk]=inserting?std::pair(property_string(data,"PartitionKey"),property_string(data,"RowKey")):parse_keys(args);
     auto partition="e/"+lower(name)+"/"+check_key(pk)+"/";
     auto key=partition+check_key(rk);
@@ -349,13 +353,14 @@ static table_reply operate(const storage& store,const context& ctx,const string&
     saved.fields["json"]=row.dump();
     if (saved.fields.at("json").size()>1024*1024) throw http_error{400,"EntityTooLarge"};
     saved.fields["etag"]=etag;
-    saved.decoded=std::make_shared<table_value>(row);
-    batch[key]=std::move(saved);
+
     reply.headers+="ETag: "+etag+"\r\n";
     if (inserting) {
         reply.headers+="Location: "+endpoint(ctx)+path_of(name,row)+"\r\n";
         if (req.get("prefer")!="return-no-content") reply.json(ctx,201,present(ctx,name,row,etag,false));
     }
+    saved.decoded=std::make_shared<table_value>(std::move(row));
+    batch[key]=std::move(saved);
     return reply;
 }
 
@@ -373,9 +378,26 @@ string table_part(const string& boundary,const string& id,string_view method,int
     return response_part(boundary,id,status,fields,body);
 }
 
-static table_reply transaction(const storage& store,const context& ctx,const string& body,changes& batch) {
-    auto parts=parse_batch(ctx.req,body);
-    if (parts.size()>100) throw http_error{400,"InvalidInput"};
+struct parsed_batch {
+    std::vector<part> parts;
+    std::vector<entity> bodies;
+
+    parsed_batch(const http_request& request,const string& body) {
+        metrics::timer timer(metrics::table_parse);
+        parts=parse_batch(request,body);
+        if (parts.size()>100) throw http_error{400,"InvalidInput"};
+        bodies.reserve(parts.size());
+        for (const auto& item:parts) {
+            if (item.body.empty()) bodies.emplace_back();
+            else bodies.emplace_back(entity::parse(item.body,nullptr,false));
+        }
+        timer.finish(body.size());
+        if (metrics::enabled) metrics::table_rows.calls+=parts.size();
+    }
+};
+
+static table_reply transaction(const storage& store,const context& ctx,parsed_batch& parsed,changes& batch) {
+    const auto& parts=parsed.parts;
     string outer="batchresponse_"+identifier(),inner="changesetresponse_"+identifier();
     string group,payload;
     const bool read=parts.size()==1 && parts.front().request.method=="GET";
@@ -386,7 +408,7 @@ static table_reply transaction(const storage& store,const context& ctx,const str
         try {
             context nested(part.request,"table");
             if (nested.account!=ctx.account) throw http_error{403,"AuthorizationFailure"};
-            auto reply=operate(store,nested,part.body,batch,read?nullptr:&group);
+            auto reply=operate(store,nested,part.body,batch,read?nullptr:&group,&parsed.bodies[i]);
             payload+=table_part(boundary,id,part.request.method,reply.status,std::move(reply.headers),reply.body);
         } catch (const http_error& failure) {
             batch.clear();
@@ -406,10 +428,11 @@ static table_reply transaction(const storage& store,const context& ctx,const str
 
 static promise<void> serve_table(storage& store,const context& ctx,body_reader& in,response_writer& out) {
     auto body=co_await read_text(in);
+    std::optional<parsed_batch> parsed;
+    if (ctx.path=="$batch" && ctx.req.method=="POST") parsed.emplace(ctx.req,body);
     table_reply reply;
     co_await store.transact([&](changes& batch) {
-        reply=ctx.path=="$batch" && ctx.req.method=="POST"?
-            transaction(store,ctx,body,batch):operate(store,ctx,body,batch);
+        reply=parsed?transaction(store,ctx,*parsed,batch):operate(store,ctx,body,batch);
     });
     co_await out.reply(reply.status,reply.body,ctx.common+reply.headers);
 }

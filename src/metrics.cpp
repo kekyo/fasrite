@@ -56,6 +56,8 @@ std::string sample() {
     emit("lock",lock_wait);
     emit("dataSync",data_sync);
     emit("journalSync",journal_sync);
+    emit("tableParse",table_parse);
+    emit("tableRows",table_rows);
     emit("transactions",transactions);
     emit("checkpointStart",snapshot_start);
     emit("checkpointEncode",snapshot_encode);

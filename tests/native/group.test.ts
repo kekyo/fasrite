@@ -126,6 +126,7 @@ for (const policy of ['strict', 'group']) {
       startServer(
         '--service',
         'table',
+        '--metrics',
         '--durability',
         policy,
         '--location',
@@ -146,6 +147,11 @@ for (const policy of ['strict', 'group']) {
         )
       );
       expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+      const counters = await (
+        await fetch('http://127.0.0.1:' + server.port + '/__fasrite/metrics')
+      ).json();
+      expect(counters.tableParse.calls).toBe(3);
+      expect(counters.tableRows.calls).toBe(6);
       await server.stop();
       server = await start();
       const keys = [];

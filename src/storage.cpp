@@ -840,6 +840,9 @@ promise<void> storage::drain() {
     // The first arrival starts I/O immediately. Only requests already queued
     // behind that I/O can share the next sync; no timer delays lone requests.
     std::vector<transaction*> group;
+    using clock=std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    auto sync_time=clock::duration::zero();
     while (!waiting.empty()) {
         try {
             group.clear();
@@ -851,9 +854,17 @@ promise<void> storage::drain() {
             std::vector<allocation*> dirty;
             string log;
             const auto queued=waiting.size();
-            const auto start=std::chrono::steady_clock::now();
-            const auto deadline=start+std::chrono::milliseconds(1);
+            const auto start=clock::now();
+            // Spend at most a third of the previous write/sync under load.
+            // Never wait for arrivals or postpone a lone transaction.
+            const auto budget=limit>1 && queued>=16?
+                std::clamp<clock::duration>(sync_time/3,1ms,4ms):1ms;
+            const auto deadline=start+budget;
             bool expired=false;
+            auto more=[&] {
+                if (limit>1 || metrics::enabled) expired=clock::now()>=deadline;
+                return !waiting.empty() && group.size()<limit && log.size()<(1U<<20) && !expired;
+            };
             do {
                 auto* tx=waiting.front();
                 group.push_back(tx);
@@ -885,8 +896,7 @@ promise<void> storage::drain() {
                 }
                 updates.push_back(std::move(batch));
                 if (limit>1) exchange_rows(*this,updates.back());
-            } while ((expired=std::chrono::steady_clock::now()>=deadline), !expired &&
-                     !waiting.empty() && group.size()<limit && log.size()<(1U<<20));
+            } while (more());
 
             if (limit>1) for (auto it=updates.rbegin();it!=updates.rend();++it) exchange_rows(*this,*it);
             if (disk && !updates.empty()) {
@@ -909,11 +919,13 @@ promise<void> storage::drain() {
                 }
                 journal_count+=updates.size();
                 journal_bytes+=log.size();
+                const auto before_sync=clock::now();
 #ifdef _WIN32
                 co_await save(journal,std::move(log),journal_offset,true);
 #else
                 co_await save(io,journal,std::move(log),true);
 #endif
+                sync_time=clock::now()-before_sync;
                 if (metrics::enabled) metrics::transactions.calls+=updates.size();
             }
             for (auto& batch:updates) {
