@@ -307,7 +307,7 @@ class connection {
     }
 
 public:
-    static promise<void> serve(cardio::io_uring& io, int fd, const handler& handle, SSL_CTX* context, bool basic) {
+    static promise<void> serve(cardio::io_uring& io, int fd, handler handle, SSL_CTX* context, bool basic) {
         connection client(io, fd,context,basic);
         cardio::fire_and_forget(watch(client.active));
         int status = 0;

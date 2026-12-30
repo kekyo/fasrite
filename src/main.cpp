@@ -20,7 +20,8 @@ int main(int argc, char** argv) {
         uint16_t port = 10000;
         bool benchmark = false;
         bool versioning = false;
-        string location, service="blob";
+        string location, service;
+        bool specified_port = false;
         security options;
         for (int i = 1; i < argc; ++i) {
             const string_view option = argv[i];
@@ -32,24 +33,41 @@ int main(int argc, char** argv) {
             else if (option == "--oauth" && i+1 < argc && string_view(argv[++i])=="basic") options.oauth = true;
             else if (option == "--location" && i+1 < argc) location = argv[++i];
             else if (option == "--port" && i + 1 < argc) {
+                specified_port=true;
                 const string_view arg = argv[++i];
                 auto end = arg.data() + arg.size();
                 auto result = std::from_chars(arg.data(), end, port);
                 if (result.ec != std::errc{} || result.ptr != end) throw std::invalid_argument("Invalid port");
-            } else throw std::invalid_argument("Usage: fasrite [--echo] [--service blob|queue|table] [--port PORT] [--location DIR] [--versioning] [--cert PEM --key PEM [--oauth basic]]");
+            } else throw std::invalid_argument("Usage: fasrite [--echo] [--service all|blob|queue|table] [--port PORT] [--location DIR] [--versioning] [--cert PEM --key PEM [--oauth basic]]");
         }
         if (options.cert.empty()!=options.key.empty() || (options.oauth && options.cert.empty()))
             throw std::invalid_argument("TLS requires --cert and --key. Basic OAuth requires TLS.");
         cardio::dispatcher_host dispatcher;
         cardio::io_uring io(1024);
-        storage store(io);
-        if (service!="blob" && service!="queue" && service!="table") throw std::invalid_argument("Unknown service");
-        auto recovery = store.restore(location, service);
+        if (service.empty()) service=specified_port || benchmark?"blob":"all";
+        if (service=="all" && port>65533) throw std::invalid_argument("Insufficient port range");
+        if (benchmark && service!="blob") throw std::invalid_argument("Echo requires a single listener");
+        const string names[]={"blob","queue","table"};
+        std::vector<std::unique_ptr<storage>> stores;
+        std::vector<promise<void>> servers;
+        for (const auto& name:names) {
+            if (service!="all" && service!=name) continue;
+            auto& store=*stores.emplace_back(std::make_unique<storage>(io));
+            auto recovery=store.restore(location,name);
+            dispatcher.park();
+            if (!recovery.try_result()) throw std::runtime_error("Incomplete recovery");
+        }
+        if (stores.empty()) throw std::invalid_argument("Unknown service");
+        for (unsigned i=0;i<3;++i) {
+            if (service!="all" && service!=names[i]) continue;
+            auto& store=*stores[servers.size()];
+            auto handle=benchmark?handler(echo):i==0?blob_service(store,versioning):i==1?queue_service(store):table_service(store);
+            auto selected=port && (!specified_port || service=="all")?port+i:port;
+            servers.emplace_back(listen_http(io,selected,std::move(handle),options));
+            (void)servers.back().try_result();
+        }
         dispatcher.park();
-        if (!recovery.try_result()) throw std::runtime_error("Incomplete recovery");
-        auto server = listen_http(io, port, benchmark ? handler(echo) : service=="table" ? table_service(store) : service=="queue" ? queue_service(store) : blob_service(store,versioning), options);
-        dispatcher.park();
-        (void)server.try_result();
+        for (auto& server:servers) (void)server.try_result();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
