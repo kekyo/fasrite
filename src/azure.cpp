@@ -346,6 +346,7 @@ static void check_sas(const context& ctx,string_view service,const storage& stor
     if (method=="DELETE") operation=q.contains("versionid")?'x':'d';
     else if (method=="GET" || method=="HEAD") operation=comp=="list"?'l':'r';
     if (comp=="tags") operation='t';
+    if (comp=="blobs") operation='f';
     if (comp=="appendblock" && permissions.find('a')!=string::npos) operation='a';
     if ((!account_sas && (comp=="acl" || (kind=="container" && method!="GET" && method!="HEAD"))) ||
         permissions.find(operation)==string::npos) throw http_error{403,"AuthorizationPermissionMismatch"};
@@ -482,6 +483,8 @@ handler azure_service(storage& store,std::function<promise<void>(const context&,
             co_return;
         }
         auto message=failure.code;
+        if (failure.code=="CannotVerifyCopySource" && failure.status==403)
+            message="This request is not authorized to perform this operation using this permission.";
         if (failure.code=="AuthenticationFailed") message="Server failed to authenticate the request.";
         if (failure.code=="OutOfRangeQueryParameterValue") message="One of the query parameters specified in the request URI is outside the permissible range.";
         if (failure.code=="RequestBodyTooLarge") message="The request body is too large and exceeds the maximum permissible limit.";
@@ -492,15 +495,21 @@ handler azure_service(storage& store,std::function<promise<void>(const context&,
         if (failure.code=="InvalidResourceName") message="The specified resource name contains invalid characters.";
         if (failure.code=="OutOfRangeInput") message="The specified resource name length is not within the permissible limits.";
         string details;
-        if (!failure.detail.empty()) details="<AuthenticationErrorDetail>"+xml(failure.detail)+"</AuthenticationErrorDetail>";
+        if (!failure.detail.empty()) {
+            if (failure.code=="AuthenticationFailed") details="<AuthenticationErrorDetail>"+xml(failure.detail)+"</AuthenticationErrorDetail>";
+            else message=failure.detail;
+        }
         if (failure.code=="InvalidHeaderValue") {
             message="The value for one of the HTTP headers is not in the correct format.";
             if (auto value=req.get("x-ms-proposed-lease-id"); !value.empty())
                 details="<HeaderName>x-ms-proposed-lease-id</HeaderName><HeaderValue>"+xml(value)+"</HeaderValue>";
+            if (failure.detail=="x-ms-content-crc64" || failure.detail=="x-ms-source-content-crc64")
+                details="<HeaderName>"+failure.detail+"</HeaderName><HeaderValue>"+xml(req.get(failure.detail))+"</HeaderValue>";
         }
         const string body = "<?xml version=\"1.0\" encoding=\"utf-8\"?><Error><Code>" + failure.code +
             "</Code><Message>" + xml(message) + "\nRequestId:" + ctx.id + "\nTime:" + iso_date() + "</Message>"+details+"</Error>";
-        co_await out.reply(failure.status, body, ctx.common + "Content-Type: application/xml\r\nx-ms-error-code: " + failure.code + "\r\n");
+        if (req.method=="HEAD") co_await out.reply(failure.status,{},ctx.common+"x-ms-error-code: "+failure.code+"\r\n");
+        else co_await out.reply(failure.status, body, ctx.common + "Content-Type: application/xml\r\nx-ms-error-code: " + failure.code + "\r\n");
     };
 }
 } // namespace fasrite

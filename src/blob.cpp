@@ -17,36 +17,65 @@ static void stamp(record& row) {
 
 
 
-static promise<void> upload(storage& store, const http_request& req, body_reader& in, record& row) {
-    auto expected = req.get("x-ms-blob-content-md5");
-    if (expected.empty()) expected = req.get("content-md5");
-    auto crc_header = req.get("x-ms-content-crc64");
-    std::unique_ptr<EVP_MD_CTX,decltype(&EVP_MD_CTX_free)> md(EVP_MD_CTX_new(), EVP_MD_CTX_free);
-    if (!md || !EVP_DigestInit_ex2(md.get(),EVP_md5(),nullptr)) throw std::runtime_error("MD5 unavailable");
-    uint64_t crc = 0;
+class checksums {
+    std::unique_ptr<EVP_MD_CTX,decltype(&EVP_MD_CTX_free)> md{EVP_MD_CTX_new(),EVP_MD_CTX_free};
+    uint64_t crc=0;
+public:
+    checksums() {
+        if (!md || !EVP_DigestInit_ex2(md.get(),EVP_md5(),nullptr)) throw std::runtime_error("MD5 unavailable");
+    }
+    void add(string_view bytes) {
+        if (!EVP_DigestUpdate(md.get(),bytes.data(),bytes.size())) throw std::runtime_error("MD5 update failed");
+        crc=crc64(bytes,crc);
+    }
+    void finish(const http_request& req,record& row,bool copy) {
+        unsigned char digest[EVP_MAX_MD_SIZE];
+        unsigned int size=0;
+        if (!EVP_DigestFinal_ex(md.get(),digest,&size)) throw std::runtime_error("MD5 finalization failed");
+        auto hash=base64({reinterpret_cast<char*>(digest),size});
+        string little;
+        for (int i=0;i<8;++i) little+=static_cast<char>(crc>>(8*i));
+        auto encoded_crc=base64(little);
+        auto expected=req.get("content-md5");
+        if (req.get("x-ms-blob-type")=="BlockBlob" && !req.get("x-ms-blob-content-md5").empty())
+            expected=req.get("x-ms-blob-content-md5");
+        auto expected_crc=req.get("x-ms-content-crc64");
+        auto source_md5=copy?req.get("x-ms-source-content-md5"):string_view{};
+        auto source_crc=copy?req.get("x-ms-source-content-crc64"):string_view{};
+        if ((!expected.empty() || !source_md5.empty()) && (!expected_crc.empty() || !source_crc.empty()))
+            throw http_error{400,"BothCrc64AndMd5HeaderPresent"};
+        for (auto value:{expected,source_md5}) {
+            if (value.empty()) continue;
+            if (value.size()!=24 || !value.ends_with("==")) throw http_error{400,"InvalidMd5"};
+            if (value!=hash) throw http_error{400,"Md5Mismatch"};
+        }
+        for (auto value:{expected_crc,source_crc}) {
+            if (value.empty()) continue;
+            if (value.size()!=12 || !value.ends_with('='))
+                throw http_error{400,"InvalidHeaderValue",value==source_crc?"x-ms-source-content-crc64":"x-ms-content-crc64"};
+            if (value!=encoded_crc) throw http_error{400,"Crc64Mismatch"};
+        }
+        row.fields["@crc"]=encoded_crc;
+        row.fields["Content-MD5"]=hash;
+    }
+};
+
+static string integrity_headers(const http_request& req,const record& row) {
+    string result="Content-MD5: "+get(row.fields,"Content-MD5")+"\r\n";
+    if (!req.get("x-ms-blob-type").empty() || (req.get("content-md5").empty() && req.get("x-ms-source-content-md5").empty()))
+        result+="x-ms-content-crc64: "+get(row.fields,"@crc")+"\r\n";
+    return result;
+}
+
+static promise<void> upload(storage& store,const http_request& req,body_reader& in,record& row) {
+    checksums hash;
     for (;;) {
-        auto part = co_await in.next();
+        auto part=co_await in.next();
         if (part.empty()) break;
-        if (!EVP_DigestUpdate(md.get(),part.data(),part.size())) throw std::runtime_error("MD5 update failed");
-        crc = crc64(part,crc);
+        hash.add(part);
         co_await store.append(row,part);
     }
-    unsigned char digest[EVP_MAX_MD_SIZE];
-    unsigned int size = 0;
-    if (!EVP_DigestFinal_ex(md.get(),digest,&size)) throw std::runtime_error("MD5 finalization failed");
-    auto hash = base64({reinterpret_cast<char*>(digest),size});
-    if (!expected.empty() && !crc_header.empty()) throw http_error{400,"BothCrc64AndMd5HeaderPresent"};
-    if (!expected.empty() && expected != hash) {
-        if (expected.size() != 24 || !expected.ends_with("==")) throw http_error{400,"InvalidMd5"};
-        throw http_error{400,"Md5Mismatch"};
-    }
-    {
-        string little;
-        for (int i = 0; i < 8; ++i) little += static_cast<char>(crc >> (8*i));
-        row.fields["@crc"] = base64(little);
-        if (!crc_header.empty() && crc_header != row.fields["@crc"]) throw http_error{400,"Crc64Mismatch"};
-    }
-    row.fields["Content-MD5"] = hash;
+    hash.finish(req,row,false);
 }
 
 static bool decimal(string_view input, uint64_t& n) {
@@ -266,16 +295,39 @@ static void assemble(const storage& store, const context& ctx, const record* pre
     }
 }
 
-static void content_properties(const http_request& req, record& row) {
-    row.fields["Content-Type"] = "application/octet-stream";
+static void content_properties(const http_request& req, record& row,bool preserve=false) {
+    if (!preserve || !row.fields.contains("Content-Type")) row.fields["Content-Type"] = "application/octet-stream";
+    if (auto value=req.get("x-ms-blob-content-md5");!value.empty()) row.fields["Content-MD5"]=value;
+    else if (!preserve && req.get("x-ms-blob-type").empty()) row.fields.erase("Content-MD5");
     for (string name : {"content-type","cache-control","content-disposition","content-language","content-encoding"}) {
         auto value = req.get("x-ms-blob-"+name);
-        if (value.empty() && name=="content-type" && req.get("x-ms-blob-type")=="BlockBlob")
+        if (!preserve && value.empty() && name=="content-type" && req.get("x-ms-blob-type")=="BlockBlob")
             value = req.get("content-type");
         if (name=="content-type") name="Content-Type";
         if (!value.empty()) row.fields[name]=value;
-        else if (name!="Content-Type") row.fields.erase(name);
+        else if (!preserve && name!="Content-Type") row.fields.erase(name);
     }
+}
+
+// Protocol ranges track individual writes. Adjacent uploads must stay
+// distinguishable even if the allocator happened to place them together.
+static std::map<uint64_t,uint64_t> written_pages(const record& row) {
+    std::map<uint64_t,uint64_t> pages;
+    for (const auto& [key,end]:row.fields)
+        if (key.starts_with("@page/")) pages.emplace(numeric(key.substr(6)),numeric(end));
+    return pages;
+}
+
+static void replace_pages(record& row,uint64_t start,uint64_t limit,bool clear) {
+    auto previous=written_pages(row);
+    auto save=[&](uint64_t a,uint64_t b){row.fields["@page/"+std::to_string(a)]=std::to_string(b);};
+    for (auto [a,b]:previous) {
+        if (a>=limit || b<=start) continue;
+        row.fields.erase("@page/"+std::to_string(a));
+        if (a<start) save(a,start);
+        if (b>limit) save(limit,b);
+    }
+    if (!clear) save(start,limit);
 }
 
 static void update_pages(record& row, const http_request& req, const record& payload) {
@@ -292,19 +344,23 @@ static void update_pages(record& row, const http_request& req, const record& pay
     auto after = slice(row,end+1,row.size-end-1);
     result.insert(result.end(),after.begin(),after.end());
     row.chunks = std::move(result);
+    replace_pages(row,start,end+1,clear);
 }
 
-static string page_ranges(const record& row) {
+static string page_ranges(const record& row,const http_request& req) {
     string result="<PageList>";
-    uint64_t pos=0,start=0;
-    for (auto& part: row.chunks) {
-        if (part.offset == extent::hole) {
-            if (start<pos) result+="<PageRange><Start>"+std::to_string(start)+"</Start><End>"+std::to_string(pos-1)+"</End></PageRange>";
-            start=pos+part.size;
-        }
-        pos+=part.size;
+    auto selection=range_of(req);
+    uint64_t start=0,limit=row.size;
+    if (selection) {
+        start=selection->first;
+        if (start>=row.size) throw http_error{416,"InvalidRange"};
+        if (selection->second<limit) limit=selection->second+1;
     }
-    if (start<pos) result+="<PageRange><Start>"+std::to_string(start)+"</Start><End>"+std::to_string(pos-1)+"</End></PageRange>";
+    for (auto [a,b]:written_pages(row)) {
+        if (a>=limit || b<=start) continue;
+        result+="<PageRange><Start>"+std::to_string(std::max(a,start))+
+            "</Start><End>"+std::to_string(std::min(b,limit)-1)+"</End></PageRange>";
+    }
     return result+"</PageList>";
 }
 
@@ -349,10 +405,20 @@ static string update_headers(const record& row) {
 static promise<void> download(storage& store, const context& ctx, record row, response_writer& out) {
     auto range = range_of(ctx.req);
     int status = 200;
+    if (row.fields.contains("Content-MD5")) row.fields["x-ms-blob-content-md5"]=row.fields.at("Content-MD5");
     if (ctx.req.method == "GET" && range) {
         auto [start,end] = *range;
-        if (start > row.size || (row.size && start == row.size) || (!row.size && end && end!=UINT64_MAX))
-            throw http_error{416,"InvalidRange"};
+        bool page=get(row.fields,"x-ms-blob-type")=="PageBlob";
+        if (start > row.size || (!page && row.size && start==row.size) || (!row.size && end && end!=UINT64_MAX)) {
+            auto message="<Error><Code>InvalidRange</Code><Message>The range specified is invalid.</Message></Error>";
+            co_await out.reply(416,message,ctx.common+"Content-Type: application/xml\r\nx-ms-error-code: InvalidRange\r\nContent-Range: bytes */"+
+                std::to_string(row.size)+"\r\n");
+            co_return;
+        }
+        if (row.size && start==row.size) {
+            co_await out.reply(206,{},ctx.common+fields(row));
+            co_return;
+        }
         if (row.size) {
             end = std::min(end,row.size-1);
             row.fields["Content-Range"] = "bytes " + std::to_string(start) + "-" +
@@ -403,7 +469,21 @@ static record local_copy(const storage& store,const context& ctx) {
     if (host!=self && !host.starts_with(string(account)+".blob."))
         throw http_error{403,"CannotVerifyCopySource"};
     http_request request{"GET",string(source.substr(slash)),{{"Host",host}}};
+    request.encrypted=ctx.req.get("x-ms-copy-source").starts_with("https://");
     context from(request);
+    if (from.query.contains("sig")) {
+        try {
+            from.authenticate("blob",store);
+            if (ctx.req.get("x-ms-copy-source-tag-option")=="COPY") {
+                from.query["comp"]="tags";
+                from.authenticate("blob",store);
+            }
+        } catch (const http_error&) {
+            throw http_error{403,"CannotVerifyCopySource"};
+        }
+    } else if (ctx.query.contains("sig") && ctx.req.get("authorization").empty()) {
+        throw http_error{403,"CannotVerifyCopySource"};
+    }
     string key="b/"+from.path;
     if (from.query.contains("snapshot")) key="s/"+from.path+'\0'+from.query.at("snapshot");
     if (from.query.contains("versionid")) {
@@ -412,7 +492,7 @@ static record local_copy(const storage& store,const context& ctx) {
             key="v/"+from.path+'\0'+desired;
     }
     auto it=store.rows.find(key);
-    if (it==store.rows.end()) throw http_error{404,"BlobNotFound"};
+    if (it==store.rows.end()) throw http_error{404,"CannotVerifyCopySource"};
     auto result=it->second;
     auto expected=ctx.req.get("x-ms-source-if-match");
     if (!expected.empty() && expected!="*" && expected!=result.fields["ETag"])
@@ -461,8 +541,19 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
     auto original=container_it==store.rows.end()?string{}:get(container_it->second.fields,"@identity");
     bool copying=!req.get("x-ms-copy-source").empty();
     if (copying && req.get("content-length")!="0" && !req.get("content-length").empty())
-        throw http_error{400,"InvalidOperation"};
-    if (writing) co_await upload(store,req,in,payload);
+        throw http_error{400,"InvalidHeaderValue"};
+    if (copying) {
+        if (req.get("x-ms-copy-source-tag-option")=="COPY" && !req.get("x-ms-tags").empty())
+            throw http_error{400,"BothUserTagsAndSourceTagsCopyPresentException"};
+        if (!(co_await in.next()).empty()) throw http_error{400,"InvalidHeaderValue"};
+        payload=local_copy(store,ctx);
+        if (writing) {
+            checksums hash;
+            response_writer consumer{{},[&](string_view bytes)->promise<void>{hash.add(bytes);co_return;}};
+            co_await store.send(payload,consumer);
+            hash.finish(req,payload,true);
+        }
+    } else if (writing) co_await upload(store,req,in,payload);
     else control=co_await read_text(in);
 
     if (comp=="batch" && req.method=="POST") {
@@ -502,6 +593,12 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
         co_await out.reply(202,response,ctx.common+"Content-Type: multipart/mixed; boundary="+boundary+"\r\n");
         co_return;
     }
+    if (comp=="blobs" && read) {
+        if (!container.empty() && !store.rows.contains(container_key)) throw http_error{404,"ContainerNotFound"};
+        auto body=find_tags(store,container,ctx.query);
+        co_await out.reply(200,body,ctx.common+"Content-Type: application/xml\r\n");
+        co_return;
+    }
     if (comp=="list" && read) {
         if (directory && !store.rows.contains(container_key)) throw http_error{404,"ContainerNotFound"};
         co_await out.reply(200,list(store,ctx,directory?container:string{}),ctx.common+"Content-Type: application/xml\r\n");
@@ -525,7 +622,7 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
         if (comp=="tags") {
             co_await out.reply(200,tags_xml(*current),ctx.common+"Content-Type: application/xml\r\n");
         } else if (comp=="pagelist") {
-            co_await out.reply(200,page_ranges(*current),ctx.common+"Content-Type: application/xml\r\n"+
+            co_await out.reply(200,page_ranges(*current,req),ctx.common+"Content-Type: application/xml\r\n"+
                 "x-ms-blob-content-length: "+std::to_string(current->size)+"\r\n");
         } else if (directory && comp=="acl") {
             auto content=get(current->fields,"@acl");
@@ -541,7 +638,6 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
     }
 
     auto guard=std::move(co_await store.writer.lock());
-    if (copying) payload=local_copy(store,ctx);
     if (!directory && (!store.rows.contains(container_key) ||
         get(store.rows.at(container_key).fields,"@identity")!=original)) throw http_error{404,"ContainerNotFound"};
     auto it=store.rows.find(key);
@@ -582,6 +678,8 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
         } else {
             if (get(row.fields,"x-ms-blob-type")!="BlockBlob") throw http_error{409,"InvalidBlobType"};
             row.fields["x-ms-access-tier"]=req.get("x-ms-access-tier");
+            row.fields["x-ms-access-tier-inferred"]="false";
+            row.fields["x-ms-access-tier-change-time"]=http_date();
             status=200;
         }
         batch[key]=std::move(row);
@@ -652,7 +750,10 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
                 auto length=numeric(size);
                 if (length%512 || row.fields["x-ms-blob-type"]!="PageBlob") throw http_error{400,"InvalidHeaderValue"};
                 if (length>row.size) row.chunks.push_back({nullptr,extent::hole,length-row.size});
-                else row.chunks=slice(row,0,length);
+                else {
+                    row.chunks=slice(row,0,length);
+                    replace_pages(row,length,row.size,true);
+                }
                 row.size=length;
             }
         }
@@ -681,7 +782,7 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
         if (first!=store.rows.end() && first->first.starts_with(prefix) &&
             first->first.substr(prefix.size()).find_last_not_of('=')!=id.find_last_not_of('='))
             throw http_error{400,"InvalidBlobOrBlock"};
-        extra="Content-MD5: "+payload.fields["Content-MD5"]+"\r\nx-ms-content-crc64: "+payload.fields["@crc"]+"\r\n";
+        extra=integrity_headers(req,payload);
         batch[prefix+id]=std::move(payload);
     } else if (comp=="appendblock" || comp=="page") {
         if (!current) throw http_error{404,"BlobNotFound"};
@@ -715,23 +816,31 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
             extra="x-ms-blob-sequence-number: "+std::to_string(seq)+"\r\n";
         }
         stamp(row);
-        extra+=update_headers(row)+"x-ms-content-crc64: "+payload.fields["@crc"]+"\r\nContent-MD5: "+payload.fields["Content-MD5"]+"\r\n";
+        extra+=update_headers(row)+integrity_headers(req,payload);
         batch[key]=std::move(row);
     } else if (comp.empty() || comp=="blocklist") {
+        if (current && req.get("if-none-match")=="*") throw http_error{409,"BlobAlreadyExists"};
         conditions(req,current,false);
         auto row=std::move(payload);
         initialize(row);
-        inline_tags(row,req.get("x-ms-tags"));
+        if (!copying || req.get("x-ms-copy-source-tag-option")!="COPY") {
+            if (copying) std::erase_if(row.fields,[](const auto& field){return field.first.starts_with("@tag/");});
+            inline_tags(row,req.get("x-ms-tags"));
+        }
         if (current) row.fields["x-ms-creation-time"]=current->fields.at("x-ms-creation-time");
         if (current && get(current->fields,"x-ms-lease-status")=="locked")
             for (auto name: {"@lease","@duration","@until","x-ms-lease-status","x-ms-lease-state","x-ms-lease-duration"})
                 if (current->fields.contains(name)) row.fields[name]=current->fields.at(name);
-        set_properties(req,row);
+        if (copying && std::any_of(req.fields.begin(),req.fields.end(),[](auto& h){return lower(h.first).starts_with("x-ms-meta-");}))
+            set_metadata(req,row);
+        else set_properties(req,row);
         if (!copying || !type.empty()) {
-            content_properties(req,row);
+            content_properties(req,row,copying && req.get("x-ms-copy-source-blob-properties")!="false");
             row.fields["x-ms-blob-type"]=type;
         }
-        if (copying) {
+        if (copying && !type.empty()) {
+            extra=integrity_headers(req,row);
+        } else if (copying) {
             auto id=identifier();
             row.fields["x-ms-copy-id"]=id;
             row.fields["x-ms-copy-status"]="success";
@@ -757,8 +866,13 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
             row.fields["x-ms-blob-committed-block-count"]="0";
             row.fields["x-ms-blob-sealed"]="false";
         }
-        else if (type=="BlockBlob") extra="Content-MD5: "+row.fields["Content-MD5"]+"\r\n";
+        else if (type=="BlockBlob") extra=integrity_headers(req,row);
         else throw http_error{400,"InvalidBlobType"};
+        if (row.fields["x-ms-blob-type"]=="BlockBlob") {
+            auto tier=req.get("x-ms-access-tier");
+            row.fields["x-ms-access-tier"]=tier.empty()?"Hot":string(tier);
+            row.fields["x-ms-access-tier-inferred"]=tier.empty()?"true":"false";
+        }
         if (versioning) {
             auto old=store.rows.lower_bound(versions);
             auto previous=current;

@@ -22,4 +22,11 @@ string tags_xml(const record& row);
 /// @param condition Azure tag predicate.
 /// @return True if the tags satisfy the condition.
 bool tags_match(const record& row,string_view condition);
+
+/// Find current blobs matching a tag query and apply the continuation marker.
+/// @param store Service store.
+/// @param container Optional container name.
+/// @param query Decoded query parameters.
+/// @return Filter Blobs response XML.
+string find_tags(const storage& store,const string& container,const properties& query);
 } // namespace fasrite
