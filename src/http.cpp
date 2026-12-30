@@ -20,6 +20,7 @@
 #endif
 #include <array>
 #include <chrono>
+#include <charconv>
 #include <iostream>
 #include <ctime>
 #include <memory>
@@ -30,6 +31,57 @@ namespace fasrite {
 string lower(string_view value) {
     string result(value);
     for (auto& c : result) if ('A' <= c && c <= 'Z') c += 'a' - 'A';
+    return result;
+}
+
+string decode(string_view text,bool filter) {
+    string result;
+    for (size_t i = 0; i < text.size(); ++i) {
+        unsigned char c = text[i];
+        if (c == '%') {
+            if (i + 2 >= text.size()) throw http_error{400, "InvalidUri"};
+            auto begin = text.data() + i + 1;
+            const auto parsed = std::from_chars(begin, begin + 2, c, 16);
+            if (parsed.ec != std::errc{} || parsed.ptr != begin + 2) throw http_error{400, "InvalidUri"};
+            i += 2;
+        }
+        if (c==0 || c=='\r' || c=='\n' || (!filter && (c<32 || c==127))) throw http_error{400, "InvalidUri"};
+        result += static_cast<char>(c);
+    }
+    return result;
+}
+
+static string log_target(string_view request) {
+    string result;
+    const auto append=[&](string_view text) {
+        for (auto c:text) {
+            if (c=='"' || c=='\\') result+='\\';
+            result+=c;
+        }
+    };
+    auto boundary=request.find('?');
+    append(request.substr(0,boundary));
+    while (boundary!=request.npos) {
+        result+=request[boundary];
+        request.remove_prefix(boundary+1);
+        boundary=request.find('&');
+        const auto field=request.substr(0,boundary);
+        const auto equal=field.find('=');
+        // Do not put a SAS signature in the access log.
+        if (equal!=field.npos) {
+            try {
+                if (lower(decode(field.substr(0,equal)))=="sig") {
+                    result+="sig=[redacted]";
+                    continue;
+                }
+            } catch (const http_error&) {
+                // A malformed key must not prevent logging an error response.
+                result+="[invalid]=[redacted]";
+                continue;
+            }
+        }
+        append(field);
+    }
     return result;
 }
 
@@ -510,23 +562,7 @@ class connection {
 #endif
         char stamp[48];
         std::strftime(stamp,sizeof(stamp),"%d/%b/%Y:%H:%M:%S +0000",&time);
-        string target;
-        string_view rest=req.target;
-        while (!rest.empty()) {
-            // Do not put a SAS signature in the access log.
-            if ((rest.front()=='?' || rest.front()=='&') && lower(rest.substr(1,4))=="sig=") {
-                target+=rest.front();
-                target+="sig=[redacted]";
-                rest.remove_prefix(5);
-                auto end=rest.find('&');
-                if (end==rest.npos) break;
-                rest.remove_prefix(end);
-                continue;
-            }
-            if (rest.front()=='"' || rest.front()=='\\') target+='\\';
-            target+=rest.front();
-            rest.remove_prefix(1);
-        }
+        const auto target=log_target(req.target);
         auto write=[&](std::ostream& out) {
             out<<peer<<" - - ["<<stamp<<"] \""<<req.method<<' '<<target<<" HTTP/"
                <<unsigned(parser.http_major)<<'.'<<unsigned(parser.http_minor)<<"\" "<<status<<' '<<bytes<<std::endl;

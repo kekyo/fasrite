@@ -106,27 +106,6 @@ string http_date(time_t time) {
     return text;
 }
 
-static string decode_component(string_view text,bool filter) {
-    string result;
-    for (size_t i = 0; i < text.size(); ++i) {
-        unsigned char c = text[i];
-        if (c == '%') {
-            if (i + 2 >= text.size()) throw http_error{400, "InvalidUri"};
-            auto begin = text.data() + i + 1;
-            const auto parsed = std::from_chars(begin, begin + 2, c, 16);
-            if (parsed.ec != std::errc{} || parsed.ptr != begin + 2) throw http_error{400, "InvalidUri"};
-            i += 2;
-        }
-        if (c==0 || c=='\r' || c=='\n' || (!filter && (c<32 || c==127))) throw http_error{400, "InvalidUri"};
-        result += static_cast<char>(c);
-    }
-    return result;
-}
-
-string decode(string_view text) {
-    return decode_component(text,false);
-}
-
 string fields(const record& row) {
     string result;
     for (auto& [name,value] : row.fields) {
@@ -278,7 +257,7 @@ context::context(const http_request& request,string_view service) : req(request)
             string value(eq == string::npos ? "" : part.substr(eq+1));
             std::replace(value.begin(), value.end(), '+', ' ');
             if (query.contains(name) && name=="sig") duplicate_signature=true;
-            query[name] = decode_component(value,service=="table" && name=="$filter");
+            query[name] = decode(value,service=="table" && name=="$filter");
             if (end == string::npos) break;
             target.remove_prefix(end+1);
         }

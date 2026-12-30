@@ -61,6 +61,10 @@ export const checkArguments = async () => {
       ['--port', '0', '--blobPort', '0'],
       ['--service', 'blob', '--tablePort', '0'],
       ['--silent', '--accessLog'],
+      ['--oauth', 'basic'],
+      ['--cert', 'cert.pem'],
+      ['--cert', 'cert.pem', '--key', 'key.pem', '--pwd', 'unused'],
+      ['--versioning', '--accountConfigAsJson', '{}'],
       ['--accountConfigFilePath', 'a', '--accountConfigAsJson', '{}'],
       ['-l'],
       ['--location', '--silent'],
@@ -155,6 +159,7 @@ export const checkListeners = async () => {
         '127.0.0.1',
         '--queueHost',
         'localhost',
+        '--blobKeepAliveTimeout=42',
         '--blobPort=0',
         '--queuePort',
         '0',
@@ -175,8 +180,13 @@ export const checkListeners = async () => {
       ];
       const output = await withUnifiedCLI(cwd, flags, false, async (ports) => {
         for (const [i, port] of ports.entries()) {
+          const signature = ['sig', 's%69g', '%53%49%47'][i];
           const response = await fetch(
-            'http://127.0.0.1:' + port + '/devstoreaccount1?sig=do-not-print',
+            'http://127.0.0.1:' +
+              port +
+              '/devstoreaccount1?comp=list&' +
+              signature +
+              '=do-not-print',
             { headers: { Authorization: 'private-token' } }
           );
           await response.text();

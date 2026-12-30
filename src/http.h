@@ -42,6 +42,12 @@ using headers = std::vector<std::pair<string, string>>;
 /// @return Converted identifier.
 string lower(string_view value);
 
+/// Decode a URL component, rejecting control characters by default.
+/// @param text Encoded input.
+/// @param filter Allow the additional control characters accepted in Table filters.
+/// @return Decoded string.
+string decode(string_view text,bool filter=false);
+
 /// Parsed HTTP message head, valid for the duration of the handler.
 struct http_request {
     string method;  ///< HTTP verb.

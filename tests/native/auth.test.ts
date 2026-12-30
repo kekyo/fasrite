@@ -177,6 +177,13 @@ test('PFX credentials authenticate HTTPS and invalid passwords never start HTTP'
       ],
       { env: { ...process.env, TEST_PFX_PASS: password }, stdio: 'ignore' }
     );
+    const otherKey = root + '/other-key.pem';
+    execFileSync('openssl', ['genrsa', '-out', otherKey, '2048'], {
+      stdio: 'ignore',
+    });
+    await expect(
+      startServer('--cert', cert, '--key', otherKey)
+    ).rejects.toThrow('Server startup failed');
     await expect(
       startServer('--cert', pfx, '--pwd', 'bad-password')
     ).rejects.toThrow('Server startup failed');

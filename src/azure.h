@@ -142,11 +142,6 @@ bool skip_version_check(bool cli,string_view env);
 /// @return Whether basic OAuth is enabled.
 bool startup_oauth(string_view level);
 
-/// Decode a URL component, rejecting control characters.
-/// @param text Encoded input.
-/// @return Decoded string.
-string decode(string_view text);
-
 /// Encode text for an XML element or attribute.
 /// @param value Raw text.
 /// @return Escaped XML text.
