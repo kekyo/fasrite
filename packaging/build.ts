@@ -50,7 +50,15 @@ const inside = (t: Target, ...args: string[]) =>
   );
 
 const stageLinux = (t: Target) => {
-  if (t.cpu !== 'amd64') throw Error('No cross toolchain for ' + t.cpu);
+  if (t.os !== 'linux') throw Error('No Linux toolchain for ' + t.id);
+  const triple = {
+    amd64: 'x86_64-linux-gnu',
+    arm64: 'aarch64-linux-gnu',
+    armv7l: 'arm-linux-gnueabihf',
+    riscv64: 'riscv64-linux-gnu',
+    i686: 'i686-linux-gnu',
+  }[t.cpu];
+  const native = 'localhost/fasrite-build:' + t.dist + '-amd64';
   const base = {
     trixie: 'debian:trixie',
     noble: 'ubuntu:24.04',
@@ -66,19 +74,55 @@ const stageLinux = (t: Target) => {
     '--build-arg',
     'BASE=docker.io/amd64/' + base,
     '-t',
-    builder(t),
+    native,
     'packaging'
   );
+  if (t.cpu !== 'amd64')
+    run(
+      'podman',
+      'build',
+      '--layers',
+      '--pull=never',
+      '-f',
+      'packaging/Crossfile',
+      '--build-arg',
+      'BUILDER=' + native,
+      '--build-arg',
+      'ARCH=' + t.deb,
+      '--build-arg',
+      'TRIPLE=' + triple,
+      '-t',
+      builder(t),
+      'packaging'
+    );
   inside(
     t,
+    'env',
+    'PKG_CONFIG_LIBDIR=/usr/lib/' +
+      triple.replace('i686', 'i386') +
+      '/pkgconfig:/usr/share/pkgconfig',
     'make',
     jobs,
     'PREBUILT_VERSION=1',
     'OUT=/out',
-    'CPPCHECK=cppcheck',
+    'all',
+    ...(t.dist === 'trixie' ? ['/out/checksum', '/out/offset'] : []),
+    ...(t.cpu === 'amd64'
+      ? []
+      : ['CC=' + triple + '-gcc', 'CXX=' + triple + '-g++']),
+    'NATIVE_CPU=' +
+      {
+        amd64: 'x86_64',
+        arm64: 'aarch64',
+        armv7l: 'armv7l',
+        i686: 'i686',
+        riscv64: 'riscv64',
+      }[t.cpu],
     'CHECK_LEVEL=--suppress=normalCheckLevelMaxBranches'
   );
-  inside(t, 'bash', 'packaging/stage.sh');
+  inside(t, 'bash', 'packaging/stage.sh', triple);
+  if (t.dist === 'trixie')
+    inside(t, 'bash', '-ec', 'cd /out && ./checksum --verify && ./offset');
 };
 
 const stageWindows = (t: Target, stage: string) => {
@@ -213,7 +257,7 @@ const deb = async (t: Target) => {
   if (!t.deb) throw Error('No deb for ' + t.id);
   const dir = directory(t);
   rmSync(dir + '/deb', { recursive: true, force: true });
-  inside(t, 'bash', 'packaging/deb.sh');
+  inside(t, 'bash', 'packaging/deb.sh', t.deb);
   const dependencies = readFileSync(dir + '/shlibs', 'utf8').match(
     /^shlibs:Depends=(.+)$/m
   )?.[1];

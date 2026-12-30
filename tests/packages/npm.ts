@@ -23,7 +23,16 @@ import { smoke } from './smoke.ts';
 
 const dir = mkdtempSync(join(tmpdir(), 'global install '));
 const prefix = join(dir, 'prefix');
-const exe = join(prefix, 'bin/fasrite');
+const windows = process.platform === 'win32';
+const platform =
+  process.platform + '-' + (process.env.PACKAGE_ARCH ?? process.arch);
+const exe = join(prefix, windows ? 'fasrite.cmd' : 'bin/fasrite');
+const installed = join(prefix, windows ? '' : 'lib', 'node_modules/fasrite');
+const command = windows ? 'cmd.exe' : exe;
+const args = windows ? ['/d', '/c', 'fasrite.cmd'] : [];
+if (windows)
+  process.env.PATH =
+    prefix + ';' + join(process.execPath, '..') + ';' + process.env.PATH;
 const tarballs = new Map<string, Buffer>();
 const packages = new Map<string, object>();
 const requests = new Set<string>();
@@ -72,8 +81,9 @@ const publish = (root: string) => {
 };
 const npm = async (...args: string[]) =>
   await promisify(execFile)(
-    'npm',
+    process.env.PACKAGE_NPM_CLI ? process.execPath : 'npm',
     [
+      ...(process.env.PACKAGE_NPM_CLI ? [process.env.PACKAGE_NPM_CLI] : []),
       ...args,
       '-g',
       '--no-audit',
@@ -99,36 +109,51 @@ try {
   publish(previous ?? current);
   await npm('i', 'fasrite');
   const version = () =>
-    execFileSync(exe, ['--version'], { encoding: 'utf8' }).trim();
+    execFileSync(command, [...args, '--version'], { encoding: 'utf8' }).trim();
   const first = version();
   if (previous) publish(current);
   await npm('update', 'fasrite');
   if (previous) assert.notEqual(version(), first);
-  assert.equal(
-    version(),
-    execFileSync('build/package/trixie-amd64/stage/fasrite', ['--version'], {
-      encoding: 'utf8',
-    }).trim()
+  assert(
+    version().includes(
+      'fasrite ' +
+        JSON.parse(readFileSync(join(installed, 'package.json'), 'utf8'))
+          .version +
+        ' '
+    )
   );
-  for (const file of requests) assert.match(file, /^@?fasrite-(linux-x64-)?\d/);
+  for (const file of requests)
+    assert(
+      file.startsWith('@fasrite-' + platform + '-') || /^fasrite-\d/.test(file),
+      file
+    );
   assert.equal(requests.size, previous ? 4 : 2);
-  await smoke(exe, dir);
+  if (windows)
+    await smoke(
+      join(installed, 'fasrite.mjs'),
+      dir,
+      undefined,
+      process.execPath
+    );
+  else await smoke(exe, dir);
   assert.match(
-    execFileSync(exe, ['--help'], { encoding: 'utf8' }),
+    execFileSync(command, [...args, '--help'], { encoding: 'utf8' }),
     /Usage: fasrite/
   );
-  assert.equal(spawnSync(exe, ['--not-an-option']).status, 1);
+  assert.equal(spawnSync(command, [...args, '--not-an-option']).status, 1);
   await npm('uninstall', 'fasrite');
   assert(!existsSync(exe));
   assert(existsSync(join(dir, 'test data', 'blob')));
   // Some npm versions still install global optional packages with --omit.
   // Reproduce a missing optional dependency independently of that behavior.
   await npm('i', 'fasrite', '--omit=optional');
-  rmSync(
-    join(prefix, 'lib/node_modules/fasrite/node_modules/@fasrite/linux-x64'),
-    { recursive: true, force: true }
-  );
-  const missing = spawnSync(exe, ['--version'], { encoding: 'utf8' });
+  rmSync(join(installed, 'node_modules/@fasrite/' + platform), {
+    recursive: true,
+    force: true,
+  });
+  const missing = spawnSync(command, [...args, '--version'], {
+    encoding: 'utf8',
+  });
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /--include=optional/);
   await npm('uninstall', 'fasrite');

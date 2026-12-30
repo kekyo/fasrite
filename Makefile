@@ -139,6 +139,12 @@ $(OUT)/fasrite-test: $(OUT)/storage-test.o $(filter-out $(OUT)/storage.o,$(OBJEC
 $(OUT)/checksum: benchmarks/checksum.cpp $(OUT)/crc64.o
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
+$(OUT)/offset: tests/packages/offset.cpp $(OUT)/linux_io.o $(OUT)/extents.o
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
+
+$(WIN_OUT)/offset.exe: tests/packages/offset.cpp $(WIN_OUT)/extents.o Makefile
+	$(WIN_CXX) $(WIN_CPPFLAGS) $(CXXFLAGS) $(WIN_RUNTIME) $(filter-out Makefile,$^) $(WIN_LDLIBS) -o $@
+
 $(OUT)/restrict: tests/packages/restrict.c
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -Wall -Wextra $< -o $@
@@ -218,10 +224,13 @@ $(WIN_CACHE)/.installed: windows-packages$(if $(filter x86,$(WIN_CPU)),-x86).sha
 			printf '%s  %s\n' "$$digest" "$$package.tmp" | sha256sum --check -; \
 			mv "$$package.tmp" "$$package"; \
 		fi; \
-		tar --zstd -xf "$package" $(WIN_DIST); \
+		tar --zstd -xf "$$package" $(WIN_DIST); \
 	done < "$(abspath $<)"
 	@touch $@
 
+# MSYS2 libxml2 imports the DW2 runtime on x86. Mixing static and shared
+# unwinding state aborts even a caught exception in the executable.
+WIN_RUNTIME = -static-libstdc++ $(if $(filter x86,$(WIN_CPU)),-shared-libgcc,-static-libgcc)
 WIN_CXX ?= $(WIN_TRIPLE)-g++-posix
 WIN_CC ?= $(WIN_TRIPLE)-gcc-posix
 WIN_CPPFLAGS = -Isrc -isystem deps/cardio/include -isystem deps/llhttp/include -isystem deps/json/single_include \
@@ -243,26 +252,26 @@ $(WIN_OUT)/llhttp/%.o: deps/llhttp/src/%.c deps/llhttp/include/llhttp.h
 
 WIN_LDLIBS = -L$(WIN_PREFIX)/lib -lssl -lcrypto -lxml2 -lmswsock -lws2_32 -luser32
 
-$(WIN_OUT)/fasrite.exe: $(WIN_OBJECTS)
-	$(WIN_CXX) -static-libstdc++ -static-libgcc $^ $(WIN_LDLIBS) -o $@
+$(WIN_OUT)/fasrite.exe: $(WIN_OBJECTS) Makefile
+	$(WIN_CXX) $(WIN_RUNTIME) $(filter-out Makefile,$^) $(WIN_LDLIBS) -o $@
 
 $(WIN_OUT)/storage-test.o: src/storage.cpp
 	@mkdir -p $(@D)
 	$(WIN_CXX) $(WIN_CPPFLAGS) $(CXXFLAGS) -DFASRITE_TEST -MMD -MP -c $< -o $@
 
-$(WIN_OUT)/fasrite-test.exe: $(WIN_OUT)/storage-test.o $(filter-out $(WIN_OUT)/storage.o,$(WIN_OBJECTS))
-	$(WIN_CXX) -static-libstdc++ -static-libgcc $^ $(WIN_LDLIBS) -o $@
+$(WIN_OUT)/fasrite-test.exe: $(WIN_OUT)/storage-test.o $(filter-out $(WIN_OUT)/storage.o,$(WIN_OBJECTS)) Makefile
+	$(WIN_CXX) $(WIN_RUNTIME) $(filter-out Makefile,$^) $(WIN_LDLIBS) -o $@
 
-$(WIN_OUT)/native-driver.exe: tests/compatibility/adapter/native.cpp $(filter-out $(WIN_OUT)/main.o,$(WIN_OBJECTS))
-	$(WIN_CXX) $(WIN_CPPFLAGS) $(CXXFLAGS) -static-libstdc++ -static-libgcc $^ $(WIN_LDLIBS) -o $@
+$(WIN_OUT)/native-driver.exe: tests/compatibility/adapter/native.cpp $(filter-out $(WIN_OUT)/main.o,$(WIN_OBJECTS)) Makefile
+	$(WIN_CXX) $(WIN_CPPFLAGS) $(CXXFLAGS) $(WIN_RUNTIME) $(filter-out Makefile,$^) $(WIN_LDLIBS) -o $@
 
 -include $(WIN_OBJECTS:.o=.d) $(WIN_OUT)/storage-test.d
 
 .PHONY: windows-runtime windows-tests test-wine
 windows-tests: windows-runtime $(WIN_OUT)/fasrite-test.exe $(WIN_OUT)/native-driver.exe $(WIN_OUT)/checksum.exe
 
-$(WIN_OUT)/checksum.exe: benchmarks/checksum.cpp $(WIN_OUT)/crc64.o
-	$(WIN_CXX) $(WIN_CPPFLAGS) $(CXXFLAGS) -static-libstdc++ -static-libgcc $^ $(WIN_LDLIBS) -o $@
+$(WIN_OUT)/checksum.exe: benchmarks/checksum.cpp $(WIN_OUT)/crc64.o Makefile
+	$(WIN_CXX) $(WIN_CPPFLAGS) $(CXXFLAGS) $(WIN_RUNTIME) $(filter-out Makefile,$^) $(WIN_LDLIBS) -o $@
 
 .PHONY: test-simd
 test-simd: $(OUT)/checksum
@@ -271,6 +280,9 @@ test-simd: $(OUT)/checksum
 	qemu-x86_64 -cpu max,-pclmulqdq $< --expect-table
 
 windows-runtime: windows
+ifeq ($(WIN_CPU),x86)
+	cp "$$($(WIN_CXX) -print-file-name=libgcc_s_dw2-1.dll)" $(WIN_OUT)/
+endif
 	cp "$$($(WIN_CXX) -print-file-name=libwinpthread-1.dll)" $(WIN_OUT)/
 	cp $(addprefix $(WIN_PREFIX)/bin/,libcrypto-3$(WIN_SUFFIX).dll libssl-3$(WIN_SUFFIX).dll libxml2-2.dll liblzma-5.dll libiconv-2.dll zlib1.dll) $(WIN_OUT)/
 

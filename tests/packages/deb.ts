@@ -40,6 +40,8 @@ for (const file of process.argv.slice(2)) {
     ...ports.flatMap((p) => ['-p', '127.0.0.1::' + p]),
     '-v',
     resolve(file) + ':/tmp/current.deb:ro',
+    '-v',
+    resolve('packaging/multiarch.sh') + ':/tmp/multiarch.sh:ro',
     'docker.io/amd64/' + base,
     'sleep',
     'infinity'
@@ -47,7 +49,7 @@ for (const file of process.argv.slice(2)) {
   try {
     const inside = (...args: string[]) =>
       run('exec', '-e', 'DEBIAN_FRONTEND=noninteractive', id, ...args);
-    if (arch !== 'amd64') inside('dpkg', '--add-architecture', arch);
+    if (arch !== 'amd64') inside('bash', '/tmp/multiarch.sh', arch);
     inside('apt-get', 'update', '-qq');
     const mapped = ports.map((p) =>
       Number(run('port', id, String(p)).split(':').at(-1))

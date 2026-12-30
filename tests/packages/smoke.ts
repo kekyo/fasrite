@@ -5,7 +5,7 @@
 //
 
 import assert from 'node:assert/strict';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -53,21 +53,30 @@ export const exercise = async (
  * @param executable Absolute path to the installed program.
  * @param cwd Disposable data directory.
  * @param restricted Optional test filter to deny ring setup on selected starts.
+ * @param runner Explicit emulator for formats not matched by binfmt_misc.
  */
 export const smoke = async (
   executable: string,
   cwd: string,
-  restricted?: { filter: string; write: boolean }
+  restricted?: { filter: string; write: boolean },
+  runner?: string
 ) => {
   const win = executable.endsWith('.exe') && process.platform !== 'win32';
-  const command = win ? 'wine' : executable;
-  const options = win ? [executable] : [];
+  const command = runner ?? (win ? 'wine' : executable);
+  const options = win || runner ? [executable] : [];
   const env = { ...process.env, LD_LIBRARY_PATH: undefined, WINEDEBUG: '-all' };
   const banner = execFileSync(command, [...options, '--version'], {
     cwd,
     env,
     encoding: 'utf8',
   }).trim();
+  const invalid = spawnSync(command, [...options, '--unknown-option'], {
+    cwd,
+    env,
+    encoding: 'utf8',
+  });
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /Unknown option/);
   const versions = [
     ...readFileSync('build/generated/version.h', 'utf8').matchAll(
       /define \w+ "([^"]+)"/g
@@ -113,7 +122,14 @@ export const smoke = async (
       assert.equal(ports.length, 3);
       await exercise(ports, write);
     } finally {
-      child.kill();
+      if (
+        process.platform === 'win32' &&
+        runner &&
+        child.pid &&
+        child.exitCode === null
+      )
+        execFileSync('taskkill.exe', ['/pid', String(child.pid), '/t', '/f']);
+      else child.kill();
       await exit;
       clearTimeout(timer);
     }

@@ -15,8 +15,14 @@ import { exercise } from './smoke.ts';
 
 const engine = process.env.ENGINE ?? 'podman';
 const image = process.argv[2] ?? 'localhost/fasrite:dev';
-const run = (...args: string[]) =>
-  execFileSync(engine, args, { encoding: 'utf8', timeout: 60000 }).trim();
+const run = (...args: string[]) => {
+  if (args[0] === 'run' && process.env.PLATFORM)
+    args.splice(1, 0, '--platform', process.env.PLATFORM);
+  return execFileSync(engine, args, {
+    encoding: 'utf8',
+    timeout: 60000,
+  }).trim();
+};
 const root = mkdtempSync(join(tmpdir(), 'fasrite image '));
 const volume = run('volume', 'create');
 const hosts = [
