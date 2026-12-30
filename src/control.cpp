@@ -141,7 +141,9 @@ promise<bool> handle_control(storage& store,context& ctx,body_reader& in,respons
         auto text=co_await read_text(in);
         if (req.method=="GET") {
             auto found=store.rows.find("@service");
-            string body=found==store.rows.end()?"<StorageServiceProperties><Cors/></StorageServiceProperties>":found->second.fields.at("xml");
+            string body=found==store.rows.end()?
+                "<StorageServiceProperties><Logging><Version>1.0</Version><Delete>false</Delete><Read>false</Read><Write>false</Write>"
+                "<RetentionPolicy><Enabled>false</Enabled></RetentionPolicy></Logging><Cors/></StorageServiceProperties>":found->second.fields.at("xml");
             co_await out.reply(200,body,ctx.common+"Content-Type: application/xml\r\n");
         } else if (req.method=="PUT") {
             changes batch;

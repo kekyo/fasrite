@@ -104,7 +104,7 @@ void validate_property(const entity& row,const string& key) {
 
 static bool compare(const value& a,const string& op,const value& b) {
     int order;
-    if (a.index()==0 || b.index()==0) return op=="eq"?a.index()==b.index():op=="ne" && a.index()!=b.index();
+    if (a.index()==0 || b.index()==0) return op=="eq" && a.index()==b.index();
     if ((a.index()==2 || a.index()==3) && (b.index()==2 || b.index()==3)) {
         auto number=[](const value& x)->long double {
             if (auto p=std::get_if<int64_t>(&x)) return *p;
@@ -148,7 +148,7 @@ class filter_parser {
         space();
         if (input.starts_with('\'')) return "s"+ordinal(quoted_value(input));
         auto word=token();
-        if (word=="true" || word=="false") return word=="true";
+        if (lower(word)=="true" || lower(word)=="false") return lower(word)=="true";
         if (word=="null") return {};
         if (word=="datetime") return date_key(quoted_value(input));
         if (word=="guid") return "g"+lower(quoted_value(input));
@@ -179,19 +179,26 @@ class filter_parser {
             auto p=term();
             return {[test=std::move(p.matches)](const entity& e){return !test(e);},{}};
         }
-        auto key=token(),op=token();
+        auto key=token();
+        if (lower(key)=="true" || lower(key)=="false")
+            return {[result=lower(key)=="true"](const entity&){return result;},{}};
+        auto op=token();
         if (op!="lt" && op!="gt" && op!="le" && op!="ge" && op!="ne" && op!="eq") throw http_error{400,"InvalidInput"};
         auto rhs=literal();
         std::optional<string> pk;
         if (key=="PartitionKey" && op=="eq" && std::holds_alternative<string>(rhs) && std::get<string>(rhs).starts_with('s'))
             pk=std::get<string>(rhs).substr(1);
-        return {[key,op,rhs](const entity& e){return compare(property(e,key),op,rhs);},pk};
+        std::optional<string> first;
+        if (key=="RowKey" && (op=="eq" || op=="ge" || op=="gt") && std::holds_alternative<string>(rhs) && std::get<string>(rhs).starts_with('s'))
+            first=std::get<string>(rhs).substr(1);
+        return {[key,op,rhs](const entity& e){return compare(property(e,key),op,rhs);},pk,first};
     }
     predicate conjunction() {
         auto result=term();
         while (consume("and")) {
             auto next=term();
             if (next.partition) result.partition=next.partition;
+            if (next.first_row) result.first_row=std::max(result.first_row,next.first_row);
             result.matches=[a=std::move(result.matches),b=std::move(next.matches)](const entity& e){return a(e)&&b(e);};
         }
         return result;
@@ -201,6 +208,7 @@ class filter_parser {
         while (consume("or")) {
             auto next=conjunction();
             result.partition.reset();
+            result.first_row.reset();
             result.matches=[a=std::move(result.matches),b=std::move(next.matches)](const entity& e){return a(e)||b(e);};
         }
         return result;

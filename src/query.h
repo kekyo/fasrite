@@ -19,6 +19,7 @@ string quoted_value(string_view& input);
 struct predicate {
     std::function<bool(const entity&)> matches; ///< Expression evaluator.
     std::optional<string> partition; ///< Known partition equality, when safe to restrict the search.
+    std::optional<string> first_row{}; ///< Inclusive lower bound within a known partition.
 };
 
 /// Compile the supported logical expressions and typed comparisons.

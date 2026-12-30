@@ -7,6 +7,10 @@
 namespace fasrite {
 static const string json_content="Content-Type: application/json;odata=minimalmetadata;charset=utf-8\r\n";
 
+struct table_value {
+    entity data;
+};
+
 string table_error(const http_error& error,const string& id,const string& prefix) {
     static const properties messages={
         {"ResourceNotFound","The specified resource does not exist."},
@@ -15,6 +19,9 @@ string table_error(const http_error& error,const string& id,const string& prefix
         {"EntityAlreadyExists","The specified entity already exists."},
         {"UpdateConditionNotSatisfied","The update condition specified in the request was not satisfied."},
         {"InvalidInput","One of the request inputs is not valid."},
+        {"PropertyValueTooLarge","The property value exceeds the maximum allowed size."},
+        {"RequestBodyTooLarge","The request body is too large and exceeds the maximum permissible limit."},
+        {"EntityTooLarge","The entity is larger than the maximum allowed size (1MB)."},
         {"InvalidCorsRequest","A required CORS header is not present."},
         {"CorsPreflightFailure","CORS not enabled or no matching rule found for this request."},
         {"InvalidResourceName","The specified resource name contains invalid characters."},
@@ -48,7 +55,6 @@ struct table_reply {
 };
 
 static entity parse_object(const string& body) {
-    if (body.size()>1024*1024) throw http_error{413,"RequestBodyTooLarge"};
     auto data=entity::parse(body,nullptr,false);
     if (!data.is_object()) throw http_error{400,"InvalidInput"};
     return data;
@@ -111,6 +117,7 @@ static entity present(const context& ctx,const string& name,const entity& data,c
         auto column=key.substr(0,key.find("@odata.type"));
         if (!select.empty() && cols.find(","+column+",")==string::npos) continue;
         if (!minimal(ctx) && key.ends_with("@odata.type")) continue;
+        if (key=="Timestamp@odata.type" && ctx.req.get("accept").find("fullmetadata")==string_view::npos) continue;
         output[key]=v;
     }
     if (minimal(ctx)) {
@@ -133,6 +140,7 @@ static table_reply query(const storage& store,const context& ctx,const string& n
     auto prefix=root;
     if (!tables && filter.partition) prefix+=*filter.partition+"/";
     auto start=prefix;
+    if (!tables && filter.partition && filter.first_row) start+=*filter.first_row;
     if (tables) start+=lower(get(ctx.query,"nexttablename"));
     else if (ctx.query.contains("nextpartitionkey")) {
         auto next=root+ordinal(unbase64(ctx.query.at("nextpartitionkey")))+"/"+ordinal(unbase64(get(ctx.query,"nextrowkey")));
@@ -152,7 +160,7 @@ static table_reply query(const storage& store,const context& ctx,const string& n
     array=entity::array();
     for (auto it=store.rows.lower_bound(start);it!=store.rows.end() && it->first.starts_with(prefix);++it) {
         const auto& f=it->second.fields;
-        auto data=entity::parse(f.at("json"));
+        const auto& data=it->second.decoded->data;
         if (!filter.matches(data)) continue;
         if (array.size()==limit) {
             if (tables) reply.headers+="x-ms-continuation-NextTableName: "+property_string(data,"TableName")+"\r\n";
@@ -198,12 +206,13 @@ static table_reply tables(const storage& store,const context& ctx,const string& 
         record row;
         entity data={{"TableName",name}};
         row.fields["json"]=data.dump();
+        row.decoded=std::make_shared<table_value>(data);
         batch[key]=std::move(row);
         reply.headers+="Location: "+endpoint(ctx)+path_of("Tables",data)+"\r\n";
         if (ctx.req.get("prefer")!="return-no-content") reply.json(ctx,201,present(ctx,"Tables",data,{},false));
     } else {
         if (it==store.rows.end()) throw http_error{404,"ResourceNotFound"};
-        if (method=="GET") reply.json(ctx,200,present(ctx,"Tables",entity::parse(it->second.fields.at("json")),{},false));
+        if (method=="GET") reply.json(ctx,200,present(ctx,"Tables",it->second.decoded->data,{},false));
         else if (method=="DELETE") {
             auto root="e/"+lower(name)+"/";
             for (auto pos=store.rows.lower_bound(root);pos!=store.rows.end() && pos->first.starts_with(root);++pos)
@@ -282,7 +291,7 @@ static table_reply operate(const storage& store,const context& ctx,const string&
         auto& fields=it->second.fields;
         const auto& etag=fields.at("etag");
         reply.headers+="ETag: "+etag+"\r\n";
-        reply.json(ctx,200,present(ctx,name,entity::parse(fields.at("json")),etag,false));
+        reply.json(ctx,200,present(ctx,name,it->second.decoded->data,etag,false));
         return reply;
     }
     if (method=="DELETE") {
@@ -291,13 +300,23 @@ static table_reply operate(const storage& store,const context& ctx,const string&
         return reply;
     }
     if (!write) throw http_error{405,"MethodNotAllowed"};
-    auto row=merge && exists?entity::parse(it->second.fields.at("json")):entity::object();
+    auto row=merge && exists?it->second.decoded->data:entity::object();
     for (auto& [field,value]:data.items()) {
         if (field.starts_with("odata.") || field.ends_with("@odata.type") || field=="Timestamp" || value.is_null()) continue;
         if (field.empty() || field.size()>255 || field.find_first_of("-/\\#?")!=string::npos)
             throw http_error{400,"PropertyNameInvalid"};
         string type=field+"@odata.type";
         if (data.contains(type) && !data.at(type).is_string()) throw http_error{400,"InvalidInput"};
+        if (value.is_string() && data.contains(type)) {
+            auto input=value.get<string>();
+            if (data.at(type)=="Edm.Boolean" && (input=="true" || input=="false")) value=input=="true";
+            if (data.at(type)=="Edm.Int32") {
+                int32_t number;
+                auto [end,err]=std::from_chars(input.data(),input.data()+input.size(),number);
+                if (err!=std::errc{} || end!=input.data()+input.size()) throw http_error{400,"InvalidInput"};
+                value=number;
+            }
+        }
         validate_property(data,field);
         row[field]=value;
         if (data.contains(type)) row[type]=data.at(type);
@@ -316,6 +335,7 @@ static table_reply operate(const storage& store,const context& ctx,const string&
     saved.fields["json"]=row.dump();
     if (saved.fields.at("json").size()>1024*1024) throw http_error{400,"EntityTooLarge"};
     saved.fields["etag"]=etag;
+    saved.decoded=std::make_shared<table_value>(row);
     batch[key]=std::move(saved);
     reply.headers+="ETag: "+etag+"\r\n";
     if (inserting) {
@@ -364,6 +384,10 @@ static promise<void> serve_table(storage& store,const context& ctx,body_reader& 
 }
 
 handler table_service(storage& store) {
+    for (auto& [key,row]:store.rows) {
+        if (key.starts_with("e/") || key.starts_with("t/"))
+            row.decoded=std::make_shared<table_value>(entity::parse(row.fields.at("json")));
+    }
     return azure_service(store,[&store](const context& ctx,body_reader& in,response_writer& out) {
         return serve_table(store,ctx,in,out);
     },"table");

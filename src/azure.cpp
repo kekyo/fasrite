@@ -420,15 +420,17 @@ void context::authenticate(string_view service,const storage& store) const {
         bool lite=actual.starts_with("SharedKeyLite ");
         if (lite) text.clear();
         else text+=string(req.get("content-md5"))+"\n"+string(req.get("content-type"))+"\n";
-        text+=timestamp+"\n/"+string(account)+raw_path;
-        if (query.contains("comp")) text+="?comp="+query.at("comp");
-        if (secondary && !lower(req.get("host")).starts_with(string(account)+"-secondary.")) {
-            auto original=text;
-            original.insert(original.rfind("\n/"+string(account)+raw_path)+3+2*account.size(),"-secondary");
-            if (actual==(lite?"SharedKeyLite ":"SharedKey ")+string(account)+":"+sign(original)) return;
-        }
-        verify(actual,(lite?"SharedKeyLite ":"SharedKey ")+string(account)+":"+sign(text));
-        return;
+        text+=timestamp+"\n/"+string(account);
+        auto match=[&](const string& path) {
+            auto input=text+path;
+            if (query.contains("comp")) input+="?comp="+query.at("comp");
+            const string expected=(lite?"SharedKeyLite ":"SharedKey ")+string(account)+":"+sign(input);
+            return expected.size()==actual.size() && CRYPTO_memcmp(actual.data(),expected.data(),expected.size())==0;
+        };
+        if (match(raw_path) || (raw_path.ends_with('/') && match(raw_path.substr(0,raw_path.size()-1)))) return;
+        if (secondary && raw_path.starts_with("/"+string(account)) &&
+            match(string(raw_path).insert(account.size()+1,"-secondary"))) return;
+        throw http_error{403,"AuthorizationFailure"};
     }
     for (string_view name : {"content-encoding","content-language","content-length","content-md5",
         "content-type","date","if-modified-since","if-match","if-none-match","if-unmodified-since","range"}) {
@@ -465,6 +467,9 @@ handler azure_service(storage& store,std::function<promise<void>(const context&,
         context ctx(req,service);
         http_error failure{};
         try {
+            auto version=req.get("x-ms-version");
+            if (!version.empty() && (version.size()!=10 || version[4]!='-' || version[7]!='-' ||
+                version.find_first_not_of("0123456789-")!=string_view::npos)) throw http_error{400,"InvalidHeaderValue"};
             if (req.method!="OPTIONS") ctx.authenticate(service,store);
             if (co_await handle_control(store,ctx,in,out)) co_return;
             co_await operation(ctx, in, out);

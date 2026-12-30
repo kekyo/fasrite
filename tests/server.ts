@@ -11,7 +11,8 @@ export const launchServer = (args: string[]) => {
   const wine = process.env.FASRITE_WINE === '1';
   const command = wine
     ? 'wine'
-    : resolve(import.meta.dirname, '../build/fasrite');
+    : (process.env.FASRITE_BINARY ??
+      resolve(import.meta.dirname, '../build/fasrite'));
   const argv = wine
     ? [
         resolve(import.meta.dirname, '../build/windows/fasrite.exe'),

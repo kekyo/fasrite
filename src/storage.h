@@ -8,6 +8,7 @@ namespace fasrite {
 /// Metadata and query-string values indexed by name.
 using properties = std::map<string, string, std::less<>>;
 struct allocation;
+struct table_value;
 using free_ranges = std::map<uint64_t,uint64_t>;
 
 /// One immutable slice of a payload.
@@ -24,6 +25,7 @@ struct record {
     properties fields; ///< Persisted service properties.
     std::vector<extent> chunks; ///< Payload in logical order.
     uint64_t size = 0; ///< Logical byte length.
+    std::shared_ptr<const table_value> decoded{}; ///< Typed Table data, rebuilt from the journal on restart.
 };
 
 /// Transaction mapping a key to either a replacement record or a deletion.
