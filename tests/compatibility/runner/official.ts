@@ -72,6 +72,7 @@ for (const suite of inventory) {
   const native =
     [
       'blob/conditions',
+      'blob/utils',
       'table/unit/serialization.unit',
       'table/unit/deserialization.unit',
     ].includes(name) && process.env.FASRITE_WINE !== '1';

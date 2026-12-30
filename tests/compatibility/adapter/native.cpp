@@ -1,4 +1,5 @@
 #include "conditions.h"
+#include "blob.h"
 #include "multipart.h"
 #include "table.h"
 #include <iostream>
@@ -112,6 +113,38 @@ static json invoke(const string& op,const json& args) {
         if (r.at("exist")) target=condition_resource{r.at("etag").get<string>(),seconds(r,"lastModified").value()};
         validate_conditions(spec,target,op=="read");
         return nullptr;
+    }
+    if (op=="metadata") {
+        const auto& pairs=args.at("headers");
+        http_request req;
+        for (size_t i=0;i<pairs.size();i+=2)
+            req.fields.emplace_back(pairs.at(i).get<string>(),pairs.at(i+1).get<string>());
+        record row;
+        set_metadata(req,row);
+        json result;
+        for (auto& [name,value]:row.fields) result[name.substr(10)]=value;
+        return result;
+    }
+    if (op=="blank") return blank(args.contains("value") && args.at("value").is_string()?args.at("value").get<string>():"");
+    if (op=="date") {
+        std::variant<std::monostate,string,int64_t> input;
+        if (args.contains("instant")) input=args.at("instant").get<int64_t>();
+        if (auto it=args.find("value");it!=args.end() && it->is_string()) input=it->get<string>();
+        auto result=blob_date(input);
+        if (result) return *result;
+        return nullptr;
+    }
+    if (op=="timestamp") return valid_version(args.at("value").get<string>());
+    if (op=="crc" || op=="md5" || op=="streamCrc" || op=="validate") {
+        http_request req;
+        if (auto it=args.find("expected");it!=args.end()) {
+            if (it->contains("md5")) req.fields.emplace_back("Content-MD5",it->at("md5").get<string>());
+            if (it->contains("crc64")) req.fields.emplace_back("x-ms-content-crc64",it->at("crc64").get<string>());
+        }
+        std::vector<string> chunks;
+        for (const auto& chunk:args.at("chunks")) chunks.push_back(unbase64(chunk.get<string>()));
+        auto [md5,crc]=blob_checksums(req,chunks);
+        return json{{"md5",md5},{"crc64",crc}};
     }
     for (auto name:{"header","path","int64","present","encode","boundary","decode"})
         if (op==name) return table_request(op,args);

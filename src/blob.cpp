@@ -1,5 +1,5 @@
 #include <libxml/parser.h>
-#include "azure.h"
+#include "blob.h"
 #include "conditions.h"
 #include "metrics.h"
 #include "lease.h"
@@ -18,6 +18,24 @@ static void stamp(record& row) {
 }
 
 
+
+// Only transactional hashes allow omitted Base64 padding. Account keys,
+// signatures and other fields continue to use the strict decoder.
+static bool matches_digest(string_view value,const string& encoded,const http_error& malformed) {
+    if (value==encoded) return true;
+    if (value.size()>encoded.size() || value.size()+2<encoded.size()) throw malformed;
+    string padded(value);
+    padded.append(encoded.size()-padded.size(),'=');
+    string decoded;
+    try {
+        decoded=unbase64(padded);
+    } catch (const http_error&) {
+        throw malformed;
+    }
+    auto expected=unbase64(encoded);
+    if (decoded.size()!=expected.size()) throw malformed;
+    return decoded==expected;
+}
 
 class checksums {
     std::unique_ptr<EVP_MD_CTX,decltype(&EVP_MD_CTX_free)> md{EVP_MD_CTX_new(),EVP_MD_CTX_free};
@@ -52,19 +70,26 @@ public:
             throw http_error{400,"BothCrc64AndMd5HeaderPresent"};
         for (auto value:{expected,source_md5}) {
             if (value.empty()) continue;
-            if (value.size()!=24 || !value.ends_with("==")) throw http_error{400,"InvalidMd5"};
-            if (value!=hash) throw http_error{400,"Md5Mismatch"};
+            if (!matches_digest(value,hash,{400,"InvalidMd5"})) throw http_error{400,"Md5Mismatch"};
         }
         for (auto value:{expected_crc,source_crc}) {
             if (value.empty()) continue;
-            if (value.size()!=12 || !value.ends_with('='))
-                throw http_error{400,"InvalidHeaderValue",value==source_crc?"x-ms-source-content-crc64":"x-ms-content-crc64"};
-            if (value!=encoded_crc) throw http_error{400,"Crc64Mismatch"};
+            if (!matches_digest(value,encoded_crc,{400,"InvalidHeaderValue",
+                    value==source_crc?"x-ms-source-content-crc64":"x-ms-content-crc64"}))
+                throw http_error{400,"Crc64Mismatch"};
         }
         row.fields["@crc"]=encoded_crc;
         row.fields["Content-MD5"]=hash;
     }
 };
+
+std::pair<string,string> blob_checksums(const http_request& req,const std::vector<string>& chunks) {
+    checksums hash;
+    for (auto& bytes:chunks) hash.add(bytes);
+    record result;
+    hash.finish(req,result,false);
+    return {result.fields.at("Content-MD5"),result.fields.at("@crc")};
+}
 
 static string integrity_headers(const http_request& req,const record& row) {
     string result="Content-MD5: "+get(row.fields,"Content-MD5")+"\r\n";
@@ -471,14 +496,29 @@ static promise<void> download(storage& store, const context& ctx, record row, re
     if (ctx.req.method=="GET") co_await store.send(row,out);
 }
 
-static bool valid_version(const string& version) {
-    if (version.size()!=28 || version[19]!='.' || version[27]!='Z' ||
-        version.find_first_not_of("0123456789",20)!=27) return false;
+bool blank(string_view value) {
+    return value.find_first_not_of(" \t\r\n\v\f")==string_view::npos;
+}
+
+std::optional<int64_t> blob_date(const std::variant<std::monostate,string,int64_t>& value) {
+    if (auto instant=std::get_if<int64_t>(&value)) return *instant;
+    auto date=std::get_if<string>(&value);
+    if (!date || blank(*date) || date->size()<20 || date->back()!='Z') return {};
     std::tm tm{};
-    auto end=strptime(version.c_str(),"%Y-%m-%dT%H:%M:%S",&tm);
-    if (!end || end!=version.c_str()+19) return false;
+    auto end=strptime(date->c_str(),"%Y-%m-%dT%H:%M:%S",&tm);
+    if (!end || end!=date->c_str()+19) return {};
     auto time=timegm(&tm);
-    return iso_date(std::chrono::system_clock::from_time_t(time)).substr(0,19)==version.substr(0,19);
+    if (iso_date(std::chrono::system_clock::from_time_t(time)).substr(0,19)!=date->substr(0,19)) return {};
+    int64_t result=int64_t(time)*1000;
+    if (date->size()==20) return result;
+    if ((*date)[19]!='.' || date->size()<22 || date->find_first_not_of("0123456789",20)!=date->size()-1) return {};
+    int scale=100;
+    for (size_t i=20;i<date->size()-1 && scale;i++,scale/=10) result+=((*date)[i]-'0')*scale;
+    return result;
+}
+
+bool valid_version(const string& version) {
+    return version.size()==28 && blob_date(version).has_value();
 }
 
 // Pin a local source. Never fetch a URL supplied by the request or resolve

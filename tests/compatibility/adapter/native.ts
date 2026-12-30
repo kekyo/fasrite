@@ -33,7 +33,11 @@ const invoke = (op: string, args: object) => {
     throw Error('Mismatched native reply');
   calls.push(op);
   if (reply.error)
-    throw Object.assign(Error(reply.error.storageErrorMessage), reply.error);
+    throw Object.assign(
+      Error(reply.error.storageErrorMessage),
+      { name: 'StorageError' },
+      reply.error
+    );
   return reply.result;
 };
 
@@ -86,6 +90,51 @@ const conditions = () => {
   }
 };
 if (process.env.FASRITE_NATIVE_SUITE === 'blob/conditions') conditions();
+
+const readChunks = async (stream: AsyncIterable<Buffer | string>) => {
+  const chunks: string[] = [];
+  for await (const data of stream)
+    chunks.push(Buffer.from(data).toString('base64'));
+  return chunks;
+};
+
+if (process.env.FASRITE_NATIVE_SUITE === 'blob/utils') {
+  const common = load('./dist/src/common/utils/utils.js');
+  const blob = load('./dist/src/blob/utils/utils.js');
+  common.convertRawHeadersToMetadata = (headers: string[] = []) =>
+    invoke('metadata', { headers }) ?? undefined;
+  common.getCRC64FromString = (text: string) =>
+    Buffer.from(
+      invoke('crc', { chunks: [Buffer.from(text).toString('base64')] }).crc64,
+      'base64'
+    );
+  common.getMD5FromString = async (text: string) =>
+    Buffer.from(
+      invoke('md5', { chunks: [Buffer.from(text).toString('base64')] }).md5,
+      'base64'
+    );
+  common.getCRC64FromStream = async (stream: AsyncIterable<Buffer>) =>
+    Buffer.from(
+      invoke('streamCrc', { chunks: await readChunks(stream) }).crc64,
+      'base64'
+    );
+  blob.computeAndValidateTransactionalChecksums = async (
+    stream: AsyncIterable<Buffer>,
+    expected: object
+  ) => invoke('validate', { chunks: await readChunks(stream), expected });
+  blob.isNullOrWhitespace = (value?: string) => invoke('blank', { value });
+  blob.isValidBlobTimestamp = (value: string) => invoke('timestamp', { value });
+  blob.parseDateFromAssumedString = (value: unknown) => {
+    const instant = invoke(
+      'date',
+      value instanceof Date ? { instant: value.getTime() } : { value }
+    );
+    if (instant === null) return undefined;
+    return value instanceof Date && value.getTime() === instant
+      ? value
+      : new Date(instant);
+  };
+}
 
 type BatchRequest = { getUrl(): string; getBody(): string };
 type BatchResponse = {

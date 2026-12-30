@@ -138,7 +138,8 @@ void set_properties(const http_request& req, record& row) {
             !std::all_of(property.begin(), property.end(), [](unsigned char c) {
                 return std::isalnum(c) || c == '_';
             })) throw http_error{400, "InvalidMetadata"};
-        row.fields[key] = value;
+        auto [entry,inserted]=row.fields.try_emplace(key,value);
+        if (!inserted) entry->second+=","+value;
     }
 }
 

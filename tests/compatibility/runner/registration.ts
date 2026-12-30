@@ -20,6 +20,22 @@ export const verifiedTarget = (
   line: number
 ) => {
   if (!line || !calls.length) return false;
+  if (suite === 'blob/utils')
+    return calls.includes(
+      line < 73
+        ? 'metadata'
+        : line < 92
+          ? 'blank'
+          : line < 122
+            ? 'timestamp'
+            : line < 177
+              ? 'date'
+              : line < 188
+                ? 'crc'
+                : line < 241
+                  ? 'streamCrc'
+                  : 'validate'
+    );
   if (suite === 'blob/conditions')
     return calls.includes(
       line < 102
