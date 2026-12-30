@@ -62,6 +62,10 @@ bench-stream: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 compatibility-all: build/fasrite build/batch-driver deps/azurite/dist/tests/blob/apis/blockblob.test.js inventory
 	SERVICE=all SUITE=all node tests/compatibility/runner/official.ts
 
+.PHONY: compatibility-report
+compatibility-report:
+	node tests/compatibility/runner/summary.ts
+
 # Cross compile against the mingw64 OpenSSL and libxml2 development packages.
 # An explicit WIN_PREFIX selects an already provisioned development tree.
 WIN_CACHE ?= build/cross

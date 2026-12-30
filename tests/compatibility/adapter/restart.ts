@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { startServer } from '../../server.ts';
 
 const load = createRequire(
@@ -6,10 +7,11 @@ const load = createRequire(
 );
 // This test instantiates BlobServer directly. Each start creates a new native
 // process. Reusing the service directory is the only way to retain its data.
+const state = await mkdtemp('restart-');
 class RestartServer {
   server?: Awaited<ReturnType<typeof startServer>>;
   async start() {
-    this.server = await startServer('--location', 'state');
+    this.server = await startServer('--location', state);
     process.env.FASRITE_ACTIVE_PORT = String(this.server.port);
   }
   getHttpServerAddress() {
@@ -19,6 +21,10 @@ class RestartServer {
   async close() {
     await this.server?.stop();
     this.server = undefined;
+  }
+  async clean() {
+    await this.close();
+    await rm(state, { recursive: true, force: true });
   }
 }
 load('./dist/src/blob/BlobServer.js').default = RestartServer;
