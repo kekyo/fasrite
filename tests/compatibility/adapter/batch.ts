@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { rename, writeFile } from 'node:fs/promises';
+import type { Writable } from 'node:stream';
 import { createInterface } from 'node:readline';
 
 /** The account model supplied by the official Blob factory. */
@@ -17,16 +17,14 @@ type Call = { id: string; account: string; method: string; path: string };
  */
 export const batchServer = (driver: string, store: AccountStore) => {
   const config = { host: '127.0.0.1', port: 0 };
+  let commands: Writable;
   const resume = async (call: Call, account: string) => {
     if (account !== call.account || !/^[a-f0-9-]+$/.test(call.id))
       throw new Error('Invalid native callback');
     const isBlobVersioningEnabled =
       await store.isBlobVersioningEnabled(account);
-    await writeFile(
-      call.id + '.tmp',
-      JSON.stringify({ isBlobVersioningEnabled })
-    );
-    await rename(call.id + '.tmp', call.id + '.reply');
+    if (!commands.write(call.id + (isBlobVersioningEnabled ? '1' : '0') + '\n'))
+      await once(commands, 'drain');
   };
   const metadataStore = { deleteBlob: resume };
   let stop: (() => Promise<void>) | undefined;
@@ -38,9 +36,10 @@ export const batchServer = (driver: string, store: AccountStore) => {
         driver,
         process.env.FASRITE_MODE === 'file' ? ['batch-state'] : [],
         {
-          stdio: ['ignore', 'pipe', 'inherit'],
+          stdio: ['pipe', 'pipe', 'inherit'],
         }
       );
+      commands = child.stdin;
       const kill = () => {
         child.kill();
       };
@@ -58,14 +57,16 @@ export const batchServer = (driver: string, store: AccountStore) => {
       config.port = Number(match[1]);
       process.env.FASRITE_ACTIVE_PORT = String(config.port);
       process.env.FASRITE_ACTIVE_DRIVER = 'batch-driver';
-      lines.on('line', (text) => {
+      lines.on('line', async (text) => {
         const call: Call = JSON.parse(text);
         const dispatch =
           call.method === 'DELETE' ? metadataStore.deleteBlob : resume;
-        void dispatch(call, call.account).catch((error) => {
+        try {
+          await dispatch(call, call.account);
+        } catch (error) {
           console.error(error);
           kill();
-        });
+        }
       });
     },
     close: async () => {
