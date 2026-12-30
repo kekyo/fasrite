@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace fasrite::metrics {
 /// Optional counters, confined to the server's single dispatcher.
@@ -31,6 +32,24 @@ inline counter hash, upload, md5, crc, copy, allocations, receive, transmit, gat
 inline counter hash_handoff;
 inline uint64_t hash_active=0,hash_peak=0,hash_fallback=0;
 inline counter extent_scan, extent_copy;
+inline counter extent_alloc, extent_refs, extent_append, journal_encode;
+/// One file transfer in logical response order, relative to its first read.
+struct download {
+    /// Timestamps in nanoseconds since the start of this transfer.
+    struct part {
+        uint64_t bytes{},submitted{},ready{},sending{},sent{}; ///< Length and read/send interval endpoints.
+    };
+    std::chrono::steady_clock::time_point start; ///< Time origin shared by concurrent reads.
+    std::vector<part> parts; ///< First 512 parts, in wire order.
+    size_t count{}; ///< All parts, including those outside the trace.
+    /// @return Relative timestamp for a read or send event.
+    uint64_t now() const {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now()-start).count();
+    }
+    /// Publish the completed trace to the next sample.
+    void publish() const;
+};
 inline counter journal_crc, journal_delta;
 inline counter blob_scan, table_scan, tag_scan, tag_index;
 inline counter table_parse, table_rows;

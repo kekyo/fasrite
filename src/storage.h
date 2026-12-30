@@ -17,6 +17,7 @@ namespace fasrite {
 using properties = std::map<string, string, std::less<>>;
 struct allocation;
 struct table_value;
+namespace metrics { struct download; }
 using free_ranges = std::map<uint64_t,uint64_t>;
 
 /// One immutable slice of a payload.
@@ -120,7 +121,8 @@ struct digest_pool {
 class storage {
     io_engine& io;
     size_t buffers;
-    promise<void> read_at(std::span<char> dest,uint64_t offset,const bool& cancel);
+    promise<void> read_at(std::span<char> dest,uint64_t offset,const bool& cancel,
+        metrics::download* trace,size_t part);
     string directory;
 #ifdef _WIN32
     HANDLE data = INVALID_HANDLE_VALUE, journal = INVALID_HANDLE_VALUE, folder = INVALID_HANDLE_VALUE;

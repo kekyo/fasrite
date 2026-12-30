@@ -50,6 +50,7 @@ bench-http: build/fasrite
 	node benchmarks/http.ts
 
 clean:
+	$(RM) build/extents-bench
 	$(RM) build/get $(OBJECTS) $(OBJECTS:.o=.d) build/fasrite build/batch-driver build/native-driver build/checksum build/fasrite-test build/storage-test.o build/storage-test.d $(WIN_OBJECTS) $(WIN_OBJECTS:.o=.d) build/windows/fasrite.exe
 
 -include $(OBJECTS:.o=.d)
@@ -171,3 +172,10 @@ bench-mixed: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 .PHONY: bench-fragments
 bench-fragments: build/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	node benchmarks/fragments.ts
+
+.PHONY: bench-extents
+bench-extents: build/extents-bench
+	build/extents-bench
+
+build/extents-bench: benchmarks/extents.cpp build/extents.o
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@

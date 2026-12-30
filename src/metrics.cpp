@@ -8,7 +8,7 @@
 #include <utility>
 
 namespace fasrite::metrics {
-static std::string groups,idles;
+static std::string groups,idles,downloads;
 static counter dropped;
 
 static void record(std::string& events,const std::string& event) {
@@ -33,6 +33,16 @@ void group(size_t queued,size_t updates,size_t bytes,uint64_t ns,bool empty,bool
 
 void idle(uint64_t id,uint64_t ms) {
     record(idles,"{\"connection\":"+std::to_string(id)+",\"idleMs\":"+std::to_string(ms)+"}");
+}
+
+void download::publish() const {
+    std::string event="{\"count\":"+std::to_string(count)+",\"parts\":[";
+    for (const auto& p:parts) {
+        if (event.back()!= '[') event+=',';
+        event+="["+std::to_string(p.bytes)+","+std::to_string(p.submitted)+","+
+            std::to_string(p.ready)+","+std::to_string(p.sending)+","+std::to_string(p.sent)+"]";
+    }
+    record(downloads,event+"]}");
 }
 
 std::string sample() {
@@ -68,6 +78,10 @@ std::string sample() {
     emit("journalSync",journal_sync);
     emit("extentScan",extent_scan);
     emit("extentCopy",extent_copy);
+    emit("extentAlloc",extent_alloc);
+    emit("extentRefs",extent_refs);
+    emit("extentAppend",extent_append);
+    emit("journalEncode",journal_encode);
     emit("journalCrc",journal_crc);
     emit("journalDelta",journal_delta);
     emit("blobScan",blob_scan);
@@ -87,7 +101,8 @@ std::string sample() {
     emit("checkpointPublish",snapshot_publish);
     emit("checkpoint",snapshot);
     emit("droppedEvents",dropped);
-    result+=",\"groups\":["+groups+"],\"idleTimeouts\":["+idles+"]}";
+    result+=",\"groups\":["+groups+"],\"idleTimeouts\":["+idles+"],\"downloads\":["+downloads+"]}";
+    downloads.clear();
     groups.clear();
     idles.clear();
     return result;

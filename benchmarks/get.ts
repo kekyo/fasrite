@@ -52,6 +52,7 @@ type Run = {
   seconds: number;
   clientCpuSeconds: number;
   latencies: number[];
+  firstBodyMs: number[];
   receives: number;
   sends: number;
 };
@@ -91,17 +92,21 @@ const sdk = async (url: URL, ready: Ready): Promise<Run> => {
       })
   );
   let receives = 0;
+  const firstBodyMs: number[] = [];
   const download = async (
     client: InstanceType<typeof blobSdk.BlobClient>,
-    warmup: boolean
+    warmup: boolean,
+    started = 0
   ) => {
     const response = await client.download(0, undefined, {
       maxRetryRequests: 0,
     });
     if (response._response.status !== 200 || response.contentLength !== bytes)
       throw Error('Unexpected GET response');
-    let size = 0;
+    let size = 0,
+      first = 0;
     for await (const chunk of response.readableStreamBody!) {
+      if (!warmup && !size && chunk.length) first = performance.now() - started;
       receives++;
       if (
         warmup &&
@@ -118,6 +123,7 @@ const sdk = async (url: URL, ready: Ready): Promise<Run> => {
       size = next;
     }
     if (size !== bytes) throw Error('Short SDK response');
+    return first;
   };
   for (let i = 0; i < 3; i++)
     await Promise.all(connections.map((client) => download(client, true)));
@@ -130,7 +136,7 @@ const sdk = async (url: URL, ready: Ready): Promise<Run> => {
     connections.map(async (client, id) => {
       for (let i = id; i < requests; i += clients) {
         const t = performance.now();
-        await download(client, false);
+        firstBodyMs.push(await download(client, false, t));
         latencies.push(performance.now() - t);
       }
     })
@@ -139,6 +145,7 @@ const sdk = async (url: URL, ready: Ready): Promise<Run> => {
   const used = process.cpuUsage(cpu);
   return {
     latencies,
+    firstBodyMs,
     seconds,
     clientCpuSeconds: (used.user + used.system) / 1e6,
     sends: requests,
@@ -189,7 +196,10 @@ for (const name of target === 'both' ? ['Azurite', 'fasrite'] : [target]) {
         );
         const after = await sample(server.pid);
         const counters = await readMetrics();
-        if (result.latencies.length !== requests)
+        if (
+          result.latencies.length !== requests ||
+          result.firstBodyMs.length !== requests
+        )
           throw Error('Missing GET requests');
         await save(
           {
@@ -211,7 +221,11 @@ for (const name of target === 'both' ? ['Azurite', 'fasrite'] : [target]) {
             serverSends: counters?.send.calls,
             serverSendMs: counters?.send.ns / 1e6 || undefined,
           },
-          { latencies: result.latencies, counters }
+          {
+            latencies: result.latencies,
+            firstBodyMs: result.firstBodyMs,
+            counters,
+          }
         );
       }
   } finally {

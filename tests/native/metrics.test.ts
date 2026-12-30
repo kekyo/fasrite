@@ -4,6 +4,7 @@
 // https://github.com/kekyo/fasrite/
 //
 
+import { mkdtemp, rm } from 'node:fs/promises';
 import { expect, test } from 'vitest';
 import { startServer } from '../server.ts';
 import { blobSdk, connectionString } from '../compatibility/adapter/account.ts';
@@ -85,3 +86,38 @@ test.skipIf(process.env.FASRITE_WINE === '1')(
     }
   }
 );
+
+test('GET profiles distinguish file reads and ordered body sends', async () => {
+  const root = await mkdtemp('build/get-profile-');
+  const s = await startServer('--metrics', '--location', root);
+  try {
+    const sample = async () =>
+      (await fetch('http://127.0.0.1:' + s.port + '/__fasrite/metrics')).json();
+    const c = blobSdk.BlobServiceClient.fromConnectionString(
+      connectionString(s.port)
+    ).getContainerClient('profile');
+    await c.create();
+    const blob = c.getBlockBlobClient('data');
+    const data = Buffer.alloc(2 ** 20 + 1, 97);
+    await blob.upload(data, data.length);
+    await sample();
+    expect((await blob.downloadToBuffer()).equals(data)).toBe(true);
+    const { downloads } = await sample();
+    expect(downloads).toHaveLength(1);
+    let bytes = 0;
+    let last = 0;
+    for (const [length, submitted, ready, sending, sent] of downloads[0]
+      .parts) {
+      expect(ready).toBeGreaterThanOrEqual(submitted);
+      expect(sending).toBeGreaterThanOrEqual(Math.max(ready, last));
+      expect(sent).toBeGreaterThanOrEqual(sending);
+      bytes += length;
+      last = sent;
+    }
+    expect(bytes).toBe(data.length);
+    expect((await sample()).downloads).toEqual([]);
+  } finally {
+    await s.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+});

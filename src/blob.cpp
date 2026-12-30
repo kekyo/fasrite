@@ -1052,7 +1052,9 @@ static promise<void> serve_blob(storage& store, bool versioning, const context& 
                 if (!max.empty() && numeric(max)<row.size+payload.size) throw http_error{412,"MaxBlobSizeConditionNotMet"};
                 extra="x-ms-blob-append-offset: "+std::to_string(row.size)+"\r\n";
                 row.size+=payload.size;
+                metrics::timer adding(metrics::extent_append);
                 row.chunks.append(payload.chunks);
+                adding.finish(payload.size);
                 auto& count=row.fields["x-ms-blob-committed-block-count"];
                 count=std::to_string(numeric(count)+1);
                 extra+="x-ms-blob-committed-block-count: "+count+"\r\n";

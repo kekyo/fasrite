@@ -818,6 +818,7 @@ promise<void> storage::append(record& row, string_view bytes,const bool* cancel)
 // completions before recycling memory or releasing any file offsets.
 struct transfer_slot {
     string buffer;
+    size_t part{};
     record payload;
     std::optional<promise<void>> operation;
     promise<void> finish() {
@@ -937,7 +938,8 @@ promise<void> storage::upload(record& row,body_reader& in,bool allow_inline,cons
     }
 }
 
-promise<void> storage::read_at(std::span<char> dest,uint64_t offset,const bool& cancel) {
+promise<void> storage::read_at(std::span<char> dest,uint64_t offset,const bool& cancel,
+        metrics::download* trace,size_t part) {
     while (!dest.empty() && !cancel) {
         metrics::timer elapsed(metrics::read);
 #ifdef _WIN32
@@ -952,6 +954,7 @@ promise<void> storage::read_at(std::span<char> dest,uint64_t offset,const bool& 
         offset+=n;
         dest=dest.subspan(n);
     }
+    if (trace) trace->parts[part].ready=trace->now();
 }
 
 #ifdef FASRITE_TEST
@@ -968,6 +971,7 @@ static promise<void> stream_event(io_engine& io,string_view event) {
 
 promise<void> storage::send(const record& row,response_writer& out) {
     std::vector<transfer_slot> slots;
+    metrics::download trace;
     bool cancel=false;
     std::exception_ptr failure;
 #ifdef FASRITE_TEST
@@ -1002,13 +1006,21 @@ promise<void> storage::send(const record& row,response_writer& out) {
                     while (count<slots.size() && submitted<chunk.size) {
                         auto& slot=slots[(head+count)%slots.size()];
                         slot.buffer.resize(std::min<uint64_t>(256*1024,chunk.size-submitted));
-                        slot.operation.emplace(read_at(std::span(slot.buffer),chunk.offset+submitted,cancel));
+                        if (metrics::enabled) {
+                            if (trace.count==0) trace.start=std::chrono::steady_clock::now();
+                            slot.part=trace.count++;
+                            if (slot.part<512) trace.parts.push_back({slot.buffer.size(),trace.now()});
+                        }
+                        slot.operation.emplace(read_at(std::span(slot.buffer),chunk.offset+submitted,cancel,
+                            slot.part<trace.parts.size()?&trace:nullptr,slot.part));
                         submitted+=slot.buffer.size();
                         ++count;
                     }
                     auto& slot=slots[head];
                     co_await slot.finish();
+                    if (slot.part<trace.parts.size()) trace.parts[slot.part].sending=trace.now();
                     co_await out.write(slot.buffer);
+                    if (slot.part<trace.parts.size()) trace.parts[slot.part].sent=trace.now();
 #ifdef FASRITE_TEST
                     if (!started) {
                         started=true;
@@ -1033,6 +1045,7 @@ promise<void> storage::send(const record& row,response_writer& out) {
     co_await stream_event(io,"drained");
 #endif
     if (failure) std::rethrow_exception(failure);
+    if (trace.count) trace.publish();
 }
 
 // Swapping the same batch twice restores both the index and the batch.
@@ -1148,7 +1161,10 @@ promise<void> storage::drain() {
                             encode(payload,key,nullptr);
                             continue;
                         }
+                        metrics::timer encoding(metrics::journal_encode);
+                        auto before=payload.size();
                         encode_update(payload,key,*row,old==rows.end()?nullptr:&old->second);
+                        encoding.finish(payload.size()-before);
                         index_bytes+=row->encoded_size;
                         // Shared leading leaves were pinned by the previous transaction.
                         auto start=old==rows.end()?0:row->chunks.shared_prefix(old->second.chunks);

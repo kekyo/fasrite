@@ -10,9 +10,16 @@
 
 namespace fasrite {
 extent_list::layout& extent_list::edit() {
-    if (!root) root=std::make_shared<layout>();
+    if (!root) {
+        if (metrics::enabled) ++metrics::extent_alloc.calls;
+        root=std::make_shared<layout>();
+    }
     else if (!root.unique()) {
-        if (metrics::enabled) metrics::extent_copy.bytes+=root->segments.size()*sizeof(segment);
+        if (metrics::enabled) {
+            ++metrics::extent_alloc.calls;
+            metrics::extent_refs.calls+=root->segments.size();
+            metrics::extent_copy.bytes+=root->segments.size()*sizeof(segment);
+        }
         root=std::make_shared<layout>(*root);
     }
     return *root;
@@ -49,7 +56,11 @@ extent& extent_list::writable(size_t index) {
     edit();
     auto& s=root->segments[locate(index)];
     if (!s.data.unique()) {
-        if (metrics::enabled) metrics::extent_copy.bytes+=s.data->items.size()*sizeof(extent);
+        if (metrics::enabled) {
+            ++metrics::extent_alloc.calls;
+            metrics::extent_refs.calls+=s.data->items.size();
+            metrics::extent_copy.bytes+=s.data->items.size()*sizeof(extent);
+        }
         s.data=std::make_shared<leaf>(*s.data);
     }
     return s.data->items[index-s.first];
@@ -57,7 +68,10 @@ extent& extent_list::writable(size_t index) {
 
 void extent_list::push_back(extent item) {
     auto& l=edit();
-    if (l.segments.empty() || l.segments.back().data->items.size()>=64) link(std::make_shared<leaf>());
+    if (l.segments.empty() || l.segments.back().data->items.size()>=64) {
+        if (metrics::enabled) ++metrics::extent_alloc.calls;
+        link(std::make_shared<leaf>());
+    }
     auto& page=l.segments.back().data;
     if (!page.unique()) writable(size()-1);
     item.logical=page->bytes;
