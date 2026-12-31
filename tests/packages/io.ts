@@ -23,23 +23,43 @@ const out = process.env.FASRITE_BUILD_DIR ?? 'build';
 const binary = resolve(out, 'fasrite');
 const filter = resolve(out, 'restrict');
 const { EPERM, ENOSYS, EACCES, EMFILE, ENOMEM } = constants.errno;
+const requireUring = process.env.REQUIRE_URING === '1';
 try {
-  for (const code of [EMFILE, ENOMEM]) {
-    const result = spawnSync(filter, [String(code), binary, '-l', 'absent'], {
-      cwd,
-      encoding: 'utf8',
-      timeout: 5000,
-    });
+  const failures = [
+    [EMFILE, 0],
+    [ENOMEM, 0],
+  ];
+  // A successful probe must not hide descriptor exhaustion or a failed retry.
+  if (requireUring) failures.push([EMFILE, 1024], [ENOMEM, 512]);
+  for (const [code, minimum] of failures) {
+    const result = spawnSync(
+      filter,
+      [String(code), '--min-entries', String(minimum), binary, '-l', 'absent'],
+      { cwd, encoding: 'utf8', timeout: 5000 }
+    );
     assert.equal(result.status, 1);
     assert.match(result.stderr, /io_uring/);
     assert(!existsSync(join(cwd, 'absent')));
   }
-  for (const code of [EPERM, ENOSYS, EACCES]) {
+  const starts = [EPERM, ENOSYS, EACCES].map((code) => ({
+    code,
+    minimum: 0,
+    expected: /I\/O: .*libuv.*io_uring/,
+  }));
+  if (requireUring)
+    starts.push({
+      code: ENOMEM,
+      minimum: 1024,
+      expected: /I\/O: io_uring .*512 entries/,
+    });
+  for (const { code, minimum, expected } of starts) {
     const path = join(cwd, String(code));
     const child = spawn(
       filter,
       [
         String(code),
+        '--min-entries',
+        String(minimum),
         binary,
         '--inMemoryPersistence',
         '-d',
@@ -57,9 +77,9 @@ try {
       child.kill();
       await done;
     }
-    assert.match(readFileSync(path, 'utf8'), /I\/O: .*libuv.*io_uring/);
+    assert.match(readFileSync(path, 'utf8'), expected);
   }
-  if (process.env.REQUIRE_URING === '1') {
+  if (requireUring) {
     for (const write of [false, true]) {
       const data = join(cwd, 'cross-' + write);
       mkdirSync(data);

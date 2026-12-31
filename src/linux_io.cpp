@@ -86,8 +86,16 @@ struct file_loop {
 io_engine::io_engine(unsigned entries) {
     try {
         probe_kernel();
-        ring.emplace(entries);
-        description="io_uring";
+        try {
+            ring.emplace(entries);
+            description="io_uring";
+        } catch (const std::system_error& error) {
+            // Fragmented physical memory can prevent a large ring allocation
+            // even after the small probe succeeds. Retry once at half size.
+            if (entries!=1024 || error.code().value()!=ENOMEM) throw;
+            ring.emplace(512);
+            description="io_uring (512 entries after ENOMEM)";
+        }
     } catch (const std::system_error& error) {
         const auto code=error.code().value();
         if (code!=EPERM && code!=ENOSYS && code!=EACCES && code!=EOPNOTSUPP && code!=EINVAL) throw;
