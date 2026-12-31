@@ -225,12 +225,10 @@ test('short reads seek to the selected extents and pin only that version across 
 });
 
 test.skipIf(process.env.FASRITE_WINE === '1')(
-  'bounded digest workers preserve order and release each upload before restart',
+  'default digest workers preserve order and release each upload before restart',
   async () => {
     const root = await mkdtemp('build/workers-');
-    const start = () =>
-      startServer('--metrics', '--hash-workers', '2', '--location', root);
-    let s = await start();
+    let s = await startServer('--metrics', '--location', root);
     try {
       const c = container(s.port);
       await c.create();
@@ -270,7 +268,13 @@ test.skipIf(process.env.FASRITE_WINE === '1')(
       expect(r.headers.get('x-ms-error-code')).toBe('Crc64Mismatch');
       expect((await sample()).hashJobs.active).toBe(0);
       await s.stop();
-      s = await start();
+      s = await startServer(
+        '--metrics',
+        '--location',
+        root,
+        '--hash-workers',
+        '0'
+      );
       const recovered = container(s.port);
       await Promise.all(
         inputs.map(async (body, i) => {
@@ -283,6 +287,10 @@ test.skipIf(process.env.FASRITE_WINE === '1')(
           ).toBe(true);
         })
       );
+      await recovered
+        .getBlockBlobClient('inline')
+        .upload(inputs[0], inputs[0].length);
+      expect((await sample()).hashHandoff.calls).toBe(0);
     } finally {
       await s.stop();
       await rm(root, { recursive: true, force: true });

@@ -118,7 +118,9 @@ export const compare = async (
           mode,
           rev,
           hashWorkers:
-            !reference && service === 'blob' ? hashWorkers : undefined,
+            !reference && service === 'blob' && process.env.FASRITE_WINE !== '1'
+              ? (hashWorkers ?? '2')
+              : undefined,
           node: process.version,
           platform:
             !reference && process.env.FASRITE_WINE === '1'
@@ -127,7 +129,7 @@ export const compare = async (
           sync: fileMode
             ? reference
               ? 'periodic metadata autosave'
-              : (process.env.DURABILITY ?? 'strict') + ' sync before response'
+              : (process.env.DURABILITY ?? 'group') + ' sync before response'
             : undefined,
         })
       );

@@ -14,14 +14,19 @@ import {
   tableClient,
 } from '../compatibility/adapter/account.ts';
 
-for (const policy of ['strict', 'group']) {
+for (const policy of ['default', 'strict', 'group']) {
   test(
     policy +
       ' preserves acknowledged concurrent writes and serializes conflicting ETags',
     async () => {
       const root = await mkdtemp('build/commit-');
       const start = async () =>
-        startServer('--location', root, '--durability', policy, '--metrics');
+        startServer(
+          '--location',
+          root,
+          '--metrics',
+          ...(policy === 'default' ? [] : ['--durability', policy])
+        );
       const container = (port: number) =>
         blobSdk.BlobServiceClient.fromConnectionString(connectionString(port), {
           retryOptions: { maxTries: 1 },
@@ -95,7 +100,9 @@ for (const policy of ['strict', 'group']) {
       }
     }
   );
+}
 
+for (const policy of ['strict', 'group']) {
   test(
     policy + ' never grants two simultaneous Queue receipts for one message',
     async () => {

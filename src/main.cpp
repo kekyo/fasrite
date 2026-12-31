@@ -91,7 +91,8 @@ int main(int argc, char** argv) {
         cardio::dispatcher_host dispatcher(group);
         std::optional<cardio::dispatcher_host> worker_dispatcher;
         std::optional<digest_pool> digests;
-        if (cli.hash_workers) digests.emplace(dispatcher,worker_dispatcher.emplace(group),2*cli.hash_workers);
+        const auto hash_workers=!cli.benchmark && (cli.service=="all" || cli.service=="blob")?cli.hash_workers:0;
+        if (hash_workers) digests.emplace(dispatcher,worker_dispatcher.emplace(group),2*hash_workers);
 #endif
         io_engine io(1024);
         storage reader(io);
@@ -194,7 +195,7 @@ int main(int argc, char** argv) {
         // only once the listeners keep the shared dispatcher group alive.
         std::vector<std::jthread> threads;
         try {
-            for (unsigned i=0;i<cli.hash_workers;++i) threads.emplace_back([&] {
+            for (unsigned i=0;i<hash_workers;++i) threads.emplace_back([&] {
                 cardio::set_current_dispatcher(&*worker_dispatcher);
                 worker_dispatcher->park();
             });

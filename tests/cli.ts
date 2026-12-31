@@ -31,6 +31,9 @@ export const checkArguments = async () => {
       const help = run(arg);
       assert.equal(help.status, 0, help.stderr);
       assert.match(help.stdout, /Usage: fasrite/);
+      assert.match(help.stdout, /--durability .*\(group\)/);
+      if (!wine && process.platform !== 'win32')
+        assert.match(help.stdout, /--hash-workers .*\(2\)/);
       for (const name of [
         '-l, --location',
         '-s, --silent',

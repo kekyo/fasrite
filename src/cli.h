@@ -14,11 +14,11 @@ struct command_line {
     uint16_t port=10000;
     std::array<uint16_t,3> ports{10000,10001,10002};
     bool specified_port=false,per_service=false,benchmark=false,versioning=false;
-    bool grouped=false,skip_check=false,memory=false,silent=false;
+    bool grouped=true,skip_check=false,memory=false,silent=false;
     size_t buffers=2;
     uint64_t extent_limit=0;
 #ifndef _WIN32
-    unsigned hash_workers=0;
+    unsigned hash_workers=2;
 #endif
     string location,service,config,documents,account_path,debug;
     std::array<string,3> hosts{"127.0.0.1","127.0.0.1","127.0.0.1"};

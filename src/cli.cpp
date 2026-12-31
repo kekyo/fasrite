@@ -59,12 +59,12 @@ fasrite extensions
       --accessLog                  Enable access logs, excludes --silent
       --versioning                 Enable Blob versions without account config
       --buffers 1|2|4|8            Transfer buffer count (2)
-      --durability strict|group    Journal synchronization policy (strict)
+      --durability strict|group    Journal synchronization policy (group)
       --metrics                    Expose diagnostics
       --echo                       Run the HTTP benchmark listener
 )";
 #ifndef _WIN32
-    std::cout<<"      --hash-workers 0|1|2|4|8     Linux hash workers (0)\n";
+    std::cout<<"      --hash-workers 0|1|2|4|8     Linux hash workers ("<<command_line{}.hash_workers<<")\n";
 #endif
 }
 
