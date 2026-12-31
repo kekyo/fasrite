@@ -41,16 +41,18 @@ export const pack = async (version: string, dest: string) => {
       recursive: true,
     });
   cpSync('LICENSE', dir + '/LICENSE');
+  const logo = 'images/fasrite-128.png';
+  cpSync(logo, dir + '/' + logo);
   const pkg = {
     name: 'fasrite',
     version,
     license: 'MIT',
-    description: 'Local Azure Blob, Queue and Table storage emulator',
+    description: 'Faster native Azurite implementation',
     repository: {
       type: 'git',
-      url: 'git+https://github.com/kekyo/fasrite.git',
+      url: 'https://github.com/kekyo/fasrite.git',
     },
-    files: ['fasrite.mjs', 'bin'],
+    files: ['fasrite.mjs', 'bin', logo],
     bin: { fasrite: 'fasrite.mjs' },
     engines: { node: '>=22' },
   };
@@ -61,6 +63,8 @@ export const pack = async (version: string, dest: string) => {
       'pack',
       '--no-git-version-override',
       '--no-merge-files',
+      '--readme',
+      resolve('README_pack.md'),
       '--pack-destination',
       dest,
     ],
