@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { artifacts, targets, type Target } from './targets.ts';
+import { artifacts, npmTargets, type Target } from './targets.ts';
 
 const output = (tool: string, ...args: string[]) =>
   execFileSync(tool, args, { encoding: 'utf8' }).trim();
@@ -43,24 +43,23 @@ const checkPackage = (
   const pkg = JSON.parse(output('tar', '-xOf', path, 'package/package.json'));
   assert.equal(pkg.version, version, path);
   assert.equal(pkg.git.commit.hash, revision, path);
-  if (t) {
-    const [os, cpu] = t.npm!.split('-');
-    assert.equal(pkg.name, '@fasrite/' + t.npm);
-    assert.deepEqual(pkg.os, [os]);
-    assert.deepEqual(pkg.cpu, [cpu]);
-    if (os === 'linux') assert.deepEqual(pkg.libc, ['glibc']);
-  } else {
-    assert.equal(pkg.name, 'fasrite');
-    assert.equal(pkg.bin.fasrite, 'fasrite.mjs');
-    assert.deepEqual(
-      pkg.optionalDependencies,
-      Object.fromEntries(
-        targets
-          .filter((t) => t.formats.includes('npm'))
-          .map((t) => ['@fasrite/' + t.npm, version])
-      )
-    );
-  }
+  assert.equal(pkg.name, 'fasrite');
+  assert.equal(pkg.bin.fasrite, 'fasrite.mjs');
+  assert.equal(pkg.optionalDependencies, undefined);
+  const bundled = output('tar', '-tf', path)
+    .split('\n')
+    .filter((file) => file.startsWith('package/bin/'));
+  const expected = npmTargets.flatMap((target) => {
+    const stage = 'build/package/' + target.id + '/stage';
+    const root = 'package/bin/' + target.npm;
+    return [
+      root,
+      ...readdirSync(stage, { recursive: true }).map(
+        (file) => root + '/' + file
+      ),
+    ];
+  });
+  assert.deepEqual(bundled.sort(), expected.sort(), path);
 };
 
 /** Verify local image metadata and its mapping to the distribution manifest.
@@ -153,19 +152,27 @@ export const recordRelease = (
     createHash('sha256')
       .update(readFileSync(dir + '/' + name))
       .digest('hex');
+  const glibc = (t: Target) =>
+    t.os === 'linux'
+      ? readFileSync('build/package/' + t.id + '/glibc', 'utf8').trim()
+      : undefined;
   const files = expected.map(({ name, format, target }) => {
     checkPackage(dir + '/' + name, format, target, version, revision);
-    const glibc =
-      target?.os === 'linux' && format !== 'deb'
-        ? readFileSync('build/package/' + target.id + '/glibc', 'utf8').trim()
-        : undefined;
     return {
       name,
       format,
       target: target?.id ?? 'cli',
       os: target?.os,
       cpu: target?.cpu,
-      glibc,
+      glibc: target && format !== 'deb' ? glibc(target) : undefined,
+      binaries:
+        format === 'npm'
+          ? npmTargets.map((t) => ({
+              platform: t.npm,
+              target: t.id,
+              glibc: glibc(t),
+            }))
+          : undefined,
       sha256: sha256(name),
     };
   });

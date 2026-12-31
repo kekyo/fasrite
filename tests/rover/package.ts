@@ -82,26 +82,19 @@ if (process.env.DISTRIBUTIONS === '1') {
     'tests/packages/smoke.ts',
     'tests/rover/packages.ts',
     'build/generated/version.h',
-    'artifacts/fasrite-' + version + '.tgz',
-    ...['win32-ia32', 'win32-x64'].map(
-      (name) => 'artifacts/@fasrite-' + name + '-' + version + '.tgz'
-    )
+    'artifacts/fasrite-' + version + '.tgz'
   );
   const previous = process.env.PREVIOUS_NPM;
   if (previous) {
     const relative = 'build/previous';
     await mkdir(stage + '/' + relative, { recursive: true });
     const archives = readdirSync(previous).filter((file) =>
-      /^(?:@fasrite-win32-(?:ia32|x64)|fasrite)-\d[^/]*\.tgz$/.test(file)
+      /^fasrite-\d[^/]*\.tgz$/.test(file)
     );
-    assert.equal(archives.length, 3);
-    for (const file of archives) {
-      copyFileSync(
-        resolve(previous, file),
-        stage + '/' + relative + '/' + file
-      );
-      local.push(relative + '/' + file);
-    }
+    assert.equal(archives.length, 1);
+    const [file] = archives;
+    copyFileSync(resolve(previous, file), stage + '/' + relative + '/' + file);
+    local.push(relative + '/' + file);
   }
   for (const cpu of ['x86_64', 'x86'])
     for (const suffix of ['.zip', '-setup.exe'])

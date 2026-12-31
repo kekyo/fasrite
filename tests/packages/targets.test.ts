@@ -9,14 +9,14 @@ import { select, targets, artifacts } from '../../packaging/targets.ts';
 
 test('all outputs have a unique filename and a supported platform', () => {
   const files = artifacts(targets, '1.2.3');
-  expect(new Set(files.map((f) => f.name)).size).toBe(31);
-  expect(files).toHaveLength(31);
+  expect(new Set(files.map((f) => f.name)).size).toBe(27);
+  expect(files).toHaveLength(27);
   for (const [format, count] of Object.entries({
     deb: 13,
     appimage: 4,
     nsis: 2,
     zip: 7,
-    npm: 5,
+    npm: 1,
   }))
     expect(files.filter((f) => f.format === format)).toHaveLength(count);
   for (const dist of ['trixie', 'noble', 'resolute']) {
@@ -46,7 +46,6 @@ test('all outputs have a unique filename and a supported platform', () => {
       .map((f) => f.name)
       .sort()
   ).toEqual([
-    '@fasrite-linux-x64-1.2.3.tgz',
     'fasrite-1.2.3-debian-trixie-amd64.deb',
     'fasrite-1.2.3-linux-amd64.AppImage',
     'fasrite-1.2.3-linux-amd64.zip',
@@ -55,6 +54,15 @@ test('all outputs have a unique filename and a supported platform', () => {
     'fasrite-1.2.3.tgz',
   ]);
 });
+
+test('npm produces one archive for every supported selection', () => {
+  const available = select('npm', '', '', '');
+  for (const builds of [available, ...available.map((t) => [t])])
+    expect(
+      artifacts(builds, '1.2.3').filter((f) => f.format === 'npm')
+    ).toEqual([{ name: 'fasrite-1.2.3.tgz', format: 'npm', target: null }]);
+});
+
 test('deb filenames identify the release and Debian architecture', () => {
   const names = artifacts(targets, '1.2.3')
     .filter((f) => f.format === 'deb')

@@ -140,10 +140,13 @@ jobs:
           fi
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config libxml2-dev podman uidmap slirp4netns fuse-overlayfs zip unzip curl openssl
+          # Even the amd64 job builds all four binaries for the npm archive.
+          sudo apt-get install -y --no-install-recommends cppcheck zstd qemu-user-static binfmt-support \
+            g++-mingw-w64-x86-64-posix g++-mingw-w64-i686-posix
+          grep -q '^flags: .*F' /proc/sys/fs/binfmt_misc/qemu-aarch64
           if [ "$FULL" = true ]; then
-            sudo apt-get install -y --no-install-recommends cppcheck zstd nsis qemu-user-static binfmt-support \
-              g++-mingw-w64-x86-64-posix g++-mingw-w64-i686-posix wine wine64 wine32:i386
-            for arch in arm aarch64 riscv64; do
+            sudo apt-get install -y --no-install-recommends nsis wine wine64 wine32:i386
+            for arch in arm riscv64; do
               grep -q '^flags: .*F' "/proc/sys/fs/binfmt_misc/qemu-$arch"
             done
           fi

@@ -8,61 +8,15 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, cpSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { build } from 'vite';
-import { targets, type Target } from './targets.ts';
+import { npmTargets } from './targets.ts';
 
-/** Pack the selected executables first, then the matching CLI in an isolated tree.
- * @param selection Native builds to package.
+/** Bundle the CLI and every supported native runtime in one npm archive.
  * @param version Resolved screw-up version shared with the native build.
  * @param dest Absolute directory for release archives.
  */
-export const pack = async (
-  selection: Target[],
-  version: string,
-  dest: string
-) => {
-  const root = 'build/package/npm';
-  rmSync(root, { recursive: true, force: true });
-  const packOne = (dir: string, metadata: object) => {
-    cpSync('LICENSE', dir + '/LICENSE');
-    const pkg = {
-      version,
-      license: 'MIT',
-      description: 'Local Azure Blob, Queue and Table storage emulator',
-      repository: {
-        type: 'git',
-        url: 'git+https://github.com/kekyo/fasrite.git',
-      },
-      ...metadata,
-    };
-    writeFileSync(dir + '/package.json', JSON.stringify(pkg, null, 2) + '\n');
-    execFileSync(
-      resolve('node_modules/.bin/screw-up'),
-      [
-        'pack',
-        '--no-git-version-override',
-        '--no-merge-files',
-        '--pack-destination',
-        dest,
-      ],
-      { cwd: dir, stdio: 'inherit' }
-    );
-  };
-  for (const t of selection) {
-    if (!t.npm) continue;
-    const dir = root + '/' + t.npm;
-    const [os, cpu] = t.npm.split('-');
-    cpSync('build/package/' + t.id + '/stage', dir + '/bin', {
-      recursive: true,
-    });
-    packOne(dir, {
-      name: '@fasrite/' + t.npm,
-      os: [os],
-      cpu: [cpu],
-      ...(os === 'linux' ? { libc: ['glibc'] } : {}),
-      files: ['bin'],
-    });
-  }
-  const dir = root + '/fasrite';
+export const pack = async (version: string, dest: string) => {
+  const dir = 'build/package/npm';
+  rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
   await build({
     configFile: false,
@@ -82,16 +36,34 @@ export const pack = async (
     },
   });
   chmodSync(dir + '/fasrite.mjs', 0o755);
-  const optionalDependencies = Object.fromEntries(
-    targets
-      .filter((t) => t.formats.includes('npm'))
-      .map((t) => ['@fasrite/' + t.npm, version])
-  );
-  packOne(dir, {
+  for (const t of npmTargets)
+    cpSync('build/package/' + t.id + '/stage', dir + '/bin/' + t.npm, {
+      recursive: true,
+    });
+  cpSync('LICENSE', dir + '/LICENSE');
+  const pkg = {
     name: 'fasrite',
-    files: ['fasrite.mjs'],
+    version,
+    license: 'MIT',
+    description: 'Local Azure Blob, Queue and Table storage emulator',
+    repository: {
+      type: 'git',
+      url: 'git+https://github.com/kekyo/fasrite.git',
+    },
+    files: ['fasrite.mjs', 'bin'],
     bin: { fasrite: 'fasrite.mjs' },
     engines: { node: '>=22' },
-    optionalDependencies,
-  });
+  };
+  writeFileSync(dir + '/package.json', JSON.stringify(pkg, null, 2) + '\n');
+  execFileSync(
+    resolve('node_modules/.bin/screw-up'),
+    [
+      'pack',
+      '--no-git-version-override',
+      '--no-merge-files',
+      '--pack-destination',
+      dest,
+    ],
+    { cwd: dir, stdio: 'inherit' }
+  );
 };

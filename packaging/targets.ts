@@ -93,6 +93,9 @@ export const targets: Target[] = platforms.flatMap((p) => {
   });
 });
 
+/** Native builds bundled together in the fasrite npm archive. */
+export const npmTargets = targets.filter((t) => t.formats.includes('npm'));
+
 /** Filter the release matrix, rejecting requests with no deliverable.
  * @param format Package kind, stage or all.
  * @param os OS filter or empty.
@@ -120,7 +123,7 @@ export const select = (
   return selected;
 };
 
-/** Enumerate the files in a release. The npm launcher is shared across CPUs.
+/** Enumerate the files in a release. The npm archive contains every supported runtime.
  * @param builds Selected OS, CPU and distribution combinations.
  * @param version Generated fasrite version.
  * @returns Files and the build that supplies each executable.
@@ -128,7 +131,7 @@ export const select = (
 export const artifacts = (builds: Target[], version: string) => {
   const files: { name: string; format: string; target: Target | null }[] = [];
   for (const target of builds) {
-    const { dist, os, cpu, deb, npm, formats } = target;
+    const { dist, os, cpu, deb, formats } = target;
     const base = ['fasrite', version, os, cpu].join('-');
     const names = {
       deb:
@@ -138,12 +141,11 @@ export const artifacts = (builds: Target[], version: string) => {
       zip: base + '.zip',
       appimage: base + '.AppImage',
       nsis: base + '-setup.exe',
-      npm: '@fasrite-' + npm + '-' + version + '.tgz',
     };
     for (const [format, name] of Object.entries(names))
       if (formats.includes(format)) files.push({ name, format, target });
   }
-  if (files.some((f) => f.format === 'npm'))
+  if (builds.some((t) => t.formats.includes('npm')))
     files.push({
       name: 'fasrite-' + version + '.tgz',
       format: 'npm',

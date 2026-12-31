@@ -20,7 +20,13 @@ import { availableParallelism } from 'node:os';
 import { runScriptOnceToText } from 'funcity';
 import { pack } from './npm.ts';
 import { inspectImages, recordRelease } from './release.ts';
-import { artifacts, linuxBases, select, type Target } from './targets.ts';
+import {
+  artifacts,
+  linuxBases,
+  npmTargets,
+  select,
+  type Target,
+} from './targets.ts';
 
 const [, , goal, os, cpu, dist] = process.argv;
 const format = goal.replace(/^package-/, '');
@@ -373,8 +379,11 @@ try {
     if (selected(t, 'appimage')) appimage(t);
     if (selected(t, 'deb')) await deb(t);
   }
-  const npm = builds.filter((t) => selected(t, 'npm'));
-  if (npm.length) await pack(npm, version, distDir);
+  if (builds.some((t) => selected(t, 'npm'))) {
+    // OS and CPU filters must never produce an incomplete archive under the same name.
+    for (const t of npmTargets) if (!builds.includes(t)) await prepare(t);
+    await pack(version, distDir);
+  }
   const images = builds.filter((t) => selected(t, 'image'));
   if (images.length > 1) manifest(images);
   const refs = inspectImages(images, version, revision);
