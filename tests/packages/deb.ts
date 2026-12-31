@@ -8,7 +8,8 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
-import { resolve } from 'node:path';
+import { basename, resolve } from 'node:path';
+import { artifacts, linuxBases, targets } from '../../packaging/targets.ts';
 import { previous } from './previous.ts';
 import { exercise } from './smoke.ts';
 
@@ -25,14 +26,12 @@ for (const file of process.argv.slice(2)) {
     .split('\n')
     .map((line) => line.split(': ')[1]);
   assert.equal(name, 'fasrite');
-  assert(
-    file.includes('_' + version + '_') && file.endsWith('_' + arch + '.deb')
-  );
-  const base = file.includes('noble')
-    ? 'ubuntu:24.04'
-    : file.includes('resolute')
-      ? 'ubuntu:26.04'
-      : 'debian:trixie';
+  const target = artifacts(targets, version).find(
+    (f) => f.format === 'deb' && f.name === basename(file)
+  )?.target;
+  assert(target, file);
+  assert.equal(target.deb, arch);
+  const base = linuxBases[target.dist];
   const ports = [10000, 10001, 10002];
   const id = run(
     'run',

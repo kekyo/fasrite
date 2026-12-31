@@ -4,6 +4,13 @@
 // https://github.com/kekyo/fasrite/
 //
 
+/** Base images identify the distribution and release of the deb packages. */
+export const linuxBases: Readonly<Record<string, string>> = {
+  trixie: 'debian:trixie',
+  noble: 'ubuntu:24.04',
+  resolute: 'ubuntu:26.04',
+};
+
 const platforms = [
   {
     os: 'linux',
@@ -123,13 +130,11 @@ export const artifacts = (builds: Target[], version: string) => {
   for (const target of builds) {
     const { dist, os, cpu, deb, npm, formats } = target;
     const base = ['fasrite', version, os, cpu].join('-');
-    const release = {
-      trixie: 'debian13-trixie',
-      noble: 'ubuntu24.04-noble',
-      resolute: 'ubuntu26.04-resolute',
-    }[dist];
     const names = {
-      deb: 'fasrite-' + release + '_' + version + '_' + deb + '.deb',
+      deb:
+        ['fasrite', version, linuxBases[dist]?.replace(':', '-'), deb].join(
+          '-'
+        ) + '.deb',
       zip: base + '.zip',
       appimage: base + '.AppImage',
       nsis: base + '-setup.exe',

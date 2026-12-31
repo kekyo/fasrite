@@ -10,10 +10,7 @@ import { readdirSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
 
 const versionOf = (name: string) =>
-  (name.endsWith('.deb')
-    ? /_([^_]+)_/
-    : /^fasrite-(.+)-(?:linux|windows)-/
-  ).exec(name)?.[1];
+  /^fasrite-(.+)-(?:debian|ubuntu|linux|windows)-/.exec(name)?.[1];
 
 /** Find the same deliverable in an optional earlier release.
  * @param path Current deb, AppImage or installer path.

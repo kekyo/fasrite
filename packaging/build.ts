@@ -20,7 +20,7 @@ import { availableParallelism } from 'node:os';
 import { runScriptOnceToText } from 'funcity';
 import { pack } from './npm.ts';
 import { inspectImages, recordRelease } from './release.ts';
-import { artifacts, select, type Target } from './targets.ts';
+import { artifacts, linuxBases, select, type Target } from './targets.ts';
 
 const [, , goal, os, cpu, dist] = process.argv;
 const format = goal.replace(/^package-/, '');
@@ -62,11 +62,7 @@ const stageLinux = (t: Target) => {
     i686: 'i686-linux-gnu',
   }[t.cpu];
   const native = 'localhost/fasrite-build:' + t.dist + '-amd64';
-  const base = {
-    trixie: 'debian:trixie',
-    noble: 'ubuntu:24.04',
-    resolute: 'ubuntu:26.04',
-  }[t.dist];
+  const base = linuxBases[t.dist];
   run(
     'podman',
     'build',

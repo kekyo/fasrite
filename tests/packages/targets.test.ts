@@ -47,14 +47,32 @@ test('all outputs have a unique filename and a supported platform', () => {
       .sort()
   ).toEqual([
     '@fasrite-linux-x64-1.2.3.tgz',
+    'fasrite-1.2.3-debian-trixie-amd64.deb',
     'fasrite-1.2.3-linux-amd64.AppImage',
     'fasrite-1.2.3-linux-amd64.zip',
+    'fasrite-1.2.3-ubuntu-24.04-amd64.deb',
+    'fasrite-1.2.3-ubuntu-26.04-amd64.deb',
     'fasrite-1.2.3.tgz',
-    'fasrite-debian13-trixie_1.2.3_amd64.deb',
-    'fasrite-ubuntu24.04-noble_1.2.3_amd64.deb',
-    'fasrite-ubuntu26.04-resolute_1.2.3_amd64.deb',
   ]);
 });
+test('deb filenames identify the release and Debian architecture', () => {
+  const names = artifacts(targets, '1.2.3')
+    .filter((f) => f.format === 'deb')
+    .map((f) => f.name)
+    .sort();
+  const expected = ['debian-trixie', 'ubuntu-24.04', 'ubuntu-26.04'].flatMap(
+    (release) =>
+      [
+        'amd64',
+        'arm64',
+        'armhf',
+        'riscv64',
+        ...(release === 'debian-trixie' ? ['i386'] : []),
+      ].map((arch) => 'fasrite-1.2.3-' + release + '-' + arch + '.deb')
+  );
+  expect(names).toEqual(expected.sort());
+});
+
 test('explicitly excluded targets are rejected', () => {
   for (const [format, os, cpu, dist] of [
     ['deb', 'linux', 'i686', 'noble'],

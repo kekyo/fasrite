@@ -142,9 +142,9 @@ if (images.length > 1) test('manifest', []);
 const groups = [...new Set(builds.filter((t) => t.deb).map((t) => t.dist))];
 const results = await Promise.all(
   groups.map(async (dist) => {
-    const packages = archives('deb').filter((file) =>
-      file.includes('-' + dist + '_')
-    );
+    const packages = files
+      .filter((f) => f.format === 'deb' && f.target?.dist === dist)
+      .map((f) => dir + '/' + f.name);
     assert(packages.length);
     const child = spawn(
       process.execPath,
