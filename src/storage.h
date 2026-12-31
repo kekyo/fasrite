@@ -193,6 +193,11 @@ class storage {
     void replay(string_view bytes,bool snapshot,bool delta=false);
     static constexpr unsigned max_deltas=3;
     std::set<string> changed_keys,saving_keys;
+    // First replacement since each boundary. Readers, versions and copies
+    // retain independent references through the same immutable extent lists.
+    std::map<string,extent_list> held,saving_held;
+    promise<void> sync_payloads(const std::vector<allocation*>& dirty);
+    promise<void> sync_generation();
     uint64_t dirty_since=0;
     bool periodic() const { return policy==durability::periodic && !directory.empty(); }
     uint64_t saved_sequence=0,delta_bytes=0;

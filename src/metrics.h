@@ -55,7 +55,7 @@ inline counter blob_scan, table_scan, tag_scan, tag_index;
 inline counter table_parse, table_rows;
 inline counter snapshot_delta, snapshot_merge;
 inline counter snapshot_start, snapshot_encode, snapshot_crc, snapshot_write, snapshot_sync, snapshot_publish;
-inline counter save_failures;
+inline counter save_failures,reused,retained;
 inline uint64_t pending=0; ///< Unsaved periodic transactions, including those being saved.
 /// @return Wall clock microseconds for correlation with client request traces.
 uint64_t now_us();

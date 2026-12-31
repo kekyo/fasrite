@@ -37,8 +37,8 @@ static void cut_power([[maybe_unused]] string_view phase) {
 #endif
 }
 
-// Each allocation owns [first,end). Publication only drops the old reference
-// after the replacing transaction is durable. Readers and snapshots also pin it.
+// Each allocation owns [first,end). Keep the prior durable reference through
+// WAL synchronization or checkpoint publication. Readers and snapshots also pin it.
 struct allocation {
     std::weak_ptr<free_ranges> pool;
     uint64_t first,end;
@@ -449,7 +449,7 @@ promise<string> storage::read_config(string path) {
 promise<void> storage::restore(string root, string service) {
     if (root.empty()) co_return;
 #if defined(FASRITE_TEST) && !defined(_WIN32)
-    if (service=="table" && std::getenv("FASRITE_PERIODIC")) policy=durability::periodic;
+    if (std::getenv("FASRITE_PERIODIC")) policy=durability::periodic;
 #endif
     directory = root + "/" + service + "/";
 #ifdef _WIN32
@@ -763,6 +763,37 @@ promise<void> storage::autosave() {
     }
 }
 
+promise<void> storage::sync_payloads(const std::vector<allocation*>& dirty) {
+    if (dirty.empty()) co_return;
+    failure_point("data-sync");
+    metrics::timer elapsed(metrics::data_sync);
+#ifdef _WIN32
+    checked_file(FlushFileBuffers(data));
+#else
+    co_await io.fsync(data);
+#endif
+    elapsed.finish();
+    // Writers may have appended more data during the sync. Only mark the
+    // allocations that were already complete at the boundary as clean.
+    for (auto pin:dirty) pin->dirty=false;
+    co_return;
+}
+
+promise<void> storage::sync_generation() {
+    std::vector<allocation*> dirty;
+    for (const auto& key:saving_keys) {
+        auto row=rows.find(key);
+        if (row==rows.end()) continue;
+        const auto& chunks=row->second.chunks;
+        for (size_t i=0;i<chunks.size();++i) {
+            const auto& part=chunks[i];
+            if (part.pin && part.pin->dirty) dirty.push_back(part.pin.get());
+        }
+    }
+    // The live row or its first replacement in held pins each pointer.
+    co_await sync_payloads(dirty);
+}
+
 promise<void> storage::checkpoint(bool rotating) {
     metrics::timer elapsed(metrics::snapshot);
     const auto start=metrics::enabled?metrics::now_us():0;
@@ -788,6 +819,10 @@ promise<void> storage::checkpoint(bool rotating) {
     freezing->delta=delta;
     changed_keys.swap(saving_keys);
     const auto since=std::exchange(dirty_since,0);
+    if (periodic() && rotating) {
+        held.swap(saving_held);
+        co_await sync_generation();
+    }
 #if defined(FASRITE_TEST) && !defined(_WIN32)
     if (periodic() && rotating) co_await pause_save(io,"frozen");
 #endif
@@ -877,6 +912,7 @@ promise<void> storage::checkpoint(bool rotating) {
         metrics::saved(saved_sequence,seq,saving_keys.size(),size,since,start,delta);
     }
     saving_keys.clear();
+    saving_held.clear();
     saved_sequence=seq;
     publication.finish();
     elapsed.finish(size);
@@ -936,6 +972,10 @@ promise<void> storage::append(record& row, string_view bytes,const bool* cancel)
             auto block=available->extract(available->begin());
             pos=block.key();
             length=std::min(length,block.mapped()-pos);
+            if (metrics::enabled) {
+                ++metrics::reused.calls;
+                metrics::reused.bytes+=length;
+            }
             block.key()+=length;
             if (block.key()<block.mapped()) available->insert(std::move(block));
         } else tail+=length;
@@ -1440,18 +1480,8 @@ promise<void> storage::drain() {
                     waiting.empty(),group.size()>=limit,log.size()>=(1U<<20),expired);
                 // Each batch pins even intermediate payloads until sync. Only
                 // these allocations can be marked clean after this fsync.
-                if (!dirty.empty()) {
-                    failure_point("data-sync");
-                    metrics::timer elapsed(metrics::data_sync);
-#ifdef _WIN32
-                    checked_file(FlushFileBuffers(data));
-#else
-                    co_await io.fsync(data);
-#endif
-                    elapsed.finish();
-                    if (spilled) cut_power("append-synced");
-                    for (auto pin:dirty) pin->dirty=false;
-                }
+                if (!dirty.empty()) co_await sync_payloads(dirty);
+                if (spilled) cut_power("append-synced");
                 journal_count+=updates.size();
                 journal_bytes+=log.size();
                 const auto before_sync=clock::now();
@@ -1471,7 +1501,16 @@ promise<void> storage::drain() {
             for (auto& batch:updates) {
                 exchange_rows(*this,batch);
                 if (disk) for (auto& [key,old]:batch) {
-                    changed_keys.insert(key);
+                    const bool first=changed_keys.insert(key).second;
+                    // The writer may already have encoded this key. Its disk
+                    // ranges still belong to the generation being published.
+                    if (first && periodic() && old && old->chunks.inline_size()<old->size) {
+                        held.emplace(key,old->chunks);
+                        if (metrics::enabled) {
+                            ++metrics::retained.calls;
+                            metrics::retained.bytes+=old->size-old->chunks.inline_size();
+                        }
+                    }
                     if (freezing && (!freezing->cursor || key>*freezing->cursor) &&
                         (!freezing->delta || saving_keys.contains(key)))
                         freezing->originals.try_emplace(key,std::move(old));

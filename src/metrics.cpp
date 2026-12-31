@@ -114,6 +114,8 @@ std::string sample() {
     emit("checkpointPublish",snapshot_publish);
     emit("checkpoint",snapshot);
     emit("saveFailures",save_failures);
+    emit("reused",reused);
+    emit("retained",retained);
     result+=",\"pending\":"+std::to_string(pending)+",\"saves\":["+saves+"]";
     saves.clear();
     emit("droppedEvents",dropped);

@@ -5,12 +5,17 @@
 //
 
 import { test, expect } from 'vitest';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { mkdtemp, rm, stat, readFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
-import { tableClient } from '../compatibility/adapter/account.ts';
+import {
+  blobSdk,
+  connectionString,
+  queues,
+  tableClient,
+} from '../compatibility/adapter/account.ts';
 import { testPath, traceChild } from '../paths.ts';
 import { startServer } from '../server.ts';
 
@@ -263,4 +268,289 @@ local(
     }
   },
   30000
+);
+
+const containerAt = (port: number) =>
+  blobSdk.BlobServiceClient.fromConnectionString(connectionString(port), {
+    retryOptions: { maxTries: 1 },
+  }).getContainerClient('periodic');
+const queueAt = (port: number) => queues(port).getQueueClient('periodic');
+
+for (const when of ['before', 'during', 'after'])
+  local(
+    'pins saved and in-flight Blob extents through publication ' + when,
+    async () => {
+      const root = await mkdtemp('build/periodic-');
+      const s = await launch(root, 'blob', { FASRITE_PAUSE_SAVE: 'ready' });
+      const bytes = 256 * 1024;
+      const size = async () =>
+        (await stat(root + '/blob/extents/00000001.dat')).size;
+      try {
+        const c = containerAt(s.port);
+        await c.create();
+        const a = c.getBlockBlobClient('first');
+        const b = c.getBlockBlobClient('next');
+        const write = async (i: number) =>
+          b.upload(Buffer.alloc(bytes, i), bytes);
+        await a.upload(Buffer.alloc(bytes, 1), bytes);
+        expect((await s.stats()).dataSync.calls).toBe(0);
+        s.command('s');
+        expect(await s.next()).toBe('ready');
+        s.command('y');
+        expect(await s.next()).toBe('saved');
+        expect((await s.stats()).dataSync.calls).toBe(1);
+        await a.delete();
+        await write(2);
+        expect(await size()).toBe(2 * bytes);
+        if (when === 'before') await s.crash();
+        else {
+          s.command('s');
+          expect(await s.next()).toBe('ready');
+          for (let i = 3; i <= 16; i++) await write(i);
+          expect(await size()).toBe(4 * bytes);
+          if (when === 'during') {
+            s.command('x');
+            expect((await s.exited)[0]).toBe(71);
+          } else {
+            s.command('y');
+            expect(await s.next()).toBe('saved');
+            await write(17);
+            const stats = await s.stats();
+            expect(stats.reused.bytes).toBeGreaterThanOrEqual(13 * bytes);
+            expect(stats.journalSync.calls).toBe(0);
+            await s.crash();
+          }
+        }
+        const r = await startServer('--location', root);
+        try {
+          const first = containerAt(r.port).getBlockBlobClient('first');
+          const next = containerAt(r.port).getBlockBlobClient('next');
+          expect(await (when === 'after' ? first : next).exists()).toBe(false);
+          const data = await (
+            when === 'after' ? next : first
+          ).downloadToBuffer();
+          expect(
+            data.equals(Buffer.alloc(bytes, when === 'after' ? 2 : 1))
+          ).toBe(true);
+        } finally {
+          await r.stop();
+        }
+      } finally {
+        await s.close();
+        await rm(root, { recursive: true });
+      }
+    }
+  );
+
+local(
+  'periodic Blob saves versions, copies, snapshots and spilled appends',
+  async () => {
+    const root = await mkdtemp('build/periodic-');
+    const s = await launch(root, 'blob', {}, '--versioning');
+    try {
+      const c = containerAt(s.port);
+      await c.create();
+      const b = c.getBlockBlobClient('a');
+      const data = Buffer.alloc(1025, 34);
+      const id = (await b.upload(data, data.length)).versionId!;
+      const copy = c.getBlockBlobClient('copy');
+      await copy.syncCopyFromURL(b.withVersion(id).url);
+      const snap = (await copy.createSnapshot()).snapshot!;
+      await b.upload('b', 1);
+      const a = c.getAppendBlobClient('append');
+      await a.create();
+      for (let i = 0; i < 65; i++)
+        await a.appendBlock(Buffer.alloc(1024, 42), 1024);
+      expect((await s.stats()).dataSync.calls).toBe(0);
+      await s.save();
+      expect((await s.stats()).dataSync.calls).toBe(1);
+      await s.crash();
+      const r = await startServer('--location', root, '--versioning');
+      try {
+        const saved = containerAt(r.port);
+        expect(
+          (
+            await saved
+              .getBlockBlobClient('a')
+              .withVersion(id)
+              .downloadToBuffer()
+          ).equals(data)
+        ).toBe(true);
+        expect(
+          (
+            await saved
+              .getBlockBlobClient('copy')
+              .withSnapshot(snap)
+              .downloadToBuffer()
+          ).equals(data)
+        ).toBe(true);
+        expect(
+          (await saved.getAppendBlobClient('append').downloadToBuffer()).equals(
+            Buffer.alloc(65 * 1024, 42)
+          )
+        ).toBe(true);
+      } finally {
+        await r.stop();
+      }
+    } finally {
+      await s.close();
+      await rm(root, { recursive: true });
+    }
+  }
+);
+
+local(
+  'periodic Queue retains saved receipts, bodies and visibility across reuse',
+  async () => {
+    const root = await mkdtemp('build/periodic-');
+    let s = await launch(root, 'queue');
+    try {
+      const q = queueAt(s.port);
+      await q.create();
+      await q.sendMessage('a'.repeat(1024));
+      const sent = await q.sendMessage('b'.repeat(8192));
+      const receipts = (
+        await Promise.all(
+          Array.from(
+            { length: 4 },
+            async () =>
+              (await q.receiveMessages({ visibilityTimeout: 3600 }))
+                .receivedMessageItems
+          )
+        )
+      ).flat();
+      expect(receipts).toHaveLength(2);
+      const a = receipts.find((r) => r.messageId !== sent.messageId)!;
+      const b = receipts.find((r) => r.messageId === sent.messageId)!;
+      await q.deleteMessage(a.messageId, a.popReceipt);
+      const changed = await q.updateMessage(
+        b.messageId,
+        b.popReceipt,
+        'c'.repeat(8192),
+        3600
+      );
+      await expect(
+        q.deleteMessage(b.messageId, b.popReceipt)
+      ).rejects.toMatchObject({ statusCode: 400 });
+      expect((await s.stats()).dataSync.calls).toBe(0);
+      await s.save();
+      await q.deleteMessage(b.messageId, changed.popReceipt!);
+      for (let i = 0; i < 4; i++) await q.sendMessage('z'.repeat(8192));
+      await s.crash();
+      s = await launch(root, 'queue');
+      const next = queueAt(s.port);
+      expect((await next.peekMessages()).peekedMessageItems).toHaveLength(0);
+      await next.updateMessage(b.messageId, changed.popReceipt!, undefined, 0);
+      const [again] = (await next.receiveMessages()).receivedMessageItems;
+      expect(again.messageText).toBe('c'.repeat(8192));
+      expect(again.dequeueCount).toBe(2);
+      await next.deleteMessage(again.messageId, again.popReceipt);
+      await next.sendMessage('expires', { messageTimeToLive: 1 });
+      await delay(1100);
+      expect((await next.getProperties()).approximateMessagesCount).toBe(0);
+      await s.save();
+      expect((await s.stats()).dataSync.calls).toBe(0);
+      await s.crash();
+      const r = await startServer('--service', 'queue', '--location', root);
+      try {
+        expect(
+          (await queueAt(r.port).getProperties()).approximateMessagesCount
+        ).toBe(0);
+      } finally {
+        await r.stop();
+      }
+    } finally {
+      await s.close();
+      await rm(root, { recursive: true });
+    }
+  }
+);
+
+local(
+  'a failed periodic payload write cannot publish the incomplete Blob',
+  async () => {
+    const root = await mkdtemp('build/periodic-');
+    const s = await launch(root, 'blob', { FASRITE_FAIL_AT: 'write' });
+    try {
+      const c = containerAt(s.port);
+      await c.create();
+      const b = c.getBlockBlobClient('a');
+      await b.upload('ok', 2);
+      await expect(b.upload(Buffer.alloc(1025), 1025)).rejects.toMatchObject({
+        statusCode: 500,
+      });
+      expect((await b.downloadToBuffer()).toString()).toBe('ok');
+    } finally {
+      await s.close();
+      await rm(root, { recursive: true });
+    }
+  }
+);
+
+local(
+  'a suspended periodic download retains every byte across overwrites',
+  async () => {
+    const root = await mkdtemp('build/periodic-');
+    const s = await launch(root, 'blob', {
+      FASRITE_PERIODIC: 'timer',
+      FASRITE_TRACE_STREAM: 'during',
+    });
+    try {
+      const c = containerAt(s.port);
+      await c.create();
+      const b = c.getBlockBlobClient('reading');
+      const data = Buffer.alloc(4 * 1024 * 1024, 17);
+      await b.upload(data, data.length);
+      const read = b.downloadToBuffer();
+      expect(await s.next()).toBe('before');
+      expect(await s.next()).toBe('during');
+      await b.upload(Buffer.alloc(data.length, 2), data.length);
+      await b.upload(Buffer.alloc(data.length, 3), data.length);
+      s.command('y');
+      expect((await read).equals(data)).toBe(true);
+    } finally {
+      await s.close();
+      await rm(root, { recursive: true });
+    }
+  }
+);
+
+local(
+  'repeated checkpoints recycle intermediate payloads at the inline boundary',
+  async () => {
+    const root = await mkdtemp('build/periodic-');
+    const s = await launch(root, 'blob');
+    try {
+      const c = containerAt(s.port);
+      await c.create();
+      const b = c.getBlockBlobClient('body');
+      const bytes = 1024 * 1024;
+      for (let n = 0; n < 8; n++) {
+        for (const length of [1023, 1024, 1025, bytes, bytes, bytes])
+          await b.upload(Buffer.alloc(length, n), length);
+        await s.save();
+        const stats = await s.stats();
+        expect(stats.dataSync.calls).toBe(1);
+        const size = (await stat(root + '/blob/extents/00000001.dat')).size;
+        const rss = /VmRSS:\s+(\d+)/.exec(
+          await readFile('/proc/' + s.child.pid + '/status', 'utf8')
+        )![1];
+        console.log(
+          'generation',
+          n + 1,
+          'rssKiB',
+          rss,
+          'extentBytes',
+          size,
+          'reusedBytes',
+          stats.reused.bytes
+        );
+        expect(size).toBeLessThanOrEqual(3 * bytes + 1025);
+        if (n > 0) expect(stats.reused.bytes).toBeGreaterThanOrEqual(2 * bytes);
+      }
+    } finally {
+      await s.close();
+      await rm(root, { recursive: true });
+    }
+  }
 );
