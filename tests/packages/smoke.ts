@@ -52,14 +52,14 @@ export const exercise = async (
 /** Check a CLI outside its installation directory, including recovery.
  * @param executable Absolute path to the installed program.
  * @param cwd Disposable data directory.
- * @param restricted Optional test filter to deny ring setup on selected starts.
+ * @param restricted Optional ring filter and policies for the writer and reader.
  * @param runner Explicit emulator for formats not matched by binfmt_misc.
  * @param upgrade Install the current release after persisting data with the previous one.
  */
 export const smoke = async (
   executable: string,
   cwd: string,
-  restricted?: { filter: string; write: boolean },
+  restricted?: { filter: string; write: boolean; policies: string[] },
   runner?: string,
   upgrade?: { version: string; install: () => void }
 ) => {
@@ -106,6 +106,9 @@ export const smoke = async (
         ...(consoleTest ? [command] : []),
         ...(filtered ? ['1', command] : []),
         ...options,
+        ...(restricted?.policies.length
+          ? ['--durability', restricted.policies[write ? 0 : 1]]
+          : []),
         // Wine is killed by the Unix test harness. Its restart requires
         // writes acknowledged under a synchronous policy.
         ...(win ? ['--durability', 'group'] : []),

@@ -36,6 +36,8 @@ const launch = async (
       '0',
       '--silent',
       '--metrics',
+      '--durability',
+      'periodic',
       '--location',
       root,
       ...options,

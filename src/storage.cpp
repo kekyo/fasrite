@@ -454,9 +454,6 @@ promise<string> storage::read_config(string path) {
 // cppcheck-suppress passedByValue
 promise<void> storage::restore(string root, string service) {
     if (root.empty()) co_return;
-#ifdef FASRITE_TEST
-    if (std::getenv("FASRITE_PERIODIC")) policy=durability::periodic;
-#endif
     directory = root + "/" + service + "/";
 #ifdef _WIN32
     std::filesystem::create_directories(directory);

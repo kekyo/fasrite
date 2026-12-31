@@ -29,10 +29,10 @@ export const checkShutdown = async (
 ) => {
   const windows = process.platform === 'win32';
   const root = await mkdtemp(testPath('shutdown-'));
-  const binary = testPath(
-    windows ? 'windows/fasrite-test.exe' : 'fasrite-test'
-  );
+  const binary = testPath(windows ? 'windows/fasrite.exe' : 'fasrite');
   const args = [
+    '--durability',
+    'periodic',
     '--service',
     service,
     '--port',
@@ -49,7 +49,6 @@ export const checkShutdown = async (
         {
           env: {
             ...process.env,
-            FASRITE_PERIODIC: 'timer',
             AZURITE_ACCOUNTS: account + ':' + key + ';another:' + key,
           },
           stdio: ['pipe', 'pipe', 'inherit'],

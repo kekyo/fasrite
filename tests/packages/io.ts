@@ -81,12 +81,20 @@ try {
   }
   if (requireUring) {
     for (const write of [false, true]) {
-      const data = join(cwd, 'cross-' + write);
-      mkdirSync(data);
-      await smoke(binary, data, { filter, write });
-      const logs = readFileSync(join(data, 'debug.log'), 'utf8');
-      assert.match(logs, /I\/O: io_uring/);
-      assert.match(logs, /I\/O: POSIX \+ libuv/);
+      for (const policies of [
+        [],
+        ['periodic', 'group'],
+        ['group', 'periodic'],
+        ['periodic', 'strict'],
+        ['strict', 'periodic'],
+      ]) {
+        const data = join(cwd, 'cross-' + write + '-' + policies.join('-'));
+        mkdirSync(data);
+        await smoke(binary, data, { filter, write, policies });
+        const logs = readFileSync(join(data, 'debug.log'), 'utf8');
+        assert.match(logs, /I\/O: io_uring/);
+        assert.match(logs, /I\/O: POSIX \+ libuv/);
+      }
     }
   }
 } finally {
