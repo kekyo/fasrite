@@ -5,7 +5,7 @@
  */
 
 #pragma once
-#include "http.h"
+#include "storage.h"
 #include <array>
 
 namespace fasrite {
@@ -14,7 +14,8 @@ struct command_line {
     uint16_t port=10000;
     std::array<uint16_t,3> ports{10000,10001,10002};
     bool specified_port=false,per_service=false,benchmark=false,versioning=false;
-    bool grouped=true,skip_check=false,memory=false,silent=false;
+    durability persistence=durability::periodic; ///< Policy for all file-backed accounts.
+    bool skip_check=false,memory=false,silent=false;
     size_t buffers=2;
     uint64_t extent_limit=0;
 #ifndef _WIN32

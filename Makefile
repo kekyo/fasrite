@@ -173,7 +173,7 @@ clean:
 	$(RM) -r build/check build/asan build/ubsan build/valgrind build/system
 	$(RM) $(OUT)/.allocator-jemalloc $(OUT)/.allocator-system
 	$(RM) $(OUT)/extents-bench $(OUT)/sync-bench $(OUT)/splice-bench
-	$(RM) $(OUT)/get $(OBJECTS) $(OBJECTS:.o=.d) $(OUT)/fasrite $(OUT)/batch-driver $(OUT)/native-driver $(OUT)/checksum $(OUT)/fasrite-test $(OUT)/storage-test.o $(OUT)/storage-test.d $(WIN_OBJECTS) $(WIN_OBJECTS:.o=.d) $(WIN_OUT)/fasrite.exe $(WIN_OUT)/storage-test.o $(WIN_OUT)/storage-test.d $(WIN_OUT)/fasrite-test.exe $(WIN_OUT)/native-driver.exe $(WIN_OUT)/checksum.exe
+	$(RM) $(OUT)/get $(OBJECTS) $(OBJECTS:.o=.d) $(OUT)/fasrite $(OUT)/batch-driver $(OUT)/native-driver $(OUT)/checksum $(OUT)/fasrite-test $(OUT)/storage-test.o $(OUT)/storage-test.d $(WIN_OBJECTS) $(WIN_OBJECTS:.o=.d) $(WIN_OUT)/fasrite.exe $(WIN_OUT)/storage-test.o $(WIN_OUT)/storage-test.d $(WIN_OUT)/fasrite-test.exe $(WIN_OUT)/native-driver.exe $(WIN_OUT)/checksum.exe $(WIN_OUT)/console.exe
 
 -include $(OBJECTS:.o=.d)
 
@@ -271,7 +271,7 @@ $(WIN_OUT)/native-driver.exe: tests/compatibility/adapter/native.cpp $(filter-ou
 -include $(WIN_OBJECTS:.o=.d) $(WIN_OUT)/storage-test.d
 
 .PHONY: windows-runtime windows-tests test-wine
-windows-tests: windows-runtime $(WIN_OUT)/fasrite-test.exe $(WIN_OUT)/native-driver.exe $(WIN_OUT)/checksum.exe
+windows-tests: windows-runtime $(WIN_OUT)/console.exe $(WIN_OUT)/fasrite-test.exe $(WIN_OUT)/native-driver.exe $(WIN_OUT)/checksum.exe
 
 $(WIN_OUT)/checksum.exe: benchmarks/checksum.cpp $(WIN_OUT)/crc64.o Makefile
 	$(WIN_CXX) $(WIN_CPPFLAGS) $(CXXFLAGS) $(WIN_RUNTIME) $(filter-out Makefile,$^) $(WIN_LDLIBS) -o $@
@@ -309,6 +309,10 @@ test-wine: windows-runtime node_modules/.package-lock.json deps/azurite/dist/tes
 .PHONY: bench-queue bench-table
 bench-queue bench-table: $(OUT)/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	node benchmarks/$(@:bench-%=%).ts
+
+.PHONY: bench-sustained
+bench-sustained: $(OUT)/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
+	node benchmarks/sustained.ts
 
 .PHONY: bench-checkpoint
 bench-checkpoint: $(OUT)/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
@@ -402,3 +406,7 @@ $(PACKAGE_TARGETS): build/generated/version.h
 .PHONY: test-packages
 test-packages: node_modules/.package-lock.json deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	node tests/packages/release.ts "$(OS)" "$(CPU)" "$(DIST)"
+
+$(WIN_OUT)/console.exe: tests/rover/console.c
+	@mkdir -p $(@D)
+	$(WIN_CC) $(CFLAGS) -Wall -Wextra -Wpedantic $< -o $@

@@ -25,6 +25,10 @@ type Run = Measurement & {
   name: string;
   op: string;
   rev: string;
+  policy: string;
+  requested: string;
+  syncBeforeResponse: boolean;
+  stopMs: number;
   serverPeakKiB: number;
   serverCpuSeconds: number;
   recoveryMs: number;
@@ -74,6 +78,9 @@ await writeFile(
 );
 const metrics = [
   'revision',
+  'requested',
+  'policy',
+  'sync_before_response',
   'RPS',
   'MiB/s',
   'p50_ms',
@@ -82,6 +89,7 @@ const metrics = [
   'CPU_s',
   'peak_KiB',
   'errors',
+  'stop_ms',
   'restart_ms',
 ];
 const table = [
@@ -150,8 +158,13 @@ for (const mode of modes) {
       const fields = (index: number) => {
         const line = data[index],
           info = stats[index];
+        const server = rows.find((r) => r.rev && r.name === info.name);
+        const restart = rows.find((r) => r.recoveryMs && r.name === info.name);
         return [
-          rows.find((r) => r.rev && r.name === info.name)?.rev,
+          server?.rev,
+          server?.requested,
+          server?.policy,
+          server?.syncBeforeResponse,
           line.rps,
           line.MiBps,
           line.p50ms,
@@ -160,7 +173,8 @@ for (const mode of modes) {
           info.serverCpuSeconds,
           info.serverPeakKiB,
           line.errors + line.warmupErrors,
-          rows.find((r) => r.recoveryMs && r.name === info.name)?.recoveryMs,
+          restart?.stopMs,
+          restart?.recoveryMs,
         ];
       };
       const valid =

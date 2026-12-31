@@ -14,7 +14,7 @@ import {
   tableClient,
 } from '../compatibility/adapter/account.ts';
 
-for (const policy of ['default', 'strict', 'group']) {
+for (const policy of ['strict', 'group']) {
   test(
     policy +
       ' preserves acknowledged concurrent writes and serializes conflicting ETags',
@@ -183,3 +183,35 @@ for (const policy of ['strict', 'group']) {
     }
   });
 }
+
+test('the default file policy acknowledges requests before the periodic save', async () => {
+  const root = await mkdtemp('build/default-policy-');
+  const server = await startServer(
+    '--service',
+    'table',
+    '--location',
+    root,
+    '--metrics'
+  );
+  try {
+    const table = tableClient(server.port, 'DefaultPolicy');
+    await table.createTable();
+    await Promise.all(
+      Array.from(
+        { length: 32 },
+        async (_, i) =>
+          await table.createEntity({ partitionKey: 'p', rowKey: String(i) })
+      )
+    );
+    const stats = await (
+      await fetch('http://127.0.0.1:' + server.port + '/__fasrite/metrics')
+    ).json();
+    expect(stats.transactions.calls).toBe(33);
+    expect(stats.journalSync.calls).toBe(0);
+    expect(stats.metadataWrite.calls).toBe(0);
+    expect(stats.pending).toBe(33);
+  } finally {
+    await server.stop();
+    await rm(root, { recursive: true });
+  }
+});

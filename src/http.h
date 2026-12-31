@@ -17,6 +17,7 @@
 #include <functional>
 #include <iosfwd>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <span>
@@ -25,8 +26,15 @@
 
 namespace fasrite {
 #ifdef _WIN32
-using io_engine=cardio::io_completion_port;
 using socket_id=SOCKET;
+/// Process-local Windows dispatcher resources.
+struct io_engine {
+    cardio::io_completion_port port; ///< Stable file and listener handles.
+    cardio::cancellation_source stopping; ///< Cancels outstanding accepts and timers.
+    std::set<socket_id> sockets; ///< Active client connections on the dispatcher.
+    /// @param entries Maximum number of queued and in-flight operations.
+    explicit io_engine(unsigned entries):port(entries) {}
+};
 #else
 using socket_id=int;
 #endif

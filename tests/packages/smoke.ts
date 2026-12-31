@@ -52,14 +52,14 @@ export const exercise = async (
 /** Check a CLI outside its installation directory, including recovery.
  * @param executable Absolute path to the installed program.
  * @param cwd Disposable data directory.
- * @param restricted Optional test filter to deny ring setup on selected starts.
+ * @param restricted Optional ring filter and policies for the writer and reader.
  * @param runner Explicit emulator for formats not matched by binfmt_misc.
  * @param upgrade Install the current release after persisting data with the previous one.
  */
 export const smoke = async (
   executable: string,
   cwd: string,
-  restricted?: { filter: string; write: boolean },
+  restricted?: { filter: string; write: boolean; policies: string[] },
   runner?: string,
   upgrade?: { version: string; install: () => void }
 ) => {
@@ -95,11 +95,23 @@ export const smoke = async (
       assert.match(invalid.stderr, /Unknown option/);
     }
     const filtered = restricted?.write === write;
+    const consoleTest = process.platform === 'win32' && !(upgrade && write);
     const child = spawn(
-      filtered ? restricted.filter : command,
+      consoleTest
+        ? resolve('build/windows/console.exe')
+        : filtered
+          ? restricted.filter
+          : command,
       [
+        ...(consoleTest ? [command] : []),
         ...(filtered ? ['1', command] : []),
         ...options,
+        ...(restricted?.policies.length
+          ? ['--durability', restricted.policies[write ? 0 : 1]]
+          : []),
+        // Wine is killed by the Unix test harness. Its restart requires
+        // writes acknowledged under a synchronous policy.
+        ...(win ? ['--durability', 'group'] : []),
         '--blobPort',
         '0',
         '--queuePort',
@@ -114,7 +126,7 @@ export const smoke = async (
         '--accountConfigAsJson',
         '{"isBlobVersioningEnabled": false}',
       ],
-      { cwd, env, stdio: ['ignore', 'pipe', 'inherit'] }
+      { cwd, env, stdio: ['pipe', 'pipe', 'inherit'] }
     );
     const exit = once(child, 'exit');
     const timer = setTimeout(() => child.kill('SIGKILL'), 60000);
@@ -129,7 +141,8 @@ export const smoke = async (
       assert.equal(ports.length, 3);
       await exercise(ports, write);
     } finally {
-      if (
+      if (consoleTest) child.stdin.end('c');
+      else if (
         process.platform === 'win32' &&
         runner &&
         child.pid &&
@@ -137,8 +150,10 @@ export const smoke = async (
       )
         execFileSync('taskkill.exe', ['/pid', String(child.pid), '/t', '/f']);
       else child.kill();
-      await exit;
+      const [code] = await exit;
       clearTimeout(timer);
+      if (consoleTest || (!win && process.platform !== 'win32'))
+        assert.equal(code, 0);
     }
   }
   console.log('fasrite', versions[0], executable, 'OK');

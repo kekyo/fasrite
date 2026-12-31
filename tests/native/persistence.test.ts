@@ -13,7 +13,12 @@ import { blobSdk, connectionString } from '../compatibility/adapter/account.ts';
 test('restart restores committed bytes and ignores an incomplete journal tail', async () => {
   const root = await mkdtemp('build/persist-');
   const start = async () => {
-    const server = await startServer('--location', root);
+    const server = await startServer(
+      '--location',
+      root,
+      '--durability',
+      'group'
+    );
     const service = blobSdk.BlobServiceClient.fromConnectionString(
       connectionString(server.port),
       { retryOptions: { maxTries: 1 } }

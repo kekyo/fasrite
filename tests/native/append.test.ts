@@ -161,7 +161,7 @@ for (const point of ['switch', 'snapshot-ready', 'published', 'retired'])
     'inline append and deletion survive a checkpoint interruption at ' + point,
     async () => {
       const root = await mkdtemp('build/inline-checkpoint-');
-      const args = ['--location', root];
+      const args = ['--location', root, '--durability', 'group'];
       try {
         const initial = await startServer(...args);
         try {

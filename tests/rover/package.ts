@@ -46,7 +46,13 @@ execFileSync(
 );
 
 const local = ['node.exe'];
-for (const name of ['fasrite', 'fasrite-test', 'native-driver', 'checksum']) {
+for (const name of [
+  'fasrite',
+  'fasrite-test',
+  'native-driver',
+  'checksum',
+  'console',
+]) {
   const file = 'build/windows/' + name + '.exe';
   execFileSync('x86_64-w64-mingw32-strip', [file, '-o', stage + '/' + file]);
   local.push(file);
@@ -57,7 +63,9 @@ const files = [
   'tests/paths.ts',
   'tests/cli.ts',
   'tests/server.ts',
+  'tests/shutdown.ts',
   'tests/rover/verify.ts',
+  'tests/packages/smoke.ts',
   'tests/compatibility/runner/windows.ts',
   'deps/azurite/package.json',
   ...['account', 'batch', 'factory', 'native'].map(
@@ -79,7 +87,6 @@ if (process.env.DISTRIBUTIONS === '1') {
   )![1];
   files.push(
     'tests/packages/npm.ts',
-    'tests/packages/smoke.ts',
     'tests/rover/packages.ts',
     'build/generated/version.h',
     'artifacts/fasrite-' + version + '.tgz'

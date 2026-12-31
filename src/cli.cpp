@@ -59,7 +59,13 @@ fasrite extensions
       --accessLog                  Enable access logs, excludes --silent
       --versioning                 Enable Blob versions without account config
       --buffers 1|2|4|8            Transfer buffer count (2)
-      --durability strict|group    Journal synchronization policy (group)
+      --durability periodic|group|strict  File persistence policy (periodic)
+                                   periodic returns success before disk sync.
+                                   Save changes every 5 seconds and
+                                   on normal shutdown. A crash can lose updates
+                                   since the last completed save.
+                                   group syncs queued writes together before success.
+                                   strict syncs each request before success.
       --metrics                    Expose diagnostics
       --echo                       Run the HTTP benchmark listener
 )";
@@ -170,8 +176,10 @@ bool command_line::parse(int argc,char** argv) {
             if (!buffers || (buffers&(buffers-1))) throw std::invalid_argument("Invalid --buffers count");
         } else if (option=="--durability") {
             const auto policy=value();
-            if (policy!="strict" && policy!="group") throw std::invalid_argument("Invalid --durability policy");
-            grouped=policy=="group";
+            if (policy=="periodic") persistence=durability::periodic;
+            else if (policy=="group") persistence=durability::group;
+            else if (policy=="strict") persistence=durability::strict;
+            else throw std::invalid_argument("Invalid --durability policy");
         } else if (option=="--versioning") versioning=true;
         else if (option=="--accountConfigFilePath") config=value();
         else if (option=="--accountStorePath") account_path=value();

@@ -5,6 +5,7 @@
 //
 
 import assert from 'node:assert/strict';
+import { checkShutdown } from '../../shutdown.ts';
 import { checkArguments, checkListeners } from '../../cli.ts';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -79,7 +80,13 @@ const testServer = async (name: string, fault?: string, cut?: string) => {
   if (fault) process.env.FASRITE_FAIL_AT = fault;
   if (cut) process.env.FASRITE_CUT_AT = cut;
   try {
-    const server = await startServerAt(0, '--location', resolve(sandbox, name));
+    const server = await startServerAt(
+      0,
+      '--location',
+      resolve(sandbox, name),
+      '--durability',
+      'group'
+    );
     const container = blobSdk.BlobServiceClient.fromConnectionString(
       connectionString(server.port),
       { retryOptions: { maxTries: 1 } }
@@ -221,6 +228,9 @@ const recovery = async () => {
 };
 
 try {
+  for (const service of ['blob', 'all'] as const)
+    await checkShutdown('SIGINT', service);
+  console.log('Console Ctrl+C and multiple accounts restored successfully');
   await resetDuringUpload();
   await recovery();
   official('common/EnvironmentFunctions', 49);

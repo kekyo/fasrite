@@ -10,7 +10,7 @@ import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { blobSdk, key } from '../compatibility/adapter/account.ts';
+import { account, blobSdk, key } from '../compatibility/adapter/account.ts';
 import { exercise } from './smoke.ts';
 
 const engine = process.env.ENGINE ?? 'podman';
@@ -104,6 +104,36 @@ try {
   await scenario(volume, [], defaults, true, false);
   await scenario(volume, [], defaults, false, true);
   await scenario(volume, [], defaults, false, false);
+  // Stop the container immediately after acknowledging both accounts.
+  for (const single of [true, false]) {
+    for (const write of [true, false]) {
+      await scenario(
+        volume,
+        single
+          ? ['azurite-blob', '-l', '/data/single', '--blobHost', '0.0.0.0']
+          : [],
+        single ? [10000] : defaults,
+        write,
+        false,
+        ['-e', 'AZURITE_ACCOUNTS=' + account + ':' + key + ';another:' + key],
+        async (port) => {
+          for (const id of [account, 'another']) {
+            const c = new blobSdk.BlobServiceClient(
+              'http://127.0.0.1:' + port + '/' + id,
+              new blobSdk.StorageSharedKeyCredential(id, key),
+              { retryOptions: { maxTries: 1 } }
+            ).getContainerClient('accounts');
+            const b = c.getBlockBlobClient('item');
+            if (write) {
+              await c.create();
+              await b.upload(id, id.length);
+            }
+            assert.equal((await b.downloadToBuffer()).toString(), id);
+          }
+        }
+      );
+    }
+  }
   const custom = [
     'azurite',
     '-l',

@@ -143,6 +143,13 @@ struct digest_pool {
     size_t active=0; ///< Reserved on the I/O thread until the worker returns.
 };
 
+/// File-mode synchronization policy. Memory stores ignore this setting.
+enum class durability {
+    strict, ///< Synchronize each transaction before acknowledging it.
+    group,  ///< Share a synchronization between queued transactions.
+    periodic ///< Save committed keys in the background.
+};
+
 /// Service-local index with optional journal and immutable file extents.
 class storage {
     io_engine& io;
@@ -169,14 +176,14 @@ class storage {
     void restore_ranges();
     struct transaction;
     std::deque<transaction*> waiting;
-    bool grouped=false, running=false, failed=false;
+    durability policy;
+    bool running=false, failed=false;
     promise<void> drain();
     promise<void> spill_append(record& row);
     // Preserve only the first pre-commit value of keys ahead of the writer.
     struct checkpoint_view {
         std::optional<string> cursor;
         changes originals;
-        std::set<string> keys;
         bool delta=false;
     };
     uint64_t index_bytes=0;
@@ -185,7 +192,15 @@ class storage {
     promise<void> checkpoint(bool rotating);
     void replay(string_view bytes,bool snapshot,bool delta=false);
     static constexpr unsigned max_deltas=3;
-    std::set<string> changed_keys;
+    std::set<string> changed_keys,saving_keys;
+    // First replacement since each boundary. Readers, versions and copies
+    // retain independent references through the same immutable extent lists.
+    std::map<string,extent_list> held,saving_held;
+    bool retrying=false,publishing=false;
+    promise<void> sync_payloads(const std::vector<allocation*>& dirty);
+    promise<void> sync_generation();
+    uint64_t dirty_since=0;
+    bool periodic() const { return policy==durability::periodic && !directory.empty(); }
     uint64_t saved_sequence=0,delta_bytes=0;
     unsigned generations=0;
     promise<void> publish(const string& name);
@@ -195,21 +210,18 @@ class storage {
 public:
     /// Create an empty store.
     /// @param queue Shared dispatcher ring.
-    /// @param group Allow pending updates to share durable synchronization.
+    /// @param mode File synchronization policy. Standalone adapters synchronize each update.
     /// @param depth Number of transfer buffers including the active buffer.
-    explicit storage(io_engine& queue,bool group=false,size_t depth=2) : io(queue),buffers(depth),grouped(group) {}
+    explicit storage(io_engine& queue,durability mode=durability::strict,size_t depth=2)
+        : io(queue),buffers(depth),policy(mode) {}
     storage(const storage&) = delete;
     storage& operator=(const storage&) = delete;
     ~storage();
 
     /// Cancellation signal for background work during server shutdown.
-    /// @return Dispatcher-local token, or an inert token on Windows.
+    /// @return Dispatcher-local token.
     cardio::cancellation stopping() const {
-#ifdef _WIN32
-        return {};
-#else
         return io.stopping.get_cancellation();
-#endif
     }
 
     using registry=std::map<string,storage*,std::less<>>;
@@ -238,6 +250,12 @@ public:
     /// @param service Service directory name.
     /// @return Completion of recovery.
     promise<void> restore(string root, string service);
+    /// Run one non-overlapping save loop for this store until listener shutdown.
+    /// @return Completion once the timer and any active save have stopped.
+    promise<void> autosave();
+    /// Save any remaining periodic changes after all requests and timers finish.
+    /// @return False if publication failed or requires recovery.
+    promise<bool> flush();
     /// Read a bounded account configuration through the platform I/O backend.
     /// @param path JSON configuration selected by the operator.
     /// @return Contents of the configuration.
@@ -274,7 +292,7 @@ public:
     /// @param out HTTP output stream.
     /// @return Transfer completion.
     promise<void> send(const record& row, response_writer& out);
-    /// Serialize preparation and publish one atomic update after durable synchronization.
+    /// Serialize preparation and publish one atomic update under the selected policy.
     /// @param prepare Synchronous validation and staging callback, in arrival order.
     /// @param delta Optional append details valid through completion. The callback
     /// must leave every preceding extent unchanged when supplying this hint.

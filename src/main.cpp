@@ -35,7 +35,34 @@ static promise<void> echo(const http_request&, body_reader& in, response_writer&
     co_await out.reply(200, body);
 }
 
-#ifndef _WIN32
+#ifdef _WIN32
+// The console control callback runs on a system thread. Only signal the
+// event there. Cancellation and socket ownership stay on the dispatcher.
+static HANDLE stop_event;
+
+static BOOL WINAPI interrupt(DWORD type) {
+    if (type!=CTRL_C_EVENT && type!=CTRL_BREAK_EVENT) return FALSE;
+    return SetEvent(stop_event);
+}
+
+struct console_stop {
+    console_stop() {
+        stop_event=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+        if (!stop_event || !SetConsoleCtrlHandler(interrupt,TRUE))
+            throw std::system_error(GetLastError(),std::system_category(),"Console control handler");
+    }
+    ~console_stop() {
+        SetConsoleCtrlHandler(interrupt,FALSE);
+        CloseHandle(stop_event);
+    }
+};
+
+static promise<void> stop_server(io_engine& io) {
+    co_await cardio::from_win32_handle(stop_event);
+    io.stopping.cancel();
+    for (auto socket:io.sockets) ::shutdown(socket,SD_BOTH);
+}
+#else
 // Block before libuv or digest workers start so the dispatcher receives the
 // signal. A PID namespace init process also needs a non-default disposition.
 static int stop_descriptor() {
@@ -75,6 +102,7 @@ int main(int argc, char** argv) {
         WSADATA winsock{};
         if (WSAStartup(MAKEWORD(2,2),&winsock)) throw std::runtime_error("Winsock initialization failed");
         struct cleanup { ~cleanup(){WSACleanup();} } winsock_cleanup;
+        console_stop signals;
         cardio::dispatcher_host_win32 dispatcher(cardio::dispatcher_thread_policy::current_thread);
 #else
         struct stop_handle {
@@ -145,7 +173,7 @@ int main(int argc, char** argv) {
             const auto& name=names[i];
             if (cli.service!="all" && cli.service!=name) continue;
             for (const auto& [owner,keys]:accounts()) {
-                auto& store=*stores.emplace_back(std::make_unique<storage>(io,cli.grouped,cli.buffers));
+                auto& store=*stores.emplace_back(std::make_unique<storage>(io,cli.persistence,cli.buffers));
                 store.owner=owner;
                 if (i!=2) store.remaining_bytes=remaining;
                 store.skip_api_version_check=cli.skip_check;
@@ -189,7 +217,10 @@ int main(int argc, char** argv) {
             servers.emplace_back(listen_http(io,selected,std::move(handle),cli.options));
             (void)servers.back().try_result();
         }
-#ifndef _WIN32
+        for (auto& store:stores) servers.emplace_back(store->autosave());
+#ifdef _WIN32
+        cardio::fire_and_forget(stop_server(io));
+#else
         if (!stop_on_eof) cardio::fire_and_forget(stop_server(io,signals.fd));
         // Recovery parks the primary dispatcher on its own. Start the workers
         // only once the listeners keep the shared dispatcher group alive.
@@ -206,6 +237,17 @@ int main(int argc, char** argv) {
 #endif
         dispatcher.park();
         for (auto& server:servers) (void)server.try_result();
+        // All connection, timer and worker continuations have drained. Finish
+        // every store even if one account cannot publish its final generation.
+        std::vector<promise<bool>> saves;
+        for (auto& store:stores) saves.emplace_back(store->flush());
+        dispatcher.park();
+        bool complete=true;
+        for (auto& save:saves) {
+            const auto result=save.try_result();
+            if (!result || !*result) complete=false;
+        }
+        if (!complete) throw std::runtime_error("Storage final save failed. Restart to recover the last complete generation.");
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

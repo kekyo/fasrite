@@ -113,6 +113,10 @@ for (const memory of [false, true]) {
         const cwd = await mkdtemp(testPath('combined-'));
         const flags = [
           '--disableTelemetry',
+          // Unix signals terminate Wine without a Windows console interrupt.
+          ...(process.env.FASRITE_WINE === '1'
+            ? ['--durability', 'group']
+            : []),
           '--blobPort',
           '0',
           '--queuePort',

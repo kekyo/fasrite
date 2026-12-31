@@ -8,7 +8,7 @@
 #include <utility>
 
 namespace fasrite::metrics {
-static std::string groups,idles,downloads;
+static std::string groups,idles,downloads,saves;
 static counter dropped;
 
 static void record(std::string& events,const std::string& event) {
@@ -16,6 +16,18 @@ static void record(std::string& events,const std::string& event) {
     if (events.size()>=(4U<<20)) { ++dropped.calls; return; }
     if (!events.empty()) events+=',';
     events+=event;
+}
+
+uint64_t now_us() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+void saved(uint64_t from,uint64_t to,size_t keys,uint64_t bytes,uint64_t dirty,uint64_t start,bool delta) {
+    record(saves,"{\"from\":"+std::to_string(from)+",\"to\":"+std::to_string(to)+
+        ",\"keys\":"+std::to_string(keys)+",\"bytes\":"+std::to_string(bytes)+
+        ",\"dirtyUs\":"+std::to_string(dirty)+",\"startUs\":"+std::to_string(start)+
+        ",\"endUs\":"+std::to_string(now_us())+",\"delta\":"+(delta?"true":"false")+"}");
 }
 
 void group(size_t queued,size_t updates,size_t bytes,uint64_t ns,bool empty,bool count,bool volume,bool deadline) {
@@ -101,6 +113,11 @@ std::string sample() {
     emit("checkpointSync",snapshot_sync);
     emit("checkpointPublish",snapshot_publish);
     emit("checkpoint",snapshot);
+    emit("saveFailures",save_failures);
+    emit("reused",reused);
+    emit("retained",retained);
+    result+=",\"pending\":"+std::to_string(pending)+",\"saves\":["+saves+"]";
+    saves.clear();
     emit("droppedEvents",dropped);
     result+=",\"groups\":["+groups+"],\"idleTimeouts\":["+idles+"],\"downloads\":["+downloads+"]}";
     downloads.clear();

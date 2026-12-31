@@ -63,6 +63,8 @@ test('separate accounts retain independent copies after deletion and restart', a
     startConfiguredServerAt(
       0,
       account + ':' + key + ';another:' + other,
+      // Unix signals terminate Wine without a Windows console interrupt.
+      ...(process.env.FASRITE_WINE === '1' ? ['--durability', 'group'] : []),
       '--location',
       path
     );
@@ -203,6 +205,8 @@ test('account versioning settings survive restart independently', async () => {
     startConfiguredServerAt(
       0,
       names.map((n) => n + ':' + key).join(';'),
+      // Unix signals terminate Wine without a Windows console interrupt.
+      ...(process.env.FASRITE_WINE === '1' ? ['--durability', 'group'] : []),
       '--location',
       path,
       '--accountConfigFilePath',

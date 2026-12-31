@@ -103,6 +103,10 @@ static promise<void> collect(storage& store,std::weak_ptr<queue_indexes> weak) {
                 auto now=clock_ms();
                 for (auto& [name,idx]:*all) idx.expire(batch,now);
             });
+        } catch (const http_error& error) {
+            // Expiration is a write. Retry on the next tick after a failed
+            // periodic save has been recovered.
+            if (error.status!=503) throw;
         } catch (const std::exception&) {
             // The next startup will rebuild the indexes after an I/O failure.
             co_return;
