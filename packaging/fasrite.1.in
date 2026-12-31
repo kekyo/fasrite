@@ -1,0 +1,66 @@
+.TH FASRITE 1 "{{date}}" "fasrite {{version}}" "User Commands"
+.SH NAME
+fasrite \- emulate Azure Blob, Queue and Table storage locally
+.SH SYNOPSIS
+.B fasrite
+.RI [ options ]
+.SH DESCRIPTION
+.B fasrite
+is a native C++ implementation of Azurite for local development.
+By default, it listens on 127.0.0.1 on ports 10000 for Blob,
+10001 for Queue and 10002 for Table.
+Azure SDKs that support the development storage connection string can
+connect with
+.BR UseDevelopmentStorage=true .
+.SH OPTIONS
+.TP
+.BR \-l ", " \-\-location " " \fIDIR\fR
+Store data in \fIDIR\fR instead of the current working directory.
+Use a separate directory for Azurite because its file format is incompatible.
+.TP
+.B \-\-inMemoryPersistence
+Start with an empty store and discard all data on exit.
+This option conflicts with \fB\-\-location\fR.
+.TP
+.BI \-\-durability " MODE"
+Choose when to sync updates to disk in file mode.
+The default, \fBperiodic\fR, saves changes every five seconds and on clean
+shutdown. A crash can lose acknowledged updates since the last completed save.
+Both \fBgroup\fR and \fBstrict\fR wait for disk sync before reporting success.
+\fBgroup\fR batches pending updates.
+\fBstrict\fR syncs each request separately.
+.TP
+.BI \-\-service " SERVICE"
+Run \fBblob\fR, \fBqueue\fR, \fBtable\fR or \fBall\fR (the default).
+.TP
+.BI \-\-port " PORT"
+Set the port for the selected service.
+With \fB\-\-service all\fR, use three consecutive ports starting at \fIPORT\fR.
+Without \fB\-\-service\fR, this option starts Blob alone.
+.TP
+.B \-\-versioning
+Keep previous versions of overwritten blobs.
+.TP
+.BR \-s ", " \-\-silent
+Suppress access logs.
+.TP
+.BR \-h ", " \-\-help
+List all available options and exit.
+.TP
+.BR \-v ", " \-\-version
+Print the fasrite version and the Azurite version and revision, then exit.
+.SH EXAMPLES
+Start all three services and save data in a dedicated directory.
+.PP
+.EX
+fasrite \-\-location ./fasrite\-data
+.EE
+.PP
+Run Blob in memory on port 11000 with versioning enabled.
+.PP
+.EX
+fasrite \-\-service blob \-\-port 11000 \-\-inMemoryPersistence \-\-versioning
+.EE
+.SH SIGNALS
+Press Ctrl+C or send SIGTERM to shut down cleanly and save pending changes
+in file mode.

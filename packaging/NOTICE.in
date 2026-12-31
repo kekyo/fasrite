@@ -1,5 +1,5 @@
 fasrite {{version}} ({{target}})
 https://github.com/kekyo/fasrite/commit/{{revision}}
 
-See LICENSE and licenses/ for the distribution terms of fasrite and the
+See {{licenseFile}} and licenses/ for the distribution terms of fasrite and the
 included components, including cardio, llhttp and nlohmann/json.

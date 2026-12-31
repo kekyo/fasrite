@@ -1,11 +1,15 @@
 #!/bin/bash
 set -euo pipefail
 cd /out
-mkdir -p debian deb/{DEBIAN,usr/bin,usr/share/doc/fasrite}
+mkdir -p debian deb/{DEBIAN,usr/bin,usr/share/doc/fasrite,usr/share/man/man1}
 touch debian/control
 "$(dpkg-architecture -a"$1" -qDEB_HOST_GNU_TYPE)-strip" -o deb/usr/bin/fasrite fasrite
-cp stage/LICENSE deb/usr/share/doc/fasrite/copyright
-cp -r stage/{licenses,NOTICE} deb/usr/share/doc/fasrite/
+docs=deb/usr/share/doc/fasrite
+install -m 0644 stage/LICENSE "$docs/copyright"
+install -m 0644 NOTICE "$docs/"
+cp -r stage/licenses "$docs/"
+gzip -9nc changelog >"$docs/changelog.gz"
+gzip -9nc fasrite.1 >deb/usr/share/man/man1/fasrite.1.gz
 # Verify the actual providers in addition to dpkg's metadata. Ubuntu has
 # loader diversions during usrmerge and the armhf symbols list omits the
 # versioned __aeabi_atexit export even though libstdc++ provides it.

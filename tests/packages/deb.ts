@@ -51,6 +51,22 @@ for (const file of process.argv.slice(2)) {
   try {
     const inside = (...args: string[]) =>
       run('exec', '-e', 'DEBIAN_FRONTEND=noninteractive', id, ...args);
+    // Minimal images may exclude documentation during installation.
+    inside('dpkg-deb', '--extract', '/tmp/current.deb', '/tmp/package');
+    const docs = '/tmp/package/usr/share/doc/fasrite';
+    const manual = '/tmp/package/usr/share/man/man1/fasrite.1.gz';
+    assert.equal(
+      inside('find', docs, manual, '-type', 'f', '!', '-perm', '0644'),
+      ''
+    );
+    assert.match(inside('cat', docs + '/NOTICE'), /\bcopyright\b/);
+    assert.match(inside('cat', docs + '/copyright'), /^Copyright .*\b\d{4}\b/m);
+    assert(
+      inside('gzip', '-dc', docs + '/changelog.gz').startsWith(
+        'fasrite (' + version + ') ' + target.dist + ';'
+      )
+    );
+    assert.match(inside('gzip', '-dc', manual), /^\.TH FASRITE 1 /m);
     if (arch !== 'amd64') inside('bash', '/tmp/multiarch.sh', arch);
     inside('apt-get', 'update', '-qq');
     const mapped = ports.map((p) =>

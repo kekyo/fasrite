@@ -34,9 +34,13 @@ const format = goal.replace(/^package-/, '');
 const builds = select(format, os, cpu, dist);
 const jobs =
   '-j' + (process.env.PACKAGE_JOBS ?? Math.min(availableParallelism(), 10));
-const revision = execFileSync('git', ['rev-parse', 'HEAD'], {
-  encoding: 'utf8',
-}).trim();
+const [revision, changelogDate, manualDate] = execFileSync(
+  'git',
+  ['log', '-1', '--format=%H%n%cD%n%cs'],
+  { encoding: 'utf8' }
+)
+  .trim()
+  .split('\n');
 const header = readFileSync('build/generated/version.h', 'utf8');
 const version = header.match(/#define FASRITE_VERSION "(.+)"/)?.[1];
 if (!version) throw Error('Missing generated version');
@@ -209,9 +213,13 @@ const render = async (name: string, values: Record<string, string>) => {
   return output;
 };
 
-const notices = async (stage: string, target: string) => {
+const notice = (target: string, licenseFile: string) =>
+  render('NOTICE', { version, revision, target, licenseFile });
+
+const stageLicenses = async (stage: string, target: string) => {
   mkdirSync(stage + '/licenses', { recursive: true });
   cpSync('LICENSE', stage + '/LICENSE');
+  writeFileSync(stage + '/NOTICE', await notice(target, 'LICENSE'));
   for (const file of [
     'cardio/LICENSE',
     'llhttp/LICENSE',
@@ -219,16 +227,12 @@ const notices = async (stage: string, target: string) => {
     'json/LICENSE.MIT',
   ])
     cpSync('deps/' + file, stage + '/licenses/' + file.replace('/', '-'));
-  writeFileSync(
-    stage + '/NOTICE',
-    await render('NOTICE', { version, revision, target })
-  );
 };
 
 const prepare = async (t: Target) => {
   const stage = directory(t) + '/stage';
   rmSync(stage, { recursive: true, force: true });
-  await notices(stage, t.id);
+  await stageLicenses(stage, t.id);
   if (t.os === 'windows') stageWindows(t, stage);
   else stageLinux(t);
 };
@@ -239,7 +243,7 @@ const image = async (t: Target) => {
   const context = 'build/package/' + target;
   rmSync(context, { recursive: true, force: true });
   mkdirSync(context + '/bin', { recursive: true });
-  await notices(context + '/stage', target);
+  await stageLicenses(context + '/stage', target);
   // Keep the musl build independent of the glibc stage and host build outputs.
   for (const path of [
     'Makefile',
@@ -337,6 +341,20 @@ const deb = async (t: Target) => {
   if (!t.deb) throw Error('No deb for ' + t.id);
   const dir = directory(t);
   rmSync(dir + '/deb', { recursive: true, force: true });
+  writeFileSync(dir + '/NOTICE', await notice(t.id, 'copyright'));
+  writeFileSync(
+    dir + '/changelog',
+    await render('changelog', {
+      version,
+      revision,
+      dist: t.dist,
+      date: changelogDate,
+    })
+  );
+  writeFileSync(
+    dir + '/fasrite.1',
+    await render('fasrite.1', { version, date: manualDate })
+  );
   inside(t, 'bash', 'packaging/deb.sh', t.deb);
   const dependencies = readFileSync(dir + '/shlibs', 'utf8').match(
     /^shlibs:Depends=(.+)$/m

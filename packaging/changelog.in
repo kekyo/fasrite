@@ -1,0 +1,7 @@
+fasrite ({{version}}) {{dist}}; urgency=medium
+
+  * Package the native Azure Blob, Queue and Table storage emulator.
+  * Include the fasrite(1) manual and license notices.
+  * Source revision {{revision}}.
+
+ -- Kouji Matsui <kekyo@mi.kekyo.net>  {{date}}
