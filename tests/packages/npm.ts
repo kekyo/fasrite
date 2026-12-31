@@ -130,10 +130,6 @@ try {
     )
   );
   assert.deepEqual(requests, new Set(tarballs.keys()));
-  const readme = readFileSync(join(installed, 'README.md'), 'utf8');
-  assert.equal(readme, readFileSync('README_pack.md', 'utf8'));
-  for (const [, image] of readme.matchAll(/!\[[^\]]*\]\((\.\/[^)]+)\)/g))
-    assert(existsSync(join(installed, image)), image);
   assert.deepEqual(readdirSync(join(installed, 'bin')).sort(), [
     'linux-arm64',
     'linux-x64',

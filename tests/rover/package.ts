@@ -88,7 +88,6 @@ if (process.env.DISTRIBUTIONS === '1') {
   files.push(
     'tests/packages/npm.ts',
     'tests/rover/packages.ts',
-    'README_pack.md',
     'build/generated/version.h',
     'artifacts/fasrite-' + version + '.tgz'
   );
