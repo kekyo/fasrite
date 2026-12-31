@@ -15,6 +15,11 @@
 #ifdef _WIN32
 #include <io.h>
 #include <fcntl.h>
+#else
+#include <csignal>
+#include <sys/signalfd.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #endif
 
 using namespace fasrite;
@@ -30,6 +35,35 @@ static promise<void> echo(const http_request&, body_reader& in, response_writer&
     co_await out.reply(200, body);
 }
 
+#ifndef _WIN32
+// Block before libuv or digest workers start so the dispatcher receives the
+// signal. A PID namespace init process also needs a non-default disposition.
+static int stop_descriptor() {
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask,SIGINT);
+    sigaddset(&mask,SIGTERM);
+    int rc=pthread_sigmask(SIG_BLOCK,&mask,nullptr);
+    if (rc) throw std::system_error(rc,std::generic_category(),"pthread_sigmask");
+    struct sigaction action{};
+    action.sa_handler=[](int){};
+    if (sigaction(SIGINT,&action,nullptr) || sigaction(SIGTERM,&action,nullptr))
+        throw std::system_error(errno,std::generic_category(),"sigaction");
+    int fd=signalfd(-1,&mask,SFD_NONBLOCK|SFD_CLOEXEC);
+    if (fd<0) throw std::system_error(errno,std::generic_category(),"signalfd");
+    return fd;
+}
+
+static promise<void> stop_server(io_engine& io,int fd) {
+    co_await cardio::from_fd(fd,cardio::fd_event::read);
+    io.stopping.cancel();
+    // Wake outstanding accept/recv/send operations. Each coroutine retains
+    // its descriptor and buffers until the actual completion arrives.
+    for (int socket:io.sockets) ::shutdown(socket,SHUT_RDWR);
+    co_return;
+}
+#endif
+
 int main(int argc, char** argv) {
     try {
         command_line cli;
@@ -43,6 +77,16 @@ int main(int argc, char** argv) {
         struct cleanup { ~cleanup(){WSACleanup();} } winsock_cleanup;
         cardio::dispatcher_host_win32 dispatcher(cardio::dispatcher_thread_policy::current_thread);
 #else
+        struct stop_handle {
+            int fd;
+            ~stop_handle(){ if (fd>=0) ::close(fd); }
+        };
+#ifdef FASRITE_DIAGNOSTICS
+        const bool stop_on_eof=std::getenv("FASRITE_STOP_ON_EOF")!=nullptr;
+#else
+        constexpr bool stop_on_eof=false;
+#endif
+        stop_handle signals{stop_on_eof?-1:stop_descriptor()};
         cardio::dispatcher_group group;
         cardio::dispatcher_host dispatcher(group);
         std::optional<cardio::dispatcher_host> worker_dispatcher;
@@ -84,6 +128,9 @@ int main(int argc, char** argv) {
             fs::create_directories(path.parent_path());
             log.open(path,std::ios::app);
             log<<"Starting fasrite"<<std::endl;
+#ifndef _WIN32
+            log<<"I/O: "<<io.description<<std::endl;
+#endif
             if (default_account_path) log<<"No account model store provided, using "<<cli.account_path<<std::endl;
             if (!log) throw std::runtime_error("Cannot write --debug file");
             cli.options.debug=&log;
@@ -142,6 +189,7 @@ int main(int argc, char** argv) {
             (void)servers.back().try_result();
         }
 #ifndef _WIN32
+        if (!stop_on_eof) cardio::fire_and_forget(stop_server(io,signals.fd));
         // Recovery parks the primary dispatcher on its own. Start the workers
         // only once the listeners keep the shared dispatcher group alive.
         std::vector<std::jthread> threads;

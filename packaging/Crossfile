@@ -1,0 +1,8 @@
+ARG BUILDER
+FROM ${BUILDER}
+ARG ARCH
+ARG TRIPLE
+COPY multiarch.sh /tmp/multiarch.sh
+RUN bash /tmp/multiarch.sh "$ARCH" && apt-get update && apt-get install -y --no-install-recommends \
+    g++-$TRIPLE liburing-dev:$ARCH libssl-dev:$ARCH libxml2-dev:$ARCH libuv1-dev:$ARCH libjemalloc-dev:$ARCH
+ENV CC=${TRIPLE}-gcc CXX=${TRIPLE}-g++ DEB_HOST_ARCH=${ARCH}

@@ -1,0 +1,5 @@
+#!/bin/sh
+case "${0##*/}" in
+    azurite) exec fasrite "$@" ;;
+    azurite-*) exec fasrite --service "${0##*-}" "$@" ;;
+esac

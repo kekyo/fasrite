@@ -45,7 +45,7 @@ jobs:
             sudo dpkg --add-architecture i386
           fi
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config liburing-dev libxml2-dev libssl-dev openssl cppcheck
+          sudo apt-get install -y build-essential pkg-config libuv1-dev liburing-dev libxml2-dev libssl-dev openssl cppcheck
           case "$SUITE" in
             test)
               sudo apt-get install -y qemu-user libjemalloc-dev
@@ -77,6 +77,8 @@ jobs:
               make -j2
               make -j2 test-simd
               make -j2 test
+              make -j2 test-io
+              build/restrict 1 make -j2 test
               for binary in build/fasrite build/fasrite-test; do
                 ldd "$binary" | grep -F 'libjemalloc.so'
               done ;;
@@ -107,3 +109,66 @@ jobs:
             build/ubsan/logs/ubsan.*
             build/valgrind/logs/memcheck.*
             build/*/logs/process.*
+
+  packages:
+    name: Distribution packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      FULL: ${{ github.event_name == 'workflow_dispatch' }}
+      PACKAGE_JOBS: '2'
+      APPIMAGE_NO_FUSE: '1'
+      TEST_DOCKER: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.21.0'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            deps/azurite/package-lock.json
+      - name: Prepare packaging tools
+        run: |
+          if [ "$FULL" = true ]; then
+            # The 32-bit Wine runtime is only used for Windows tests.
+            sudo dpkg --add-architecture i386
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libxml2-dev podman uidmap slirp4netns fuse-overlayfs zip unzip curl openssl
+          # Even the amd64 job builds all four binaries for the npm archive.
+          sudo apt-get install -y --no-install-recommends cppcheck zstd qemu-user-static binfmt-support \
+            g++-mingw-w64-x86-64-posix g++-mingw-w64-i686-posix
+          grep -q '^flags: .*F' /proc/sys/fs/binfmt_misc/qemu-aarch64
+          if [ "$FULL" = true ]; then
+            sudo apt-get install -y --no-install-recommends nsis wine wine64 wine32:i386
+            for arch in arm riscv64; do
+              grep -q '^flags: .*F' "/proc/sys/fs/binfmt_misc/qemu-$arch"
+            done
+          fi
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git submodule status
+          podman info
+          npm ci
+          make deps/azurite/dist/tests/blob/apis/blockblob.test.js
+          npm test -- tests/packages/targets.test.ts
+      - name: Build and verify the selected release
+        shell: bash
+        run: |
+          mkdir -p build/plan8
+          options=()
+          if [ "$FULL" != true ]; then options+=(CPU=amd64); fi
+          make package-all "${options[@]}" 2>&1 | tee build/plan8/build.log
+          make test-packages "${options[@]}" 2>&1 | tee build/plan8/test.log
+      - name: Collect distribution inventory and logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: distributions
+          path: |
+            artifacts/
+            build/plan8/*.log

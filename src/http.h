@@ -12,6 +12,7 @@
 #include <ws2tcpip.h>
 #endif
 #include <cardio.h>
+#include "linux_io.h"
 #include <cstdint>
 #include <functional>
 #include <iosfwd>
@@ -27,7 +28,6 @@ namespace fasrite {
 using io_engine=cardio::io_completion_port;
 using socket_id=SOCKET;
 #else
-using io_engine=cardio::io_uring;
 using socket_id=int;
 #endif
 using cardio::promise;

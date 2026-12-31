@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync, readdirSync } from 'node:fs';
+import { copyFileSync, lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
@@ -73,6 +73,52 @@ const files = [
     'zlib1',
   ].map((name) => 'build/windows/' + name + '.dll'),
 ];
+if (process.env.DISTRIBUTIONS === '1') {
+  const version = readFileSync('build/generated/version.h', 'utf8').match(
+    /#define FASRITE_VERSION "(.+)"/
+  )![1];
+  files.push(
+    'tests/packages/npm.ts',
+    'tests/packages/smoke.ts',
+    'tests/rover/packages.ts',
+    'build/generated/version.h',
+    'artifacts/fasrite-' + version + '.tgz'
+  );
+  const previous = process.env.PREVIOUS_NPM;
+  if (previous) {
+    const relative = 'build/previous';
+    await mkdir(stage + '/' + relative, { recursive: true });
+    const archives = readdirSync(previous).filter((file) =>
+      /^fasrite-\d[^/]*\.tgz$/.test(file)
+    );
+    assert.equal(archives.length, 1);
+    const [file] = archives;
+    copyFileSync(resolve(previous, file), stage + '/' + relative + '/' + file);
+    local.push(relative + '/' + file);
+  }
+  for (const cpu of ['x86_64', 'x86'])
+    for (const suffix of ['.zip', '-setup.exe'])
+      files.push('artifacts/fasrite-' + version + '-windows-' + cpu + suffix);
+  for (const [spec, file, hash] of [
+    [
+      'node-win-x86@22.24.0',
+      'node-win-x86-22.24.0.tgz',
+      '857f51190e54f25f2f9b84495a215881953e6501ae171bf72a6d7ee249f7c501',
+    ],
+    [
+      'npm@10.9.4',
+      'npm-10.9.4.tgz',
+      '4bfba8a0c823024d1926ec9d97a37a00eb60fd2adf44b3d34a686fc32e8f51e4',
+    ],
+  ]) {
+    if (!readdirSync(work).includes(file))
+      execFileSync('npm', ['pack', spec, '--ignore-scripts', '--silent'], {
+        cwd: work,
+      });
+    assert.equal(sha256(readFileSync(work + '/' + file)), hash);
+    files.push(work + '/' + file);
+  }
+}
 const collect = (dir: string) => {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (

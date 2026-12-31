@@ -94,7 +94,8 @@ using queue_indexes=std::map<string,queue_index>;
 
 static promise<void> collect(storage& store,std::weak_ptr<queue_indexes> weak) {
     for (;;) {
-        co_await cardio::promises::delay(1000);
+        try { co_await cardio::promises::delay(1000,store.stopping()); }
+        catch (const cardio::canceled_exception&) { co_return; }
         auto all=weak.lock();
         if (!all) co_return;
         try {

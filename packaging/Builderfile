@@ -1,0 +1,6 @@
+ARG BASE
+FROM ${BASE}
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential pkg-config liburing-dev libssl-dev libxml2-dev libuv1-dev libjemalloc-dev cppcheck patchelf
+WORKDIR /src
