@@ -395,3 +395,7 @@ PACKAGE_TARGETS = package-stage image package-zip package-deb package-appimage p
 .PHONY: $(PACKAGE_TARGETS)
 $(PACKAGE_TARGETS): build/generated/version.h
 	node packaging/build.ts $@ "$(OS)" "$(CPU)" "$(DIST)"
+
+.PHONY: test-packages
+test-packages: node_modules/.package-lock.json deps/azurite/dist/tests/blob/apis/blockblob.test.js
+	node tests/packages/release.ts "$(OS)" "$(CPU)" "$(DIST)"

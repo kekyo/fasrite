@@ -53,26 +53,31 @@ try {
     tag,
     'docker://' + ref
   );
-  for (const platform of ['', ...platforms]) {
-    const spec = platform ? ['--platform', platform] : [];
-    podman('pull', '--tls-verify=false', ...spec, ref);
-    const banner = podman(
-      'run',
-      '--rm',
-      '--pull=never',
-      ...spec,
-      ref,
-      'fasrite',
-      '--version'
-    );
-    assert(banner.startsWith('fasrite ' + version + ' '));
-    console.log(platform || 'auto', banner);
-    if (platform) {
-      execFileSync(process.execPath, ['tests/packages/image.ts', ref], {
-        env: { ...process.env, ENGINE: 'podman', PLATFORM: platform },
+  const engines =
+    process.env.TEST_DOCKER === '1' ? ['podman', 'docker'] : ['podman'];
+  for (const engine of engines) {
+    for (const platform of ['', ...platforms]) {
+      const spec = platform ? ['--platform', platform] : [];
+      const local = engine === 'podman' ? ['--tls-verify=false'] : [];
+      execFileSync(engine, ['pull', ...local, ...spec, ref], {
+        timeout: 180000,
         stdio: 'inherit',
       });
+      const banner = execFileSync(
+        engine,
+        ['run', '--rm', '--pull=never', ...spec, ref, 'fasrite', '--version'],
+        { encoding: 'utf8', timeout: 60000 }
+      ).trim();
+      assert(banner.startsWith('fasrite ' + version + ' '));
+      console.log(engine, platform || 'auto', banner);
+      if (platform) {
+        execFileSync(process.execPath, ['tests/packages/image.ts', ref], {
+          env: { ...process.env, ENGINE: engine, PLATFORM: platform },
+          stdio: 'inherit',
+        });
+      }
     }
+    execFileSync(engine, ['image', 'rm', ref], { stdio: 'inherit' });
   }
   if (process.env.DOCKER_SSH) {
     const port = registry.split(':')[1];
@@ -90,6 +95,7 @@ try {
           PLATFORM="$platform" ENGINE=docker bin/node tests/packages/image.ts ${ref}
         fi
       done
+      docker image rm ${ref}
     `,
         stdio: ['pipe', 'inherit', 'inherit'],
       }
