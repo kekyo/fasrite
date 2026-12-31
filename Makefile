@@ -310,6 +310,10 @@ test-wine: windows-runtime node_modules/.package-lock.json deps/azurite/dist/tes
 bench-queue bench-table: $(OUT)/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	node benchmarks/$(@:bench-%=%).ts
 
+.PHONY: bench-sustained
+bench-sustained: $(OUT)/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
+	node benchmarks/sustained.ts
+
 .PHONY: bench-checkpoint
 bench-checkpoint: $(OUT)/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	node benchmarks/checkpoint.ts
