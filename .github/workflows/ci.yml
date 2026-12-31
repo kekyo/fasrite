@@ -139,7 +139,7 @@ jobs:
             sudo dpkg --add-architecture i386
           fi
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config libxml2-dev podman uidmap slirp4netns fuse-overlayfs zip unzip curl openssl
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libxml2-dev podman uidmap slirp4netns fuse-overlayfs tar gzip zip unzip curl openssl
           # Even the amd64 job builds all four binaries for the npm archive.
           sudo apt-get install -y --no-install-recommends cppcheck zstd qemu-user-static binfmt-support \
             g++-mingw-w64-x86-64-posix g++-mingw-w64-i686-posix

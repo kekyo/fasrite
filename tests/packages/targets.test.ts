@@ -15,7 +15,8 @@ test('all outputs have a unique filename and a supported platform', () => {
     deb: 13,
     appimage: 4,
     nsis: 2,
-    zip: 7,
+    'tar-gz': 5,
+    zip: 2,
     npm: 1,
   }))
     expect(files.filter((f) => f.format === format)).toHaveLength(count);
@@ -48,10 +49,26 @@ test('all outputs have a unique filename and a supported platform', () => {
   ).toEqual([
     'fasrite-1.2.3-debian-trixie-amd64.deb',
     'fasrite-1.2.3-linux-amd64.AppImage',
-    'fasrite-1.2.3-linux-amd64.zip',
+    'fasrite-1.2.3-linux-amd64.tar.gz',
     'fasrite-1.2.3-ubuntu-24.04-amd64.deb',
     'fasrite-1.2.3-ubuntu-26.04-amd64.deb',
     'fasrite-1.2.3.tgz',
+  ]);
+});
+
+test('portable archives use the native format for each OS', () => {
+  const names = (format: string) =>
+    artifacts(select(format, '', '', ''), '1.2.3')
+      .filter((f) => f.format === format)
+      .map((f) => f.name);
+  expect(names('tar-gz')).toEqual(
+    ['amd64', 'arm64', 'armv7l', 'riscv64', 'i686'].map(
+      (cpu) => 'fasrite-1.2.3-linux-' + cpu + '.tar.gz'
+    )
+  );
+  expect(names('zip')).toEqual([
+    'fasrite-1.2.3-windows-x86_64.zip',
+    'fasrite-1.2.3-windows-x86.zip',
   ]);
 });
 
@@ -93,6 +110,8 @@ test('explicitly excluded targets are rejected', () => {
     ['image', '', 'i686', ''],
     ['image', '', '386', ''],
     ['zip', 'windows', 'amd64', ''],
+    ['zip', 'linux', '', ''],
+    ['tar-gz', 'windows', '', ''],
   ])
     expect(() => select(format, os, cpu, dist)).toThrow(/Unsupported target/);
 });

@@ -10,7 +10,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { readFileSync, readdirSync, mkdirSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
-import { artifacts, select } from '../../packaging/targets.ts';
+import { artifacts, portableFormats, select } from '../../packaging/targets.ts';
 import { inspectImages } from '../../packaging/release.ts';
 
 const [, , os, cpu, dist] = process.argv;
@@ -54,14 +54,15 @@ const archives = (format: string, cpu?: string) =>
     .map((f) => dir + '/' + f.name);
 
 for (const t of builds) {
-  if (!t.formats.includes('zip')) continue;
-  const zip = archives('zip', t.cpu);
+  const format = portableFormats[t.os];
+  if (!t.formats.includes(format)) continue;
+  const portable = archives(format, t.cpu);
   const app = archives('appimage', t.cpu);
   if (t.os === 'windows') {
     // Wine 9 expects system32 during first-time prefix initialization.
     const prefix = resolve('build/package/wine');
     mkdirSync(prefix + '/drive_c/windows/system32', { recursive: true });
-    test('zip', zip, {
+    test('portable', portable, {
       WINEPREFIX: prefix,
       WINEARCH: 'win64',
       WINEDEBUG: '-all',
@@ -85,9 +86,9 @@ for (const t of builds) {
         'localhost/fasrite-build:trixie-i686',
         'bash',
         '-ec',
-        'apt-get update -qq && apt-get install -y --no-install-recommends unzip curl openssl && node tests/packages/zip.ts "$1" && APPIMAGE_NO_FUSE=1 node tests/packages/appimage.ts "$2"',
+        'apt-get update -qq && apt-get install -y --no-install-recommends tar gzip curl openssl && node tests/packages/portable.ts "$1" && APPIMAGE_NO_FUSE=1 node tests/packages/appimage.ts "$2"',
         '--',
-        zip[0],
+        portable[0],
         app[0],
       ],
       { stdio: 'inherit' }
@@ -97,7 +98,7 @@ for (const t of builds) {
   const root = resolve('build/package/' + t.id);
   const env: NodeJS.ProcessEnv =
     t.cpu === 'amd64' ? {} : { QEMU_LD_PREFIX: root + '/sysroot' };
-  test('zip', zip, env);
+  test('portable', portable, env);
   if (app.length) test('appimage', app, env);
   if (t.cpu === 'amd64') test('npm', npmArgs);
   if (t.cpu === 'arm64') {

@@ -11,6 +11,9 @@ export const linuxBases: Readonly<Record<string, string>> = {
   resolute: 'ubuntu:26.04',
 };
 
+/** Portable archive format for each operating system. */
+export const portableFormats = { linux: 'tar-gz', windows: 'zip' } as const;
+
 const platforms = [
   {
     os: 'linux',
@@ -84,7 +87,7 @@ export const targets: Target[] = platforms.flatMap((p) => {
   return dists.map((dist) => {
     const formats = p.deb ? ['deb'] : ['nsis'];
     if (dist === dists[0]) {
-      formats.push('zip');
+      formats.push(portableFormats[p.os]);
       if (p.arch) formats.push('appimage');
       if (p.npm) formats.push('npm');
       if (p.oci) formats.push('image');
@@ -138,6 +141,7 @@ export const artifacts = (builds: Target[], version: string) => {
         ['fasrite', version, linuxBases[dist]?.replace(':', '-'), deb].join(
           '-'
         ) + '.deb',
+      'tar-gz': base + '.tar.gz',
       zip: base + '.zip',
       appimage: base + '.AppImage',
       nsis: base + '-setup.exe',

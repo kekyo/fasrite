@@ -28,7 +28,7 @@ AzuriteはNode.jsで実装されていますが、fasriteはAzuriteをC++で再�
 
 ### 対応OSと配布形式
 
-| OS      | アーキテクチャ         | npm |    deb     | AppImage | Windowsインストーラ | ポータブルZIP | コンテナ |
+| OS      | アーキテクチャ         | npm |    deb     | AppImage | Windowsインストーラ | ポータブル版  | コンテナ |
 | :--- | :--- | :-: | :-: | :-: | :-: | :-: | :-: |
 | Linux   | x86-64（amd64）        |  ○  |     ○      |    ○     |          —          |       ○       |    ○     |
 | Linux   | AArch64（arm64）       |  ○  |     ○      |    ○     |          —          |       ○       |    ○     |
@@ -39,7 +39,8 @@ AzuriteはNode.jsで実装されていますが、fasriteはAzuriteをC++で再�
 | Windows | x86（32ビット）        |  ○  |     —      |    —     |          ○          |       ○       |    —     |
 
 debパッケージの対象はDebian 13（trixie）、Ubuntu 24.04、Ubuntu 26.04です。
-Linux用のnpmパッケージ、AppImage、ポータブルZIPにはglibcが必要です。
+ポータブル版はLinux用をtar.gz形式、Windows用をZIP形式で配布します。
+Linux用のnpmパッケージ、AppImage、ポータブル版にはglibcが必要です。
 
 ---
 
@@ -84,10 +85,11 @@ fasrite --inMemoryPersistence
 
 ## PodmanまたはDockerで起動する
 
-fasriteのコンテナイメージも、Azuriteの使用方法とほぼ同じです。
+fasriteのコンテナイメージは[Alpine Linux](https://alpinelinux.org/)をベースにしています。
+起動方法はAzuriteとほぼ同じです。
 
-fasriteのコンテナイメージは、Docker Hubで公開されています。
-以下のコマンドでは、 [Podman](https://podman.io/) を使用してBlob、Queue、Tableをまとめて起動します。
+コンテナイメージはDocker Hubで公開されています。
+以下のコマンドでは [Podman](https://podman.io/) を使ってBlob、Queue、Tableをまとめて起動します。
 Dockerを使う場合は、先頭の `podman` を `docker` に置き換えてください。
 
 ```bash
