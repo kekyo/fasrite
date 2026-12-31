@@ -1,0 +1,170 @@
+# fasrite
+
+[Azurite](https://github.com/Azure/Azurite) の高速なネイティブ実装
+
+[![Project Status: WIP – Initial development is in progress, but there has not yet been a stable, usable release suitable for the public.](https://www.repostatus.org/badges/latest/wip.svg)](https://www.repostatus.org/#wip)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![npm version](https://img.shields.io/npm/v/fasrite.svg)](https://www.npmjs.com/package/fasrite)
+
+---
+
+[(English language is here)](./README.md)
+
+## これは何？
+
+[Azurite](https://github.com/Azure/Azurite) の、C++による高速なネイティブ実装です。
+
+AzuriteはMicrosoft Azureの [Azure Storage](https://learn.microsoft.com/ja-jp/azure/storage/common/storage-introduction) の公式エミュレーターです。
+AzuriteはNode.jsで実装されていますが、fasriteはAzuriteをC++で再実装し、高速に動作させることを目的としています。
+
+### 特徴
+
+- AzuriteのCLIとほぼ同じオプションを使えます。`azurite ...` の代わりに `fasrite ...` で起動できます。
+- Azuriteの公式テストをそのまま使って互換性を確認しています。
+- 追加で、CppCheck, ASan, UBSan, Valgrind, CodeQLによるコード検査を行っています。
+
+### 対応OSと配布形式
+
+| OS | アーキテクチャ | npm | deb | AppImage | Windowsインストーラ | ポータブルZIP | コンテナ |
+|---|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| Linux | x86-64（amd64） | ○ | ○ | ○ | — | ○ | ○ |
+| Linux | AArch64（arm64） | ○ | ○ | ○ | — | ○ | ○ |
+| Linux | Armv7（armv7l、armhf） | — | ○ | ○ | — | ○ | ○ |
+| Linux | RISC-V（riscv64） | — | ○ | — | — | ○ | ○ |
+| Linux | x86（i686、i386） | — | Debianのみ | ○ | — | ○ | — |
+| Windows | x64（x86_64） | ○ | — | — | ○ | ○ | — |
+| Windows | x86（32ビット） | ○ | — | — | ○ | ○ | — |
+
+debパッケージの対象はDebian 13（trixie）、Ubuntu 24.04、Ubuntu 26.04です。
+Linux用のnpmパッケージ、AppImage、ポータブルZIPにはglibcが必要です。
+
+---
+
+## 使用方法
+
+[ここから](https://github.com/kekyo/fasrite/releases/) 、お使いのOSとアーキテクチャに合うファイルをダウンロードして、インストールして下さい。
+
+### コマンドラインから起動する
+
+NPMでインストールする場合はNode.js 22以上が必要です。
+
+```bash
+npm install -g fasrite
+```
+
+次の例ではBlob、Queue、Tableをまとめて起動し、データを `./fasrite-data` に保存します。
+`--location` を省略すると、起動時の作業ディレクトリに保存します。Azuriteとは別の保存先を使ってください。
+
+```bash
+fasrite --location ./fasrite-data
+```
+
+起動するたびに空の状態から始めるには、メモリモードを使います。データは終了時に破棄されます。`--location` とは併用できません。
+
+```bash
+fasrite --inMemoryPersistence
+```
+
+どちらの例でも接続先は `127.0.0.1` で、ポートはBlobが `10000`、Queueが `10001`、Tableが `10002` です。
+開発用の接続文字列に対応したAzure SDKでは `UseDevelopmentStorage=true` で接続できます。
+起動オプションの一覧は `fasrite --help` で確認できます。
+
+### PodmanまたはDockerで起動する
+
+fasriteのコンテナイメージはDocker Hubで公開されています。
+次のコマンドでBlob、Queue、Tableをまとめて起動できます。
+Dockerを使う場合は先頭の `podman` を `docker` に置き換えてください。
+
+```bash
+podman run --rm \
+  -p 127.0.0.1:10000:10000 \
+  -p 127.0.0.1:10001:10001 \
+  -p 127.0.0.1:10002:10002 \
+  -v fasrite-data:/data \
+  docker.io/kekyo/fasrite
+```
+
+3つのポートの公開先はホストの `127.0.0.1` だけです。
+コンテナを削除しても、同じボリューム `fasrite-data` を指定すればデータを引き継げます。
+
+## fasriteに固有の機能
+
+### サービスとポートの指定
+
+`--service` で `blob`、`queue`、`table` のいずれかを指定すると、そのサービスだけを起動できます。
+次の例ではBlobをポート `11000` で起動し、メモリモードでバージョン管理を有効にします。
+
+```bash
+fasrite --service blob --port 11000 --inMemoryPersistence --versioning
+```
+
+`--service` を省略して `--port` を指定すると、Blobだけが起動します。
+`--service all --port 11000` と指定すると、Blob、Queue、Tableの順に `11000`、`11001`、`11002` を使います。
+`--port` とサービス別の `--blobPort`、`--queuePort`、`--tablePort` は併用できません。
+
+### データの保存とバージョン管理
+
+- `--versioning` を指定すると、Blobを上書きした後も以前のバージョンを取得できます。`--accountConfigFilePath` や `--accountConfigAsJson` とは併用できません。
+- ファイルモードでは `--accountStorePath FILE` でアカウント設定の保存先を指定できます。
+- ファイルモードでは既定の `--durability strict` で更新ごとに同期します。`--durability group` では待機中の更新をまとめて同期します。どちらも同期が完了してから成功を返します。
+
+### 性能の調整と診断
+
+| オプション | 用途 |
+|---|---|
+| `--buffers N` | ファイル転送に使うバッファ数を1、2、4、8から選びます。既定は2です。 |
+| `--hash-workers N` | LinuxでBlobのアップロード時にハッシュを計算するワーカー数を0、1、2、4、8から選びます。既定の0では専用のワーカーを使いません。 |
+| `--accessLog` | アクセスログを出力します。既定で有効です。`--silent` とは併用できません。 |
+| `--metrics` | `GET /__fasrite/metrics` で転送量や処理時間をJSONで取得できます。取得するたびにカウンターがリセットされます。 |
+| `--echo` | HTTPの性能測定用に、リクエストの本文をそのまま返すサーバーを起動します。 |
+
+---
+
+### ベンチマーク
+
+Azurite 3.38.0とfasrite 0.0.172で、Blobの読み書き、Queueのメッセージ操作、Tableの行の取得と更新を比較しました。
+サーバーとクライアントは同じPC（Core i9-12900KS、Ubuntu 24.04、Node.js 24.21.0）で実行し、ファイルはNVMe SSD（ext4）に保存しました。
+
+#### 1秒あたりの処理件数
+
+[Azure SDKを使ったベンチマーク](benchmarks/compare.ts)で、保存先をメモリとファイルに切り替えて測定しました。
+各条件で2,000件のリクエストを8並列で送信し、1秒あたりの成功件数を表にまとめました。
+かっこ内は同じ保存方法でのAzuriteに対する倍率です。
+
+| 操作 | Azurite（メモリ） | fasrite（メモリ） | Azurite（ファイル） | fasrite（ファイル） |
+|---|---:|---:|---:|---:|
+| Blob 書き込み（1 KiB） | 3,601 | 8,995（2.50倍） | 362 | 153（0.42倍） |
+| Blob 読み出し（1 KiB） | 5,445 | 6,689（1.23倍） | 4,524 | 6,130（1.36倍） |
+| Blob 書き込み（64 KiB） | 2,594 | 8,801（3.39倍） | 327 | 119（0.36倍） |
+| Blob 読み出し（64 KiB） | 4,976 | 6,014（1.21倍） | 4,218 | 5,384（1.28倍） |
+| Queue 送信（1 KiB） | 4,067 | 6,351（1.56倍） | 141 | 154（1.10倍） |
+| Queue 受信（1 KiB） | 189 | 6,795（35.86倍） | 183 | 156（0.85倍） |
+| Queue メッセージの削除 | 756 | 13,344（17.66倍） | 736 | 156（0.21倍） |
+| Table 1行の取得 | 7,102 | 10,211（1.44倍） | 6,795 | 10,210（1.50倍） |
+| Table 10行の一括更新 | 2,607 | 3,933（1.51倍） | 2,467 | 151（0.06倍） |
+
+ファイルモードの結果には、更新をディスクに保存するタイミングの違いも含まれます。
+Azuriteは[メタデータを定期的に保存](https://github.com/Azure/Azurite/blob/b84d407df0df5901a4ab8cb2141db6bbde408d8d/src/blob/persistence/LokiBlobMetadataStore.ts#L153-L154)しますが、fasriteは既定で更新のたびにディスクへの書き込みを同期してから応答します。
+
+この挙動を変更するには、`--durability` オプションを使用します。
+
+#### 大きなBlobの転送速度
+
+ファイルモードで[64 MiBのBlobを読み出すベンチマーク](benchmarks/get.ts)も実行しました。
+1接続で12回読み出す測定を3回行い、転送速度の中央値を比較しました。
+
+| クライアント | Azurite | fasrite | Azuriteに対する倍率 |
+|---|---:|---:|---:|
+| JavaScript用Azure SDK | 1,920 MiB/s | 3,279 MiB/s | 1.71倍 |
+| C++の測定用クライアント | 2,210 MiB/s | 6,639 MiB/s | 3.00倍 |
+
+---
+
+## 制限
+
+- メモリモードとファイルモードを使用できますが、ファイルモード時の保存ファイルフォーマットは、Azuriteと互換性はありません。
+- Docker Image版では、Linux io_uringが使用できないため、パフォーマンスに影響があります。
+
+## ライセンス
+
+Under MIT.
