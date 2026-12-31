@@ -60,7 +60,7 @@ const install = (file: string, tail: string) => {
   assert.equal(result.status, 0, file + ' failed: ' + result.error);
 };
 for (const cpu of ['x86_64', 'x86']) {
-  const prefix = resolve('build/dist/fasrite-' + version + '-windows-' + cpu);
+  const prefix = resolve('artifacts/fasrite-' + version + '-windows-' + cpu);
   const work = mkdtempSync(resolve('distribution-'));
   execFileSync('tar.exe', ['-xf', prefix + '.zip', '-C', work]);
   const portable = join(work, readdirSync(work)[0], 'fasrite.exe');
@@ -125,7 +125,7 @@ for (const cpu of ['x86_64', 'x86']) {
     node,
     [
       'tests/packages/npm.ts',
-      'build/dist',
+      'artifacts',
       ...(existsSync('build/previous') ? ['build/previous'] : []),
     ],
     {

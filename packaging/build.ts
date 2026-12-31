@@ -283,7 +283,7 @@ const manifest = (images: Target[]) => {
   run('podman', 'tag', tag, 'localhost/fasrite:dev');
 };
 
-const destination = resolve('build/dist');
+const destination = resolve('artifacts');
 const distDir =
   format === 'all' ? mkdtempSync(resolve('build/release-')) : destination;
 mkdirSync(distDir, { recursive: true });

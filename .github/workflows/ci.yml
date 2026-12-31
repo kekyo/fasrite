@@ -167,5 +167,5 @@ jobs:
         with:
           name: distributions
           path: |
-            build/dist/
+            artifacts/
             build/plan8/*.log

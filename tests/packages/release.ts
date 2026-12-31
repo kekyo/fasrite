@@ -15,7 +15,7 @@ import { inspectImages } from '../../packaging/release.ts';
 
 const [, , os, cpu, dist] = process.argv;
 const builds = select('all', os, cpu, dist);
-const dir = 'build/dist';
+const dir = 'artifacts';
 const manifest = JSON.parse(readFileSync(dir + '/manifest.json', 'utf8'));
 const header = readFileSync('build/generated/version.h', 'utf8');
 const version = header.match(/#define FASRITE_VERSION "(.+)"/)![1];

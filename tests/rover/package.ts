@@ -82,9 +82,9 @@ if (process.env.DISTRIBUTIONS === '1') {
     'tests/packages/smoke.ts',
     'tests/rover/packages.ts',
     'build/generated/version.h',
-    'build/dist/fasrite-' + version + '.tgz',
+    'artifacts/fasrite-' + version + '.tgz',
     ...['win32-ia32', 'win32-x64'].map(
-      (name) => 'build/dist/@fasrite-' + name + '-' + version + '.tgz'
+      (name) => 'artifacts/@fasrite-' + name + '-' + version + '.tgz'
     )
   );
   const previous = process.env.PREVIOUS_NPM;
@@ -105,7 +105,7 @@ if (process.env.DISTRIBUTIONS === '1') {
   }
   for (const cpu of ['x86_64', 'x86'])
     for (const suffix of ['.zip', '-setup.exe'])
-      files.push('build/dist/fasrite-' + version + '-windows-' + cpu + suffix);
+      files.push('artifacts/fasrite-' + version + '-windows-' + cpu + suffix);
   for (const [spec, file, hash] of [
     [
       'node-win-x86@22.24.0',

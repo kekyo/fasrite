@@ -105,7 +105,7 @@ const npm = async (...args: string[]) =>
     { cwd: dir }
   );
 try {
-  const [current = 'build/dist', previous] = process.argv.slice(2);
+  const [current = 'artifacts', previous] = process.argv.slice(2);
   publish(previous ?? current);
   await npm('i', 'fasrite');
   // On Windows, cmd.exe searches cwd before PATH. Keep the x64 test

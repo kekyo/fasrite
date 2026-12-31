@@ -13,11 +13,11 @@ Linux用のビルド環境はrootless Podmanで作成します。Windows用に�
 ```sh
 npm ci
 make package-all
-(cd build/dist && sha256sum -c SHA256SUMS)
+(cd artifacts && sha256sum -c SHA256SUMS)
 make test-packages
 ```
 
-`make package-all`は検査に合格した配布ファイル一式で`build/dist/`を置き換えます。
+配布ファイルの保存先はリポジトリ直下の`artifacts/`です。`make package-all`は生成物の検査に合格してから、このディレクトリを置き換えます。
 `manifest.json`はソースのリビジョン、バージョン、各ファイルの対象とSHA-256、イメージのタグとダイジェストの一覧です。
 `SHA256SUMS`には`manifest.json`自身のハッシュも含めます。イメージ本体の保存先はPodmanのローカルストレージです。
 
