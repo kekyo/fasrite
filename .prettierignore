@@ -4,3 +4,4 @@ artifacts
 data
 docs
 .yomiyasu
+*.md
