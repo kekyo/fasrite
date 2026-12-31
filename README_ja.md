@@ -1,6 +1,6 @@
 # fasrite
 
-[Azurite](https://github.com/Azure/Azurite) の高速なネイティブ実装です。
+[Azurite (Azure Storage emulator)](https://github.com/Azure/Azurite) の高速なネイティブ実装です。
 
 ![fasrite](./images/fasrite-128.png)
 
@@ -21,7 +21,6 @@ AzuriteはNode.jsで実装されていますが、fasriteはAzuriteをC++で再�
 
 ### 特徴
 
-- Azurite 
 - AzuriteのCLIとほぼ同じオプションを使えます。`azurite ...` の代わりに `fasrite ...` で起動できます。
 - Azuriteの公式テストをそのまま使って互換性を確認しています。
 - 追加で、CppCheck, ASan, UBSan, Valgrind, CodeQLによるコード検査を行っています。
