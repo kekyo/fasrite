@@ -8,6 +8,7 @@ import { test, expect } from 'vitest';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { startServer } from '../server.ts';
 import { spawn } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import { statSync } from 'node:fs';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
@@ -155,6 +156,45 @@ test.skipIf(process.env.FASRITE_WINE === '1')(
         }
       }
     } finally {
+      await rm(root, { recursive: true });
+    }
+  },
+  30000
+);
+
+// Wine's SIGTERM is a forced exit. Wait for a completed default save before
+// terminating the process, then verify the actual recovered Table contents.
+test.runIf(process.env.FASRITE_WINE === '1')(
+  'Wine recovers the completed periodic generation after forced exit',
+  async () => {
+    const root = await mkdtemp('build/periodic-wine-');
+    const start = () =>
+      startServer('--service', 'table', '--location', root, '--metrics');
+    let s = await start();
+    try {
+      const table = tableClient(s.port, 'Saved');
+      await table.createTable();
+      await table.createEntity({ partitionKey: 'p', rowKey: 'r', v: 42 });
+      const deadline = performance.now() + 20000;
+      for (;;) {
+        const stats = await (
+          await fetch('http://127.0.0.1:' + s.port + '/__fasrite/metrics')
+        ).json();
+        expect(stats.journalSync.calls).toBe(0);
+        if (!stats.pending) {
+          expect(stats.saves.length).toBeGreaterThan(0);
+          break;
+        }
+        expect(performance.now()).toBeLessThan(deadline);
+        await delay(250);
+      }
+      await s.stop();
+      s = await start();
+      expect((await tableClient(s.port, 'Saved').getEntity('p', 'r')).v).toBe(
+        42
+      );
+    } finally {
+      await s.stop();
       await rm(root, { recursive: true });
     }
   },

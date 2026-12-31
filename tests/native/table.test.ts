@@ -18,7 +18,16 @@ for (const mode of ['memory', 'file'])
         const app = await startServer(
           '--service',
           'table',
-          ...(mode === 'file' ? ['--location', dir] : [])
+          ...(mode === 'file'
+            ? [
+                '--location',
+                dir,
+                // Unix signals terminate Wine without a Windows console interrupt.
+                ...(process.env.FASRITE_WINE === '1'
+                  ? ['--durability', 'group']
+                  : []),
+              ]
+            : [])
         );
         return { ...app, table: tableClient(app.port, 'Cities') };
       };
