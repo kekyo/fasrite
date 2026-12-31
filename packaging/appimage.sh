@@ -18,7 +18,7 @@ while read -r hash url; do
 done <packaging/appimage.sha256
 chmod +x "$tools/$tool"
 cp "$tools/LICENSE" "$directory/usr/bin/licenses/AppImage-runtime"
-cp packaging/{fasrite.desktop,fasrite.svg} "$directory"
+cp packaging/fasrite.desktop images/fasrite.svg "$directory"
 ln -s usr/bin/fasrite "$directory/AppRun"
 "$tools/$tool" --appimage-extract-and-run --no-appstream --runtime-file "$tools/runtime-$ARCH" "$directory" "$output"
 chmod +x "$output"
