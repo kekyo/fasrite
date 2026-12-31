@@ -95,11 +95,20 @@ export const smoke = async (
       assert.match(invalid.stderr, /Unknown option/);
     }
     const filtered = restricted?.write === write;
+    const consoleTest = process.platform === 'win32' && !(upgrade && write);
     const child = spawn(
-      filtered ? restricted.filter : command,
+      consoleTest
+        ? resolve('build/windows/console.exe')
+        : filtered
+          ? restricted.filter
+          : command,
       [
+        ...(consoleTest ? [command] : []),
         ...(filtered ? ['1', command] : []),
         ...options,
+        // Wine is killed by the Unix test harness. Its restart requires
+        // writes acknowledged under a synchronous policy.
+        ...(win ? ['--durability', 'group'] : []),
         '--blobPort',
         '0',
         '--queuePort',
@@ -114,7 +123,7 @@ export const smoke = async (
         '--accountConfigAsJson',
         '{"isBlobVersioningEnabled": false}',
       ],
-      { cwd, env, stdio: ['ignore', 'pipe', 'inherit'] }
+      { cwd, env, stdio: ['pipe', 'pipe', 'inherit'] }
     );
     const exit = once(child, 'exit');
     const timer = setTimeout(() => child.kill('SIGKILL'), 60000);
@@ -129,7 +138,8 @@ export const smoke = async (
       assert.equal(ports.length, 3);
       await exercise(ports, write);
     } finally {
-      if (
+      if (consoleTest) child.stdin.end('c');
+      else if (
         process.platform === 'win32' &&
         runner &&
         child.pid &&
@@ -137,8 +147,10 @@ export const smoke = async (
       )
         execFileSync('taskkill.exe', ['/pid', String(child.pid), '/t', '/f']);
       else child.kill();
-      await exit;
+      const [code] = await exit;
       clearTimeout(timer);
+      if (consoleTest || (!win && process.platform !== 'win32'))
+        assert.equal(code, 0);
     }
   }
   console.log('fasrite', versions[0], executable, 'OK');

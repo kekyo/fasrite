@@ -196,6 +196,7 @@ class storage {
     // First replacement since each boundary. Readers, versions and copies
     // retain independent references through the same immutable extent lists.
     std::map<string,extent_list> held,saving_held;
+    bool retrying=false,publishing=false;
     promise<void> sync_payloads(const std::vector<allocation*>& dirty);
     promise<void> sync_generation();
     uint64_t dirty_since=0;
@@ -218,13 +219,9 @@ public:
     ~storage();
 
     /// Cancellation signal for background work during server shutdown.
-    /// @return Dispatcher-local token, or an inert token on Windows.
+    /// @return Dispatcher-local token.
     cardio::cancellation stopping() const {
-#ifdef _WIN32
-        return {};
-#else
         return io.stopping.get_cancellation();
-#endif
     }
 
     using registry=std::map<string,storage*,std::less<>>;
@@ -256,6 +253,9 @@ public:
     /// Run one non-overlapping save loop for this store until listener shutdown.
     /// @return Completion once the timer and any active save have stopped.
     promise<void> autosave();
+    /// Save any remaining periodic changes after all requests and timers finish.
+    /// @return False if publication failed or requires recovery.
+    promise<bool> flush();
     /// Read a bounded account configuration through the platform I/O backend.
     /// @param path JSON configuration selected by the operator.
     /// @return Contents of the configuration.

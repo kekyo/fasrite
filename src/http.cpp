@@ -124,6 +124,7 @@ static const char* reason(int status) {
         case 417: return "Expectation Failed";
         case 431: return "Request Header Fields Too Large";
         case 501: return "Not Implemented";
+        case 503: return "Service Unavailable";
         default: return "Internal Server Error";
     }
 }
@@ -167,19 +168,18 @@ struct socket_handle {
     socket_id fd;
 #ifdef _WIN32
     explicit socket_handle(socket_id value) : fd(value) {}
-#else
-    io_engine& engine;
-    socket_handle(io_engine& io,socket_id value) : fd(value),engine(io) {
-        engine.sockets.insert(fd);
-    }
 #endif
+    io_engine* engine=nullptr;
+    socket_handle(io_engine& io,socket_id value) : fd(value),engine(&io) {
+        io.sockets.insert(fd);
+    }
     socket_handle(const socket_handle&) = delete;
     socket_handle& operator=(const socket_handle&) = delete;
     ~socket_handle() {
+        if (engine) engine->sockets.erase(fd);
 #ifdef _WIN32
         if (fd!=INVALID_SOCKET) closesocket(fd);
 #else
-        engine.sockets.erase(fd);
         ::close(fd);
 #endif
     }
@@ -697,12 +697,7 @@ class connection {
     }
 
     connection(io_engine& queue, socket_id fd, SSL_CTX* context, bool basic)
-        : io(queue),
-#ifdef _WIN32
-          socket(fd),
-#else
-          socket(queue,fd),
-#endif
+        : io(queue), socket(queue,fd),
           oauth(basic), active(std::make_shared<activity>(activity{fd})) {
         static uint64_t next_id=0;
         if (metrics::enabled) active->id=++next_id;
@@ -734,10 +729,7 @@ public:
         client.loose=options.loose;
         client.path_style=options.path_style;
         client.active->keep_seconds=options.keep_seconds;
-        cardio::cancellation stop;
-#ifndef _WIN32
-        stop=io.stopping.get_cancellation();
-#endif
+        const auto stop=io.stopping.get_cancellation();
         cardio::fire_and_forget(watch(client.active,options.keep_seconds,stop));
         int status = 0;
         try {
@@ -782,6 +774,7 @@ public:
 static promise<void> finish_listener(io_engine& io, socket_id fd) {
     std::array<std::byte,1> byte{};
     co_await io.read(STDIN_FILENO,byte);
+    io.stopping.cancel();
     checked(::shutdown(fd, SHUT_RDWR));
     co_return;
 }
@@ -854,12 +847,17 @@ promise<void> listen_http(io_engine& io, uint16_t port, handler handle, listener
         socket_handle client(create_socket());
         constexpr DWORD space=sizeof(sockaddr_in)+16;
         std::array<char,space*2> buffer{};
-        auto event=co_await cardio::iocps::submit(io,reinterpret_cast<HANDLE>(listener.fd),
-            [&](HANDLE,OVERLAPPED& op)->DWORD {
-                DWORD received=0;
-                if (AcceptEx(listener.fd,client.fd,buffer.data(),0,space,space,&received,&op)) return ERROR_SUCCESS;
-                return WSAGetLastError();
-            });
+        const auto stop=io.stopping.get_cancellation();
+        cardio::win32_iocp_completion event{};
+        try {
+            event=co_await cardio::iocps::submit(io.port,reinterpret_cast<HANDLE>(listener.fd),
+                [&](HANDLE,OVERLAPPED& op)->DWORD {
+                    DWORD received=0;
+                    if (AcceptEx(listener.fd,client.fd,buffer.data(),0,space,space,&received,&op)) return ERROR_SUCCESS;
+                    return WSAGetLastError();
+                },stop);
+        } catch (const cardio::canceled_exception&) { co_return; }
+        if (stop.is_cancellation_requested()) co_return;
         if (event.error==ERROR_NETNAME_DELETED || event.error==WSAECONNRESET) continue;
         if (event.error) throw std::system_error(event.error,std::system_category());
         checked(setsockopt(client.fd,SOL_SOCKET,SO_UPDATE_ACCEPT_CONTEXT,reinterpret_cast<const char*>(&listener.fd),sizeof(listener.fd)));
@@ -868,6 +866,7 @@ promise<void> listen_http(io_engine& io, uint16_t port, handler handle, listener
         auto pending=client_slots.acquire();
         auto slot=std::move(co_await pending);
         --waiting_clients;
+        if (stop.is_cancellation_requested()) co_return;
         auto fd=std::exchange(client.fd,INVALID_SOCKET);
         cardio::fire_and_forget(connection::serve(io,fd,handle,context.get(),options,std::move(slot)));
 #else

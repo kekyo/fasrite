@@ -26,8 +26,12 @@ namespace fasrite {
 
 static void failure_point([[maybe_unused]] string_view point) {
 #ifdef FASRITE_TEST
-    if (auto name=std::getenv("FASRITE_FAIL_AT");name && name==point)
+    if (auto name=std::getenv("FASRITE_FAIL_AT");name && name==point) {
+        static unsigned hits=0;
+        const auto after=std::getenv("FASRITE_FAIL_AFTER")?1U:0U;
+        if (hits++<after || (hits>after+1 && std::getenv("FASRITE_FAIL_ONCE"))) return;
         throw std::runtime_error("Injected failure: "+string(point));
+    }
 #endif
 }
 
@@ -362,6 +366,7 @@ static promise<void> save(HANDLE file,string content,uint64_t& offset,bool log=f
     writing.finish(content.size());
     if (!sync) co_return;
     if (log) failure_point("journal-sync");
+    else failure_point("checkpoint-sync");
     metrics::timer elapsed(log?metrics::journal_sync:metrics::snapshot_sync);
     checked_file(FlushFileBuffers(file));
     elapsed.finish();
@@ -423,6 +428,7 @@ static promise<void> save(io_engine& io, int fd, string content,bool log=false,b
     writing.finish(content.size());
     if (!sync) co_return;
     if (log) failure_point("journal-sync");
+    else failure_point("checkpoint-sync");
     metrics::timer elapsed(log?metrics::journal_sync:metrics::snapshot_sync);
     co_await io.fsync(fd);
     elapsed.finish();
@@ -448,7 +454,7 @@ promise<string> storage::read_config(string path) {
 // cppcheck-suppress passedByValue
 promise<void> storage::restore(string root, string service) {
     if (root.empty()) co_return;
-#if defined(FASRITE_TEST) && !defined(_WIN32)
+#ifdef FASRITE_TEST
     if (std::getenv("FASRITE_PERIODIC")) policy=durability::periodic;
 #endif
     directory = root + "/" + service + "/";
@@ -555,12 +561,17 @@ promise<void> storage::restore_deltas() {
 
 promise<void> storage::publish(const string& name) {
     const auto next=directory+"metadata.next";
+    const bool commit=periodic() && (name=="metadata.head" || name=="metadata.snapshot");
 #ifdef _WIN32
+    publishing=commit;
     checked_file(MoveFileExW(std::filesystem::path(next).c_str(),std::filesystem::path(directory+name).c_str(),
         MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH));
+    if (commit) failure_point("publish-sync");
     co_return;
 #else
     co_await io.rename(next,directory+name);
+    publishing=commit;
+    if (commit) failure_point("publish-sync");
     co_await io.fsync(folder);
 #endif
 }
@@ -591,6 +602,7 @@ promise<void> storage::write_config(string path,string content) {
 }
 
 promise<void> storage::publish_head(uint64_t seq,unsigned count) {
+    failure_point("head-write");
     string head;
     number(head,count);
     number(head,~uint64_t(count));
@@ -747,19 +759,43 @@ promise<void> storage::autosave() {
             }
         } catch (const cardio::canceled_exception&) { co_return; }
         if (stop.is_cancellation_requested()) co_return;
-        const bool dirty=sequence!=saved_sequence;
-        if (dirty) {
-            try { co_await checkpoint(true); }
-            catch (const std::exception& e) {
-                if (metrics::enabled) ++metrics::save_failures.calls;
-                std::cerr<<directory<<"periodic save: "<<e.what()<<std::endl;
-                failed=true;
-                co_return;
-            }
-        }
+        [[maybe_unused]] const bool dirty=sequence!=saved_sequence;
+        const bool saved=co_await flush();
 #if defined(FASRITE_TEST) && !defined(_WIN32)
-        if (std::getenv("FASRITE_PERIODIC")) std::cout<<(dirty?"saved":"idle")<<std::endl;
+        if (std::getenv("FASRITE_PERIODIC")) std::cout<<(!saved?"failed":dirty?"saved":"idle")<<std::endl;
 #endif
+        if (!saved && failed) co_return;
+    }
+}
+
+promise<bool> storage::flush() {
+    if (!periodic()) co_return true;
+    if (failed) co_return false;
+    if (sequence==saved_sequence) co_return true;
+    const auto since=dirty_since;
+    try {
+        co_await checkpoint(true);
+        retrying=false;
+        co_return true;
+    } catch (const std::exception& e) {
+        if (metrics::enabled) ++metrics::save_failures.calls;
+        std::cerr<<directory<<"periodic save: "<<e.what()<<std::endl;
+        freezing.reset();
+        if (publishing) {
+            // The recovery pointer may have moved. Keep both generations
+            // pinned and don't overwrite any part of either chain.
+            failed=true;
+        } else {
+            // The prior head is still authoritative. A key touched on both
+            // sides of the boundary needs only its earliest durable payload.
+            for (const auto& key:saving_keys) held.erase(key);
+            held.merge(saving_held);
+            changed_keys.merge(saving_keys);
+            saving_keys.clear();
+            dirty_since=since;
+            retrying=true;
+        }
+        co_return false;
     }
 }
 
@@ -824,7 +860,7 @@ promise<void> storage::checkpoint(bool rotating) {
         co_await sync_generation();
     }
 #if defined(FASRITE_TEST) && !defined(_WIN32)
-    if (periodic() && rotating) co_await pause_save(io,"frozen");
+    if (periodic() && rotating && !stopping().is_cancellation_requested()) co_await pause_save(io,"frozen");
 #endif
     string block;
     number(block,bytes);
@@ -854,6 +890,7 @@ promise<void> storage::checkpoint(bool rotating) {
             }
             const auto block_size=block.size();
             written+=block_size;
+            if (rotating) failure_point("checkpoint-write");
 #ifdef _WIN32
             co_await save(file.handle,std::move(block),offset,false,last);
 #else
@@ -876,7 +913,7 @@ promise<void> storage::checkpoint(bool rotating) {
 #endif
     if (written!=size) throw std::runtime_error("Inconsistent checkpoint length");
 #if defined(FASRITE_TEST) && !defined(_WIN32)
-    if (periodic() && rotating) co_await pause_save(io,"ready");
+    if (periodic() && rotating && !stopping().is_cancellation_requested()) co_await pause_save(io,"ready");
 #endif
     if (rotating) cut_power("snapshot-ready");
     metrics::timer publication(metrics::snapshot_publish);
@@ -914,6 +951,7 @@ promise<void> storage::checkpoint(bool rotating) {
     saving_keys.clear();
     saving_held.clear();
     saved_sequence=seq;
+    publishing=false;
     publication.finish();
     elapsed.finish(size);
     co_return;
@@ -955,6 +993,7 @@ static std::shared_ptr<const string> retain_payload(std::shared_ptr<memory_paylo
 
 promise<void> storage::append(record& row, string_view bytes,const bool* cancel) {
     if (bytes.empty()) co_return;
+    if (periodic() && (retrying || failed)) throw http_error{503,"ServerBusy"};
     row.size += bytes.size();
     if (directory.empty()) {
         metrics::timer elapsed(metrics::copy);
@@ -991,7 +1030,7 @@ promise<void> storage::append(record& row, string_view bytes,const bool* cancel)
             metrics::timer elapsed(metrics::write);
 #ifdef _WIN32
             auto chunk=std::as_bytes(std::span(bytes.data(),std::min<uint64_t>(65536,length)));
-            auto n=co_await cardio::iocps::write(io,data,chunk,pos);
+            auto n=co_await cardio::iocps::write(io.port,data,chunk,pos);
             if (!n) throw std::runtime_error("Short extent write");
 #else
             auto chunk=std::as_bytes(std::span(bytes.data(),static_cast<size_t>(std::min<uint64_t>(128*1024,length))));
@@ -1154,7 +1193,7 @@ promise<void> storage::read_at(std::span<char> dest,uint64_t offset,const bool& 
     while (!dest.empty() && !cancel) {
         metrics::timer elapsed(metrics::read);
 #ifdef _WIN32
-        auto n=co_await cardio::iocps::read(io,data,std::as_writable_bytes(dest),offset);
+        auto n=co_await cardio::iocps::read(io.port,data,std::as_writable_bytes(dest),offset);
         if (!n) throw std::runtime_error("Short extent read");
 #else
         auto n=co_await io.read(data,std::as_writable_bytes(dest),offset);
@@ -1359,6 +1398,7 @@ struct storage::transaction {
 };
 
 promise<void> storage::transact(std::function<void(changes&)> prepare,const append_delta* delta) {
+    if (periodic() && (retrying || failed)) throw http_error{503,"ServerBusy"};
     if (failed) throw std::runtime_error("Storage needs recovery");
     transaction tx{std::move(prepare),delta};
     auto completion=tx.done.get_promise();

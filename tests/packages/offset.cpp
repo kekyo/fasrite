@@ -20,9 +20,9 @@ static promise<void> verify(io_engine& io) {
     auto fd=CreateFileW(L"offset.test",GENERIC_READ|GENERIC_WRITE,0,nullptr,CREATE_NEW,
         FILE_FLAG_OVERLAPPED|FILE_FLAG_DELETE_ON_CLOSE,nullptr);
     if (fd==INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot open test file");
-    co_await cardio::iocps::write(io,fd,content,position);
-    co_await cardio::iocps::read(io,fd,received,position);
-    co_await cardio::iocps::read(io,fd,low,123);
+    co_await cardio::iocps::write(io.port,fd,content,position);
+    co_await cardio::iocps::read(io.port,fd,received,position);
+    co_await cardio::iocps::read(io.port,fd,low,123);
     CloseHandle(fd);
 #else
     auto fd=co_await io.open("offset.test",O_RDWR|O_CREAT|O_EXCL,0600);

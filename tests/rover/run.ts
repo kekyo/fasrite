@@ -194,6 +194,10 @@ try {
   assert.deepEqual(counts, [49, 3, 91, 9, 15, 91, 9, 15]);
   assert.doesNotMatch(stdout, /\d+ pending|\d+ failing/);
   assert.match(stdout, /CLI arguments passed/);
+  assert.match(
+    stdout,
+    /Console Ctrl\+C and multiple accounts restored successfully/
+  );
   assert.match(stdout, /Winsock reset and subsequent request passed/);
   assert.match(stdout, /IOCP disconnect, new download and restart passed/);
   assert.equal(stdout.match(/passed, restored/g)?.length, 4);

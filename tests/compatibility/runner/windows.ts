@@ -5,6 +5,7 @@
 //
 
 import assert from 'node:assert/strict';
+import { checkShutdown } from '../../shutdown.ts';
 import { checkArguments, checkListeners } from '../../cli.ts';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -227,6 +228,9 @@ const recovery = async () => {
 };
 
 try {
+  for (const service of ['blob', 'all'] as const)
+    await checkShutdown('SIGINT', service);
+  console.log('Console Ctrl+C and multiple accounts restored successfully');
   await resetDuringUpload();
   await recovery();
   official('common/EnvironmentFunctions', 49);

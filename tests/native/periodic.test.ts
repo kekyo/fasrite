@@ -18,6 +18,7 @@ import {
 } from '../compatibility/adapter/account.ts';
 import { testPath, traceChild } from '../paths.ts';
 import { startServer } from '../server.ts';
+import { checkShutdown } from '../shutdown.ts';
 
 const local = test.skipIf(process.env.FASRITE_WINE === '1');
 const launch = async (
@@ -554,3 +555,139 @@ local(
     }
   }
 );
+
+for (const signal of ['SIGINT', 'SIGTERM'] as const)
+  local(
+    'shutdown drains updates during a periodic save on ' + signal,
+    async () => {
+      const root = await mkdtemp('build/periodic-');
+      const s = await launch(root, 'table', { FASRITE_PAUSE_SAVE: 'frozen' });
+      try {
+        await tableAt(s.port).createTable();
+        await update(s.port, 1);
+        s.command('s');
+        expect(await s.next()).toBe('frozen');
+        await update(s.port, 2);
+        const expected = await read(s.port);
+        s.child.kill(signal);
+        s.command('y');
+        expect(await s.next()).toBe('saved');
+        expect((await s.exited)[0]).toBe(0);
+        expect(await recovered(root)).toEqual(expected);
+      } finally {
+        await s.close();
+        await rm(root, { recursive: true });
+      }
+    }
+  );
+
+for (const point of [
+  'data-sync',
+  'checkpoint-write',
+  'checkpoint-sync',
+  'head-write',
+]) {
+  local(
+    'retries both generations after a recoverable failure at ' + point,
+    async () => {
+      const root = await mkdtemp('build/periodic-');
+      const s = await launch(root, 'blob', {
+        FASRITE_PAUSE_SAVE: 'ready',
+        FASRITE_FAIL_AT: point,
+        FASRITE_FAIL_ONCE: '1',
+        FASRITE_FAIL_AFTER: point === 'head-write' ? undefined : '1',
+      });
+      try {
+        const c = containerAt(s.port);
+        await c.create();
+        const bytes = 16384;
+        const write = async (key: string, n: number) =>
+          c.getBlockBlobClient(key).upload(Buffer.alloc(bytes, n), bytes);
+        for (let i = 0; i < 10; i++) await write(String(i), 0);
+        s.command('s');
+        expect(await s.next()).toBe('ready');
+        s.command('y');
+        expect(await s.next()).toBe('saved');
+        await write('0', 1);
+        s.command('s');
+        if (point === 'head-write') {
+          expect(await s.next()).toBe('ready');
+          await write('1', 2);
+          s.command('y');
+        }
+        expect(await s.next()).toBe('failed');
+        expect(s.errors()).toContain(point);
+        expect((await s.stats()).saveFailures.calls).toBe(1);
+        await expect(write('2', 3)).rejects.toMatchObject({ statusCode: 503 });
+        s.command('s');
+        expect(await s.next()).toBe('ready');
+        s.command('y');
+        expect(await s.next()).toBe('saved');
+        expect((await s.stats()).pending).toBe(0);
+        await write('3', 4);
+        await s.crash();
+        const r = await startServer('--location', root);
+        try {
+          for (const [key, value] of [
+            1,
+            point === 'head-write' ? 2 : 0,
+            0,
+            0,
+          ].entries()) {
+            const data = await containerAt(r.port)
+              .getBlockBlobClient(String(key))
+              .downloadToBuffer();
+            expect(data.equals(Buffer.alloc(bytes, value))).toBe(true);
+          }
+        } finally {
+          await r.stop();
+        }
+      } finally {
+        await s.close();
+        await rm(root, { recursive: true });
+      }
+    }
+  );
+}
+
+for (const point of ['publish-sync', 'checkpoint-write']) {
+  local(
+    'reports a failed final save and preserves a complete generation at ' +
+      point,
+    async () => {
+      const root = await mkdtemp('build/periodic-');
+      const s = await launch(root, 'table', {
+        FASRITE_FAIL_AT: point,
+        FASRITE_FAIL_AFTER: '1',
+      });
+      try {
+        await tableAt(s.port).createTable();
+        await update(s.port, 1);
+        const old = await read(s.port);
+        await s.save();
+        await update(s.port, 2);
+        const latest = await read(s.port);
+        s.command('s');
+        expect(await s.next()).toBe('failed');
+        await expect(update(s.port, 3)).rejects.toThrow();
+        s.child.kill();
+        expect((await s.exited)[0]).toBe(1);
+        expect(s.errors()).toContain(point);
+        expect(s.errors()).toContain('final save');
+        expect(await recovered(root)).toEqual(
+          point === 'publish-sync' ? latest : old
+        );
+      } finally {
+        await s.close();
+        await rm(root, { recursive: true });
+      }
+    }
+  );
+}
+
+for (const signal of ['SIGINT', 'SIGTERM'] as const)
+  for (const service of ['blob', 'all'] as const)
+    local(
+      'restart multiple accounts after ' + signal + ' with ' + service,
+      async () => await checkShutdown(signal, service)
+    );

@@ -80,8 +80,15 @@ export const startConfiguredServerAt = async (
       exitCode: () => child.exitCode,
       running: () => child.exitCode === null && child.signalCode === null,
       stop: async () => {
-        child.kill();
-        await exited;
+        const requested = child.kill();
+        const [code] = await exited;
+        if (
+          requested &&
+          process.platform !== 'win32' &&
+          process.env.FASRITE_WINE !== '1' &&
+          code !== 0
+        )
+          throw Error('Server did not shut down cleanly (exit ' + code + ')');
       },
     };
   } catch (error) {

@@ -33,7 +33,9 @@ const executable = join(
 const child = spawn(executable, process.argv.slice(2), { stdio: 'inherit' });
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const)
   process.on(signal, () => {
-    child.kill(signal);
+    // Windows broadcasts console interrupts to both processes. Sending a
+    // second signal via Node would forcibly terminate the native writer.
+    if (process.platform !== 'win32') child.kill(signal);
   });
 child.once('error', (error) => {
   if ('code' in error && error.code === 'ENOENT')
