@@ -60,7 +60,7 @@ ZIPは展開したディレクトリからそのまま起動できるportable版
 | 3 | Azurite互換のLinux amd64イメージ | DockerとPodmanで起動引数、保存、停止、再起動を確認できる |
 | 4 | LinuxとWindowsのportable ZIP | 開発環境のない端末で展開して起動できる |
 | 5 | deb、AppImage、NSIS | 各形式でインストールまたは直接起動ができ、更新してもデータが残る |
-| 6 | npmのCLIとOS・CPU別パッケージ | 隔離したレジストリでグローバルインストールから削除まで試せる |
+| 6 | CLIと4環境の実行ファイルをまとめたnpmパッケージ | 隔離したレジストリでグローバルインストールから削除まで試せる |
 | 7 | 全対象の配布物と複数CPUをまとめたイメージ | 対応表と実際の配布物が一致し、対象ごとの実行結果が分かる |
 | 8 | CIの生成手順と最終検証記録 | 同じコミットから配布物を再生成し、全体試験と照合できる |
 
@@ -212,6 +212,13 @@ HTTPとHTTPS、既定の保存先、`-l`で指定した保存先、再起動後�
 
 ### deb
 
+ファイル名にはfasriteのバージョン、ディストリビューション、リリース、debのアーキテクチャ名を順に入れます。
+バージョン1.2.3のamd64版では次のようになります。
+
+- Debian 13は`fasrite-1.2.3-debian-trixie-amd64.deb`
+- Ubuntu 24.04は`fasrite-1.2.3-ubuntu-24.04-amd64.deb`
+- Ubuntu 26.04は`fasrite-1.2.3-ubuntu-26.04-amd64.deb`
+
 1. `make package-deb`でDebian 13、Ubuntu 24.04、Ubuntu 26.04のamd64版を順に生成します。ディストリビューションとリリースをファイル名で識別できるようにします。Ubuntuのi386はビルド、依存解決、インストール試験のいずれにも加えません。
 2. `/usr/bin/fasrite`とライセンス情報を配置します。共有ライブラリは各リリースのパッケージを使い、[dpkg-shlibdeps][deb-deps]で対象環境の依存関係を算出します。ビルド用のヘッダーやコンパイラーを実行時の依存関係に含めません。
 3. リリースごとに新しい環境でaptからローカルのdebをインストールし、依存解決、起動、更新、削除を試します。更新前に保存したデータを更新後に読み、削除後も利用者が指定したディレクトリの内容が残ることを確認します。
@@ -247,32 +254,33 @@ fasrite -l ./fasrite-data
 ### パッケージ構成
 
 ルートの[package.json](../../../package.json)はテスト用の非公開パッケージ`fasrite-tests`として維持します。
-`make package-npm`は配布用のディレクトリで`screw-up pack`を実行します。この段階ではCLIと検証する2環境のパッケージを生成し、第7段階で次の5個をそろえます。スコープ名`@fasrite`は仮称です。
+`make package-npm`は配布用のディレクトリで`screw-up pack`を1回実行します。
+バージョン1.2.3で生成するnpmアーカイブは`artifacts/fasrite-1.2.3.tgz`の1個です。
+OSやCPUを指定しても、npmアーカイブには次の4環境の実行ファイルと依存ライブラリ、ライセンスをすべて収録します。
 
-| パッケージ | 内容 | インストール条件 |
-|---|---|---|
-| `fasrite` | `bin`に登録するCLIランチャー | 利用者が指定するパッケージ |
-| `@fasrite/linux-x64` | Linux amd64用の実行ファイルとライブラリ | `linux`、`x64`、glibc |
-| `@fasrite/linux-arm64` | Linux arm64用の実行ファイルとライブラリ | `linux`、`arm64`、glibc |
-| `@fasrite/win32-ia32` | Windows x86用の実行ファイルとDLL | `win32`、`ia32` |
-| `@fasrite/win32-x64` | Windows x86_64用の実行ファイルとDLL | `win32`、`x64` |
+| アーカイブ内の配置先 | 実行環境 |
+|---|---|
+| `bin/linux-x64/` | Linux amd64、glibc |
+| `bin/linux-arm64/` | Linux arm64、glibc |
+| `bin/win32-ia32/` | Windows x86 |
+| `bin/win32-x64/` | Windows x86_64 |
 
-1. CLI側の`optionalDependencies`に実行ファイル用パッケージを列挙し、すべてCLIと同じバージョンに固定します。各パッケージの[`os`、`cpu`、`libc`][npm-fields]に従ってnpmが該当するものだけをインストールできるようにします。Linux i686、armv7l、riscv64用のパッケージや依存指定は作りません。
-2. TypeScriptとViteでCLIランチャーを作ります。実行中のNode.jsのOSとCPUに対応するパッケージから本体を探し、引数、作業ディレクトリ、環境変数、標準入出力を引き継ぎます。終了コードを呼び出し元に返し、Ctrl+Cや終了要求の後に子プロセスを残しません。
-3. インストール時のコンパイルや`postinstall`での外部ダウンロードは行いません。未対応環境と、`--omit=optional`などで対応パッケージが欠けた場合を区別し、対象環境と対処方法を表示して終了します。
+1. TypeScriptとViteでCLIランチャーを作り、[package.jsonの`bin`][npm-fields]に`fasrite`として登録します。Linux i686、armv7l、riscv64用の実行ファイルは収録しません。
+2. ランチャーは起動時にNode.jsのOSとCPUに対応する本体を選び、引数、作業ディレクトリ、環境変数、標準入出力を引き継ぎます。終了コードを呼び出し元に返し、Ctrl+Cや終了要求の後に子プロセスを残しません。
+3. インストール時のコンパイルや追加のダウンロードは行いません。未対応環境と、対応する実行ファイルが欠けている場合を区別し、対象環境と対処方法を表示して終了します。
 4. 第7段階のWindows x86の検証には[Node.js 22の32ビット版][node22]を使います。[Node.js 23以降はWindows x86用の公式バイナリを提供していません][node-platform]。ランチャーの最低要件は動作を検証したNode.jsのバージョンに基づいて決めます。
 
 ### インストール試験
 
-テスト専用のローカルレジストリに実行ファイル用パッケージを先に登録し、最後に`fasrite`を登録します。
+テスト専用のローカルレジストリに`fasrite`だけを登録します。
 テスト用のnpm設定とグローバルインストール先を一時ディレクトリに分け、作業者の既存の`fasrite`やグローバル設定を使わないようにします。
 
 - 新しい端末で`fasrite --help`、`fasrite --version`、3サービスの起動、読み書き、停止を確認します。空白を含むパス、JSON引数、誤ったオプションでのエラーも直接実行した結果と比較します。
-- npmのスクリプトを無効にした状態でもインストールし、対象CPU以外のバイナリを取得せず起動できることを確かめます。
+- npmのスクリプトを無効にしてインストールし、取得したアーカイブが1個であることを確かめます。空のキャッシュを使い、`npm i -g ./artifacts/fasrite-1.2.3.tgz --offline --omit=optional --ignore-scripts`でもインストールして起動できることを確認します。
 - `npm update -g fasrite`の前後でランチャーと本体のバージョンが一致し、`npm uninstall -g fasrite`でコマンドが消え、利用者の保存先が残ることを確認します。
 
 完了条件は`npm i -g fasrite`だけで対象の本体が入り、通常の`fasrite`コマンドとして使えることです。
-公開時のパッケージ名とスコープの利用権限は公開前に改めて確認します。
+公開前に`fasrite`というパッケージ名を使う権限を改めて確認します。
 
 ## 第7段階　全CPUへの展開とイメージの統合
 
@@ -313,7 +321,7 @@ fasrite -l ./fasrite-data
 | `make package-appimage` | Linux用4個 |
 | `make package-nsis` | Windows用2個 |
 | `make package-zip` | Linux用5個、Windows用2個の計7個 |
-| `make package-npm` | CLI用1個とOS・CPU別4個の計5個のnpmアーカイブ |
+| `make package-npm` | CLIと4環境の実行ファイルを含むnpmアーカイブ1個 |
 | `make image` | Linux用4イメージと1つのマニフェストリスト |
 | `make package-all` | 上記の全形式とイメージ、バージョンと対象の一覧、ファイルのSHA-256、イメージのダイジェスト |
 
@@ -357,7 +365,7 @@ Windows実機を使う`make test-windows-rover`は手元で実行し、試験が
 
 - 配布対象の表と成果物が一致し、Ubuntu i386を含む対象外の配布物や依存指定がありません。
 - 各配布物を開発環境から切り離して起動し、バージョン、3サービスの読み書き、停止、再起動後のデータを検証しています。
-- npmの4環境で`npm i -g fasrite`から`fasrite`を使用でき、更新と削除も成功しています。
+- npmの4環境で同じアーカイブを使い、`npm i -g fasrite`でもローカルファイルからのインストールでも`fasrite`を起動できます。更新と削除にも成功しています。
 - Dockerとrootless Podmanの標準設定で、Azuriteと共通の起動例、単独サービス、独自の引数、永続化とメモリ保存が動作しています。
 - Linuxで両I/O方式の自動選択と障害復旧を確認し、既存の`io_uring`経路の性能比較とWindowsの回帰試験を終えています。
 - 外部へ公開せずに生成と検証を再現できます。実行ログは`build/plan8/`にまとめ、実装後に`plan8-results.md`で各段階の合否、未検証の環境、残る制約を報告します。

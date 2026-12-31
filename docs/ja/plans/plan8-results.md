@@ -1,6 +1,6 @@
 # fasriteの配布パッケージとコンテナイメージの検証結果（Plan8）
 
-[Plan8](plan8-packaging-and-container-images.md)で指定した31個の配布ファイルと、Linuxの4種類のCPUをまとめたイメージを生成しました。
+[Plan8](plan8-packaging-and-container-images.md)で指定した27個の配布ファイルと、Linuxの4種類のCPUをまとめたイメージを生成しました。
 npmとコンテナの試験にはローカルレジストリを使いました。外部のレジストリやGitHub Releasesには公開していません。
 
 ## 生成と検証の手順
@@ -27,11 +27,21 @@ make test-packages
 | `make package-appimage` | 4個 | Linuxのamd64、arm64、armv7l、i686 |
 | `make package-nsis` | 2個 | Windowsのx86_64、x86 |
 | `make package-zip` | 7個 | Linuxの5種類とWindowsの2種類 |
-| `make package-npm` | 5個 | 共通のCLI、Linuxのx64とarm64、Windowsのx64とia32 |
+| `make package-npm` | 1個 | CLI、Linuxのx64とarm64、Windowsのx64とia32を同梱 |
 | `make image` | 4イメージ、1リスト | `linux/amd64`、`linux/arm64`、`linux/arm/v7`、`linux/riscv64` |
+
+次の表はバージョン1.2.3のamd64版で生成するdebのファイル名です。
+
+| 配布先 | ファイル名 |
+|---|---|
+| Debian 13 | `fasrite-1.2.3-debian-trixie-amd64.deb` |
+| Ubuntu 24.04 | `fasrite-1.2.3-ubuntu-24.04-amd64.deb` |
+| Ubuntu 26.04 | `fasrite-1.2.3-ubuntu-26.04-amd64.deb` |
 
 [配布対象の定義](../../../packaging/targets.ts)で使う`OS`、`CPU`、`DIST`を指定すると、生成範囲を絞れます。
 対象外の組み合わせを単独で指定するとエラーになります。
+npmアーカイブの内容は`CPU=amd64`を指定した場合も4環境分です。
+ビルドにはLinux arm64用のQEMUとWindowsのx86、x86_64用のMinGWも必要です。
 
 | 生成するもの | コマンド |
 |---|---|
@@ -74,7 +84,7 @@ debは配布先のリリースごとに共有ライブラリの依存関係を�
 [共通の起動試験](../../../tests/packages/smoke.ts)ではBlobに本文、Queueにメッセージ、Tableに行を書き込みます。
 合格条件は、サーバーを停止した後、同じ保存先で再起動して3種類の値を読み戻せることです。
 旧版からの更新を試すには、`PREVIOUS_DIST`に旧版のdeb、AppImage、NSISを対象ごとに1つずつ置いたディレクトリを指定します。
-`PREVIOUS_NPM`は同じ旧バージョンのnpmアーカイブ5個をそろえたディレクトリです。
+`PREVIOUS_NPM`には、4環境の実行ファイルをまとめた旧版のnpmアーカイブを1個だけ置いたディレクトリを指定します。
 
 ```sh
 PREVIOUS_DIST=/path/to/previous PREVIOUS_NPM=/path/to/previous make test-packages
@@ -88,14 +98,21 @@ Windows実機でも新しいコマンドプロンプトから起動し、アン�
 
 ### npmのCLI
 
-[インストール試験](../../../tests/packages/npm.ts)は専用のレジストリ、設定、キャッシュ、インストール先を使います。
-`npm i -g fasrite`で取得するのは共通のCLIと対象環境に合う実行ファイルの2個です。
+npmパッケージの実行にはNode.js 22以上が必要です。バージョン1.2.3を手元のファイルからインストールする例です。
+
+```sh
+npm i -g ./artifacts/fasrite-1.2.3.tgz
+fasrite --version
+```
+
+[インストール試験](../../../tests/packages/npm.ts)は専用のローカルレジストリ、設定、キャッシュ、インストール先を使います。
+`npm i -g fasrite`で取得するアーカイブは1個です。起動時にCLIが4環境の実行ファイルから対応するものを選びます。
 インストールスクリプトを無効にした状態で、`fasrite --version`、`fasrite --help`、サーバー起動、`npm update -g fasrite`、`npm uninstall -g fasrite`を確認しました。
-`@fasrite`は実行ファイル用パッケージの仮のスコープです。公開レジストリで名前を確保する作業は含めていません。
+さらに、空のキャッシュを使って`--offline --omit=optional --ignore-scripts`を指定し、手元のアーカイブだけでインストールと起動を試します。
 
 Linux x64とWindows x64ではNode.js 24.21.0、Linux arm64とWindows ia32ではNode.js 22.24.0を使いました。
 Windowsのx86版を選ぶには32ビットのNode.jsを使います。選択基準はNode.jsプロセスのCPUです。
-未対応環境のエラーと、対応する実行ファイルが欠けているエラーを区別します。後者では`npm i -g fasrite --include=optional`を案内します。
+未対応環境のエラーと、対応する実行ファイルが欠けているエラーを区別します。後者では実行環境を表示し、再インストールを案内します。
 
 ### DockerとPodman
 
@@ -155,6 +172,8 @@ Podmanでシステムコールが未実装扱いになった場合と、Docker�
 
 ## 回帰試験
 
+次の表はPlan8の初回検証時の記録です。debのファイル名とnpmアーカイブの構成を変更した際に、配布対象の試験をさらに2件追加しました。
+
 `make`、`make cppcheck`、`make test-simd`、`make windows-tests`、`make inventory`は成功しました。
 ホストでLinux版をビルドするには、従来の依存関係に加えてlibuvの開発用ファイルが必要です。今回は管理者権限を使わず、ユーザー領域のヘッダーとライブラリを指定しました。
 Ubuntuのパッケージ名は`libuv1-dev`、既定のアロケーター用は`libjemalloc-dev`です。
@@ -179,17 +198,19 @@ Ubuntuのパッケージ名は`libuv1-dev`、既定のアロケーター用は`l
 
 ## 検証記録
 
-一括生成と配布試験には`0.0.164`を使いました。生成時のリビジョンは`e0199963`です。
+初回の一括生成と配布試験には`0.0.164`を使いました。生成時のリビジョンは`e0199963`です。
 旧版からの更新には各形式の実装時に作った`0.0.156`から`0.0.160`までの配布物を使いました。これらは作業中に生成したローカル版です。
 手元のログと終了状態は`build/plan8/`に保存しました。
+再検証で使う更新元のバージョンは、debが`0.0.168`、npmが`0.0.169`、AppImageとNSISが`0.0.167`です。
 
 | 内容 | 主な記録 |
 |---|---|
+| debとnpmの変更後の再検証 | `unified-release.log`、`unified-check.log`、`unified-native.log`、`unified-windows.log` |
 | 配布物の生成と起動 | `aggregate-first.log`、`release-check.log`、`windows-release.log`、`debian-i686.log` |
 | 旧版からの更新 | `upgrade-*.log`、`release-check.log`、`windows-release.log` |
 | Linuxの回帰試験と診断 | `latest-native.log`、`dual-*.log`、`other-checks.log` |
 | 公式テスト | `compat-memory.log`、`compat-file.log`、`compat-both.log`、`compatibility-cases.tsv`、`compare.log` |
 | 性能 | `before/`、`ring/`、`fallback/`の`idle.log`、`get.log`、`mixed.log` |
 
-CIでは通常の変更時にamd64を検査し、手動実行では全対象を生成して検査します。
+CIでは通常の変更時にamd64で起動を試し、npmアーカイブの内容は4環境分を検査します。手動実行では全対象を生成して検査します。
 Windows実機、FUSEでの直接起動、旧版からの更新、両方のI/O方式を必須にした試験は手元で行いました。
