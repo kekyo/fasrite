@@ -3,7 +3,7 @@ Version: {{version}}
 Architecture: {{arch}}
 Section: devel
 Priority: optional
-Maintainer: Kouji Matsui <kekyo@mi.kekyo.net>
+Maintainer: Kouji Matsui <k@kekyo.net>
 Depends: {{dependencies}}
 Homepage: https://github.com/kekyo/fasrite
 Description: Faster native Azurite implementation.

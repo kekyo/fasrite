@@ -4,4 +4,4 @@ fasrite ({{version}}) {{dist}}; urgency=medium
   * Include the fasrite(1) manual and license notices.
   * Source revision {{revision}}.
 
- -- Kouji Matsui <kekyo@mi.kekyo.net>  {{date}}
+ -- Kouji Matsui <k@kekyo.net>  {{date}}
