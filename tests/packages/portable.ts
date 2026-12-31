@@ -4,10 +4,11 @@
 // https://github.com/kekyo/fasrite/
 //
 
+import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { once } from 'node:events';
 import { smoke } from './smoke.ts';
 
@@ -15,13 +16,13 @@ for (const archive of process.argv.slice(2)) {
   const cwd = mkdtempSync(join(tmpdir(), 'portable test '));
   try {
     const moved = join(cwd, 'installed software');
-    execFileSync('unzip', ['-q', archive, '-d', cwd]);
-    const [dir] = readdirSync(cwd);
+    const win = basename(archive).includes('-windows-');
+    if (win) execFileSync('unzip', ['-q', archive, '-d', cwd]);
+    else execFileSync('tar', ['-xzf', archive, '-C', cwd]);
+    const dir = basename(archive, win ? '.zip' : '.tar.gz');
+    assert.deepEqual(readdirSync(cwd), [dir]);
     renameSync(join(cwd, dir), moved);
-    await smoke(
-      join(moved, archive.includes('-windows-') ? 'fasrite.exe' : 'fasrite'),
-      cwd
-    );
+    await smoke(join(moved, win ? 'fasrite.exe' : 'fasrite'), cwd);
     // A second instance uses TLS and the default workspace in the caller's cwd.
     execFileSync(
       'openssl',
@@ -44,7 +45,6 @@ for (const archive of process.argv.slice(2)) {
       ],
       { cwd, stdio: 'ignore' }
     );
-    const win = archive.includes('-windows-');
     const child = spawn(
       win ? 'wine' : join(moved, 'fasrite'),
       [

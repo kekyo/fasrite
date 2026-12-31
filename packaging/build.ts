@@ -15,7 +15,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { resolve } from 'node:path';
+import { basename, resolve } from 'node:path';
 import { availableParallelism } from 'node:os';
 import { runScriptOnceToText } from 'funcity';
 import { pack } from './npm.ts';
@@ -24,6 +24,7 @@ import {
   artifacts,
   linuxBases,
   npmTargets,
+  portableFormats,
   select,
   type Target,
 } from './targets.ts';
@@ -295,14 +296,20 @@ const outputFile = (t: Target, kind: string) => {
   if (!item) throw Error('Unexpected ' + kind + ' for ' + t.id);
   return distDir + '/' + item.name;
 };
-const zip = (t: Target) => {
-  const archive = outputFile(t, 'zip');
-  const base = archive.slice(distDir.length + 1, -4);
+const portable = (t: Target) => {
+  const archive = outputFile(t, portableFormats[t.os]);
+  const base = basename(archive, t.os === 'linux' ? '.tar.gz' : '.zip');
   const root = directory(t) + '/portable';
   rmSync(root, { recursive: true, force: true });
   cpSync(directory(t) + '/stage', root + '/' + base, { recursive: true });
   rmSync(archive, { force: true });
-  execFileSync('zip', ['-q', '-X', '-r', archive, base], { cwd: root });
+  if (t.os === 'linux')
+    execFileSync(
+      'tar',
+      ['--owner=0', '--group=0', '--numeric-owner', '-czf', archive, base],
+      { cwd: root }
+    );
+  else execFileSync('zip', ['-q', '-X', '-r', archive, base], { cwd: root });
 };
 
 const deb = async (t: Target) => {
@@ -374,7 +381,7 @@ try {
   for (const t of builds) {
     await prepare(t);
     if (selected(t, 'image')) image(t);
-    if (selected(t, 'zip')) zip(t);
+    if (selected(t, portableFormats[t.os])) portable(t);
     if (selected(t, 'nsis')) await nsis(t);
     if (selected(t, 'appimage')) appimage(t);
     if (selected(t, 'deb')) await deb(t);

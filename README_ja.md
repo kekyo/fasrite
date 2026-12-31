@@ -28,7 +28,7 @@ AzuriteはNode.jsで実装されていますが、fasriteはAzuriteをC++で再�
 
 ### 対応OSと配布形式
 
-| OS      | アーキテクチャ         | npm |    deb     | AppImage | Windowsインストーラ | ポータブルZIP | コンテナ |
+| OS      | アーキテクチャ         | npm |    deb     | AppImage | Windowsインストーラ | ポータブル版  | コンテナ |
 | :--- | :--- | :-: | :-: | :-: | :-: | :-: | :-: |
 | Linux   | x86-64（amd64）        |  ○  |     ○      |    ○     |          —          |       ○       |    ○     |
 | Linux   | AArch64（arm64）       |  ○  |     ○      |    ○     |          —          |       ○       |    ○     |
@@ -39,7 +39,8 @@ AzuriteはNode.jsで実装されていますが、fasriteはAzuriteをC++で再�
 | Windows | x86（32ビット）        |  ○  |     —      |    —     |          ○          |       ○       |    —     |
 
 debパッケージの対象はDebian 13（trixie）、Ubuntu 24.04、Ubuntu 26.04です。
-Linux用のnpmパッケージ、AppImage、ポータブルZIPにはglibcが必要です。
+ポータブル版はLinux用をtar.gz形式、Windows用をZIP形式で配布します。
+Linux用のnpmパッケージ、AppImage、ポータブル版にはglibcが必要です。
 
 ---
 
