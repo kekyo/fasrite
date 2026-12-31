@@ -14,7 +14,7 @@ struct command_line {
     uint16_t port=10000;
     std::array<uint16_t,3> ports{10000,10001,10002};
     bool specified_port=false,per_service=false,benchmark=false,versioning=false;
-    durability persistence=durability::group; ///< Policy for all file-backed accounts.
+    durability persistence=durability::periodic; ///< Policy for all file-backed accounts.
     bool skip_check=false,memory=false,silent=false;
     size_t buffers=2;
     uint64_t extent_limit=0;

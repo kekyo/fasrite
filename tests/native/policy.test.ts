@@ -7,6 +7,13 @@
 import { test, expect } from 'vitest';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { startServer } from '../server.ts';
+import { spawn } from 'node:child_process';
+import { statSync } from 'node:fs';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
+import { resolve } from 'node:path';
+import { testPath, traceChild } from '../paths.ts';
+import { exercise } from '../packages/smoke.ts';
 import { tableClient } from '../compatibility/adapter/account.ts';
 
 for (const journal of ['group', 'strict'])
@@ -106,3 +113,50 @@ test('periodic does not persist memory stores', async () => {
     }
   }
 });
+
+test.skipIf(process.env.FASRITE_WINE === '1')(
+  'no options and location alone use periodic persistence for all services',
+  async () => {
+    const root = await mkdtemp('build/default-cli-');
+    try {
+      for (const args of [
+        [],
+        ['--location', 'data'],
+        ['--location', 'explicit', '--durability', 'periodic'],
+      ]) {
+        const dir = resolve(root, args[1] ?? '.');
+        for (const write of [true, false]) {
+          const child = spawn(testPath('fasrite'), args, {
+            cwd: root,
+            timeout: 20000,
+            env: { ...process.env, AZURITE_ACCOUNTS: undefined },
+          });
+          traceChild(child);
+          const done = once(child, 'exit');
+          try {
+            const ports = [];
+            for await (const line of createInterface({ input: child.stdout })) {
+              if (line.includes('successfully listening'))
+                ports.push(Number(line.split(':').at(-1)));
+              if (ports.length === 3) break;
+            }
+            expect(ports).toEqual([10000, 10001, 10002]);
+            await exercise(ports, write);
+            for (const service of ['blob', 'queue', 'table'])
+              expect(
+                statSync(resolve(dir, service, 'metadata.journal'), {
+                  throwIfNoEntry: false,
+                })?.size ?? 0
+              ).toBe(0);
+          } finally {
+            child.kill();
+            expect((await done)[0]).toBe(0);
+          }
+        }
+      }
+    } finally {
+      await rm(root, { recursive: true });
+    }
+  },
+  30000
+);

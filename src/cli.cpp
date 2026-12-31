@@ -59,10 +59,12 @@ fasrite extensions
       --accessLog                  Enable access logs, excludes --silent
       --versioning                 Enable Blob versions without account config
       --buffers 1|2|4|8            Transfer buffer count (2)
-      --durability periodic|group|strict  File persistence policy (group)
-                                   periodic saves changes every 5 seconds and
-                                   on normal shutdown. A crash can lose updates.
-                                   group shares a sync between queued requests.
+      --durability periodic|group|strict  File persistence policy (periodic)
+                                   periodic returns success before disk sync.
+                                   Save changes every 5 seconds and
+                                   on normal shutdown. A crash can lose updates
+                                   since the last completed save.
+                                   group syncs queued writes together before success.
                                    strict syncs each request before success.
       --metrics                    Expose diagnostics
       --echo                       Run the HTTP benchmark listener

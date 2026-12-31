@@ -184,7 +184,7 @@ for (const policy of ['strict', 'group']) {
   });
 }
 
-test('the default file policy groups concurrent durable requests', async () => {
+test('the default file policy acknowledges requests before the periodic save', async () => {
   const root = await mkdtemp('build/default-policy-');
   const server = await startServer(
     '--service',
@@ -207,9 +207,9 @@ test('the default file policy groups concurrent durable requests', async () => {
       await fetch('http://127.0.0.1:' + server.port + '/__fasrite/metrics')
     ).json();
     expect(stats.transactions.calls).toBe(33);
-    expect(stats.journalSync.calls).toBeGreaterThan(0);
-    if (process.env.FASRITE_WINE !== '1')
-      expect(stats.journalSync.calls).toBeLessThan(33);
+    expect(stats.journalSync.calls).toBe(0);
+    expect(stats.metadataWrite.calls).toBe(0);
+    expect(stats.pending).toBe(33);
   } finally {
     await server.stop();
     await rm(root, { recursive: true });
