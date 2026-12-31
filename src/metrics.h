@@ -55,6 +55,19 @@ inline counter blob_scan, table_scan, tag_scan, tag_index;
 inline counter table_parse, table_rows;
 inline counter snapshot_delta, snapshot_merge;
 inline counter snapshot_start, snapshot_encode, snapshot_crc, snapshot_write, snapshot_sync, snapshot_publish;
+inline counter save_failures;
+inline uint64_t pending=0; ///< Unsaved periodic transactions, including those being saved.
+/// @return Wall clock microseconds for correlation with client request traces.
+uint64_t now_us();
+/// Record a completed checkpoint on the dispatcher.
+/// @param from Last saved sequence.
+/// @param to Last transaction included.
+/// @param keys Distinct keys changed since the previous save.
+/// @param bytes Framed checkpoint length.
+/// @param dirty First unsaved transaction time, in microseconds.
+/// @param start Start of the save, in microseconds.
+/// @param delta Whether this save extended the current chain.
+void saved(uint64_t from,uint64_t to,size_t keys,uint64_t bytes,uint64_t dirty,uint64_t start,bool delta);
 
 /// Record a bounded trace of commit preparation, including simultaneous limits.
 /// @param queued Requests queued at entry.

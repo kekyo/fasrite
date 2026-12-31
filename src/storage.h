@@ -146,7 +146,8 @@ struct digest_pool {
 /// File-mode synchronization policy. Memory stores ignore this setting.
 enum class durability {
     strict, ///< Synchronize each transaction before acknowledging it.
-    group   ///< Share a synchronization between queued transactions.
+    group,  ///< Share a synchronization between queued transactions.
+    periodic ///< Save committed keys in the background.
 };
 
 /// Service-local index with optional journal and immutable file extents.
@@ -183,7 +184,6 @@ class storage {
     struct checkpoint_view {
         std::optional<string> cursor;
         changes originals;
-        std::set<string> keys;
         bool delta=false;
     };
     uint64_t index_bytes=0;
@@ -192,7 +192,9 @@ class storage {
     promise<void> checkpoint(bool rotating);
     void replay(string_view bytes,bool snapshot,bool delta=false);
     static constexpr unsigned max_deltas=3;
-    std::set<string> changed_keys;
+    std::set<string> changed_keys,saving_keys;
+    uint64_t dirty_since=0;
+    bool periodic() const { return policy==durability::periodic && !directory.empty(); }
     uint64_t saved_sequence=0,delta_bytes=0;
     unsigned generations=0;
     promise<void> publish(const string& name);
@@ -246,6 +248,9 @@ public:
     /// @param service Service directory name.
     /// @return Completion of recovery.
     promise<void> restore(string root, string service);
+    /// Run one non-overlapping save loop for this store until listener shutdown.
+    /// @return Completion once the timer and any active save have stopped.
+    promise<void> autosave();
     /// Read a bounded account configuration through the platform I/O backend.
     /// @param path JSON configuration selected by the operator.
     /// @return Contents of the configuration.
@@ -282,7 +287,7 @@ public:
     /// @param out HTTP output stream.
     /// @return Transfer completion.
     promise<void> send(const record& row, response_writer& out);
-    /// Serialize preparation and publish one atomic update after durable synchronization.
+    /// Serialize preparation and publish one atomic update under the selected policy.
     /// @param prepare Synchronous validation and staging callback, in arrival order.
     /// @param delta Optional append details valid through completion. The callback
     /// must leave every preceding extent unchanged when supplying this hint.

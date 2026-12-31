@@ -189,6 +189,7 @@ int main(int argc, char** argv) {
             servers.emplace_back(listen_http(io,selected,std::move(handle),cli.options));
             (void)servers.back().try_result();
         }
+        for (auto& store:stores) servers.emplace_back(store->autosave());
 #ifndef _WIN32
         if (!stop_on_eof) cardio::fire_and_forget(stop_server(io,signals.fd));
         // Recovery parks the primary dispatcher on its own. Start the workers
