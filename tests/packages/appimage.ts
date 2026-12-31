@@ -6,9 +6,10 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { previous } from './previous.ts';
 import { smoke } from './smoke.ts';
 
 for (const file of process.argv.slice(2)) {
@@ -22,7 +23,21 @@ for (const file of process.argv.slice(2)) {
   const root = mkdtempSync(join(tmpdir(), 'image with spaces '));
   try {
     if (process.env.APPIMAGE_NO_FUSE !== '1') {
-      await smoke(exe, root, undefined, runner);
+      const old = previous(file);
+      const path = join(root, 'fasrite.AppImage');
+      if (old) cpSync(old.file, path);
+      await smoke(
+        old ? path : exe,
+        root,
+        undefined,
+        runner,
+        old
+          ? {
+              version: old.version,
+              install: () => cpSync(exe, path),
+            }
+          : undefined
+      );
       assert.equal(
         spawnSync(runner ?? exe, [...options, '--invalid-option'], {
           cwd: root,

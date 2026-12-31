@@ -9,11 +9,13 @@ import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { resolve } from 'node:path';
+import { previous } from './previous.ts';
 import { exercise } from './smoke.ts';
 
 const run = (...args: string[]) =>
   execFileSync('podman', args, { encoding: 'utf8', timeout: 240000 }).trim();
 for (const file of process.argv.slice(2)) {
+  const old = previous(file);
   const [name, version, arch] = execFileSync(
     'dpkg-deb',
     ['-f', file, 'Package', 'Version', 'Architecture'],
@@ -38,6 +40,7 @@ for (const file of process.argv.slice(2)) {
     '--pull=missing',
     '--stop-signal=SIGKILL',
     ...ports.flatMap((p) => ['-p', '127.0.0.1::' + p]),
+    ...(old ? ['-v', old.file + ':/tmp/previous.deb:ro'] : []),
     '-v',
     resolve(file) + ':/tmp/current.deb:ro',
     '-v',
@@ -59,16 +62,19 @@ for (const file of process.argv.slice(2)) {
         inside('apt-get', '-y', 'remove', 'fasrite:' + arch);
         inside('sh', '-c', '! command -v fasrite');
       }
+      const upgradeFrom = step === 'install' ? old : undefined;
       inside(
         'apt-get',
         'install',
         '--no-install-recommends',
         '--reinstall',
         '-y',
-        '/tmp/current.deb'
+        upgradeFrom ? '/tmp/previous.deb' : '/tmp/current.deb'
       );
       assert(
-        inside('fasrite', '--version').startsWith('fasrite ' + version + ' ')
+        inside('fasrite', '--version').startsWith(
+          'fasrite ' + (upgradeFrom?.version ?? version) + ' '
+        )
       );
       const server = spawn(
         'podman',

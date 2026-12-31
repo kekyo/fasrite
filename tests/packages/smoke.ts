@@ -54,39 +54,46 @@ export const exercise = async (
  * @param cwd Disposable data directory.
  * @param restricted Optional test filter to deny ring setup on selected starts.
  * @param runner Explicit emulator for formats not matched by binfmt_misc.
+ * @param upgrade Install the current release after persisting data with the previous one.
  */
 export const smoke = async (
   executable: string,
   cwd: string,
   restricted?: { filter: string; write: boolean },
-  runner?: string
+  runner?: string,
+  upgrade?: { version: string; install: () => void }
 ) => {
   const win = executable.endsWith('.exe') && process.platform !== 'win32';
   const command = runner ?? (win ? 'wine' : executable);
   const options = win || runner ? [executable] : [];
   const env = { ...process.env, LD_LIBRARY_PATH: undefined, WINEDEBUG: '-all' };
-  const banner = execFileSync(command, [...options, '--version'], {
-    cwd,
-    env,
-    encoding: 'utf8',
-  }).trim();
-  const invalid = spawnSync(command, [...options, '--unknown-option'], {
-    cwd,
-    env,
-    encoding: 'utf8',
-  });
-  assert.equal(invalid.status, 1);
-  assert.match(invalid.stderr, /Unknown option/);
+  const banner = () =>
+    execFileSync(command, [...options, '--version'], {
+      cwd,
+      env,
+      encoding: 'utf8',
+    }).trim();
   const versions = [
     ...readFileSync('build/generated/version.h', 'utf8').matchAll(
       /define \w+ "([^"]+)"/g
     ),
   ].map((x) => x[1]);
-  assert.equal(
-    banner,
-    `fasrite ${versions[0]} (based on Azurite ${versions[1]}, ${versions[2]})`
-  );
   for (const write of [true, false]) {
+    if (upgrade && !write) upgrade.install();
+    const wanted = write && upgrade ? upgrade.version : versions[0];
+    assert.equal(
+      banner(),
+      `fasrite ${wanted} (based on Azurite ${versions[1]}, ${versions[2]})`
+    );
+    if (!write) {
+      const invalid = spawnSync(command, [...options, '--unknown-option'], {
+        cwd,
+        env,
+        encoding: 'utf8',
+      });
+      assert.equal(invalid.status, 1);
+      assert.match(invalid.stderr, /Unknown option/);
+    }
     const filtered = restricted?.write === write;
     const child = spawn(
       filtered ? restricted.filter : command,
@@ -134,7 +141,7 @@ export const smoke = async (
       clearTimeout(timer);
     }
   }
-  console.log(banner, executable, 'OK');
+  console.log('fasrite', versions[0], executable, 'OK');
 };
 
 if (import.meta.main) {

@@ -15,6 +15,7 @@ import {
   existsSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { previous } from './previous.ts';
 import { smoke } from './smoke.ts';
 
 const base = mkdtempSync(resolve('build/package/installer-'));
@@ -63,12 +64,13 @@ try {
       );
       wine('cmd.exe', '/d', '/c', 'Z:' + batch.replaceAll('/', '\\'));
     };
+    const old = previous(file);
     const original = 'C:\\User tools;' + dest + '-other';
     for (const already of [false, true]) {
       const before = already ? original + ';' + dest : original;
       setPath(before);
-      for (let i = 0; i < 2; i++) {
-        invoke(resolve(file), '/D=');
+      const install = (program: string) => {
+        invoke(program, '/D=');
         assert.equal(
           path()
             ?.split(';')
@@ -76,8 +78,23 @@ try {
           1,
           JSON.stringify({ dest, path: path() })
         );
-      }
-      await smoke(join(dir, 'fasrite.exe'), mkdtempSync(base + '/workspace '));
+      };
+      install(old?.file ?? resolve(file));
+      const version =
+        old?.version ??
+        readFileSync('build/generated/version.h', 'utf8').match(
+          /#define FASRITE_VERSION "(.+)"/
+        )![1];
+      await smoke(
+        join(dir, 'fasrite.exe'),
+        mkdtempSync(base + '/workspace '),
+        undefined,
+        undefined,
+        {
+          version,
+          install: () => install(resolve(file)),
+        }
+      );
       writeFileSync(join(dir, 'user.txt'), 'keep');
       invoke(join(dir, 'Uninstall.exe'), '_?=');
       assert.equal(path(), before);
