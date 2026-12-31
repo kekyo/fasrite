@@ -1,0 +1,12 @@
+[submodule "deps/cardio"]
+	path = deps/cardio
+	url = https://github.com/kekyo/cardio.git
+[submodule "deps/llhttp"]
+	path = deps/llhttp
+	url = https://github.com/nodejs/llhttp.git
+[submodule "deps/azurite"]
+	path = deps/azurite
+	url = https://github.com/Azure/Azurite.git
+[submodule "deps/json"]
+	path = deps/json
+	url = https://github.com/nlohmann/json.git

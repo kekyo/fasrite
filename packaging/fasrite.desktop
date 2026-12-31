@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=fasrite
+Terminal=true
+Exec=fasrite
+Icon=fasrite
+Categories=Development;

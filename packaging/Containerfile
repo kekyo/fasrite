@@ -1,0 +1,39 @@
+FROM docker.io/library/alpine:3.25 AS runtime
+RUN apk add --no-cache jemalloc libstdc++ libuv liburing libssl3 libcrypto3 libxml2
+
+FROM runtime AS sdk
+RUN apk add --no-cache g++ linux-headers jemalloc-dev libuv-dev liburing-dev openssl-dev libxml2-dev && \
+    gcc -dumpmachine > /triple && uname -m > /cpu
+
+# Run Clang and Cppcheck on the build host. Alpine 3.23 supplies Cppcheck
+# 2.18, which handles our C++20 aggregates and coroutines. All target
+# headers and libraries come from the runtime's Alpine release.
+FROM --platform=$BUILDPLATFORM docker.io/library/alpine:3.23 AS builder
+RUN apk add --no-cache clang21 lld21 cppcheck make pkgconf
+WORKDIR /src
+COPY --from=sdk /triple /cpu ./
+COPY source/ ./
+ENV PKG_CONFIG_SYSROOT_DIR=/target PKG_CONFIG_LIBDIR=/target/usr/lib/pkgconfig
+ARG JOBS
+RUN --mount=type=bind,from=sdk,target=/target \
+    flags="--target=$(cat triple) --sysroot=/target" && \
+    make ${JOBS} PREBUILT_VERSION=1 NATIVE_CPU="$(cat cpu)" \
+        CC="clang $flags" CXX="clang++ $flags" LDFLAGS="-fuse-ld=lld -s" \
+        CHECK_LEVEL=--suppress=normalCheckLevelMaxBranches all build/checksum build/offset
+
+FROM runtime
+ARG VERSION
+ARG REVISION
+LABEL org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.source="https://github.com/kekyo/fasrite"
+COPY stage/ /opt/fasrite/
+COPY --from=builder /src/build/fasrite /opt/fasrite/fasrite
+COPY bin/ /usr/local/bin/
+ENV PATH="/opt/fasrite:${PATH}"
+RUN --mount=type=bind,from=builder,source=/src/build,target=/verify \
+    cd /tmp && /verify/checksum --verify && /verify/offset && fasrite --version
+EXPOSE 10000 10001 10002
+VOLUME ["/data"]
+STOPSIGNAL SIGTERM
+CMD ["fasrite", "-l", "/data", "--blobHost", "0.0.0.0", "--queueHost", "0.0.0.0", "--tableHost", "0.0.0.0"]
