@@ -25,7 +25,14 @@ for (const point of ['switch', 'snapshot-ready', 'published', 'retired'])
     'restore at checkpoint phase ' + point,
     async () => {
       const root = await mkdtemp('build/cut-');
-      const args = ['--service', 'table', '--location', root];
+      const args = [
+        '--service',
+        'table',
+        '--location',
+        root,
+        '--durability',
+        'group',
+      ];
       const child = spawn(
         testPath('fasrite-test'),
         [...args, '--silent', '--port', '0'],
@@ -85,7 +92,14 @@ test.skipIf(process.env.FASRITE_WINE === '1')(
   'a suspended checkpoint sees exactly its original rows while later commits reach the next journal',
   async () => {
     const root = await mkdtemp('build/view-');
-    const args = ['--service', 'table', '--location', root];
+    const args = [
+      '--service',
+      'table',
+      '--location',
+      root,
+      '--durability',
+      'group',
+    ];
     const child = spawn(
       testPath('fasrite-test'),
       [...args, '--silent', '--port', '0'],
@@ -180,7 +194,14 @@ for (const point of [
     'recovers the committed generation after ' + point,
     async () => {
       const root = await mkdtemp('build/generation-');
-      const args = ['--service', 'table', '--location', root];
+      const args = [
+        '--service',
+        'table',
+        '--location',
+        root,
+        '--durability',
+        'group',
+      ];
       const child = spawn(
         testPath('fasrite-test'),
         [...args, '--silent', '--port', '0'],

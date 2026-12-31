@@ -20,7 +20,15 @@ if (!['hot', 'spread', 'delete'].includes(pattern))
   throw Error('Invalid checkpoint pattern');
 const root = await mkdtemp('build/checkpoint-');
 const start = async () =>
-  await startServer('--service', 'table', '--location', root, '--metrics');
+  await startServer(
+    '--service',
+    'table',
+    '--location',
+    root,
+    '--metrics',
+    '--durability',
+    'group'
+  );
 let server = await start();
 try {
   let table = tableClient(server.port, 'Cycle');

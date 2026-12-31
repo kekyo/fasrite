@@ -79,7 +79,13 @@ const testServer = async (name: string, fault?: string, cut?: string) => {
   if (fault) process.env.FASRITE_FAIL_AT = fault;
   if (cut) process.env.FASRITE_CUT_AT = cut;
   try {
-    const server = await startServerAt(0, '--location', resolve(sandbox, name));
+    const server = await startServerAt(
+      0,
+      '--location',
+      resolve(sandbox, name),
+      '--durability',
+      'group'
+    );
     const container = blobSdk.BlobServiceClient.fromConnectionString(
       connectionString(server.port),
       { retryOptions: { maxTries: 1 } }

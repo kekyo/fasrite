@@ -145,7 +145,7 @@ int main(int argc, char** argv) {
             const auto& name=names[i];
             if (cli.service!="all" && cli.service!=name) continue;
             for (const auto& [owner,keys]:accounts()) {
-                auto& store=*stores.emplace_back(std::make_unique<storage>(io,cli.grouped,cli.buffers));
+                auto& store=*stores.emplace_back(std::make_unique<storage>(io,cli.persistence,cli.buffers));
                 store.owner=owner;
                 if (i!=2) store.remaining_bytes=remaining;
                 store.skip_api_version_check=cli.skip_check;

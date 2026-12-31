@@ -143,6 +143,12 @@ struct digest_pool {
     size_t active=0; ///< Reserved on the I/O thread until the worker returns.
 };
 
+/// File-mode synchronization policy. Memory stores ignore this setting.
+enum class durability {
+    strict, ///< Synchronize each transaction before acknowledging it.
+    group   ///< Share a synchronization between queued transactions.
+};
+
 /// Service-local index with optional journal and immutable file extents.
 class storage {
     io_engine& io;
@@ -169,7 +175,8 @@ class storage {
     void restore_ranges();
     struct transaction;
     std::deque<transaction*> waiting;
-    bool grouped=false, running=false, failed=false;
+    durability policy;
+    bool running=false, failed=false;
     promise<void> drain();
     promise<void> spill_append(record& row);
     // Preserve only the first pre-commit value of keys ahead of the writer.
@@ -195,9 +202,10 @@ class storage {
 public:
     /// Create an empty store.
     /// @param queue Shared dispatcher ring.
-    /// @param group Allow pending updates to share durable synchronization.
+    /// @param mode File synchronization policy. Standalone adapters synchronize each update.
     /// @param depth Number of transfer buffers including the active buffer.
-    explicit storage(io_engine& queue,bool group=false,size_t depth=2) : io(queue),buffers(depth),grouped(group) {}
+    explicit storage(io_engine& queue,durability mode=durability::strict,size_t depth=2)
+        : io(queue),buffers(depth),policy(mode) {}
     storage(const storage&) = delete;
     storage& operator=(const storage&) = delete;
     ~storage();

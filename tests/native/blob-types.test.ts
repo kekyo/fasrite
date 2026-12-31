@@ -162,7 +162,8 @@ test('strict append creation rejects a nonempty body without publishing it', asy
 
 test('replays append and sparse page patches after an interrupted last frame', async () => {
   const path = await mkdtemp('build/patch-');
-  const start = async () => startServer('--location', path, '--metrics');
+  const start = async () =>
+    startServer('--location', path, '--metrics', '--durability', 'group');
   let s = await start();
   try {
     const container = () =>

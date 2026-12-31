@@ -1271,7 +1271,7 @@ promise<void> storage::drain() {
             const bool disk=!directory.empty();
             if (failed) throw std::runtime_error("Storage needs recovery");
             metrics::timer build(metrics::commit_build);
-            const size_t limit=grouped && disk?64:1;
+            const size_t limit=policy==durability::group && disk?64:1;
             std::vector<changes> updates;
             std::vector<allocation*> dirty;
             bool spilled=false;

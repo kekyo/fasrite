@@ -23,7 +23,8 @@ const container = (port: number) =>
 
 test('only newly written extents need syncing before a durable snapshot', async () => {
   const root = await mkdtemp('build/durable-');
-  const start = async () => startServer('--location', root, '--metrics');
+  const start = async () =>
+    startServer('--location', root, '--durability', 'group', '--metrics');
   let server = await start();
   try {
     const c = container(server.port);
@@ -62,7 +63,15 @@ test('only newly written extents need syncing before a durable snapshot', async 
 test('durable receipt updates sync the journal once and preserve visibility on restart', async () => {
   const root = await mkdtemp('build/durable-');
   const start = async () =>
-    startServer('--service', 'queue', '--location', root, '--metrics');
+    startServer(
+      '--service',
+      'queue',
+      '--location',
+      root,
+      '--durability',
+      'group',
+      '--metrics'
+    );
   let server = await start();
   try {
     const q = queues(server.port).getQueueClient('receipt');
@@ -116,7 +125,8 @@ test.skipIf(process.env.FASRITE_WINE === '1')(
   'failed startup preserves the last acknowledged state',
   async () => {
     const root = await mkdtemp('build/start-failure-');
-    const start = async () => await startServer('--location', root);
+    const start = async () =>
+      await startServer('--location', root, '--durability', 'group');
     let server = await start();
     try {
       const c = container(server.port);
@@ -203,7 +213,15 @@ for (const service of ['blob', 'queue']) {
     service + ' refuses corrupt metadata and reopens the restored journal',
     async () => {
       const root = await mkdtemp('build/recovery-');
-      const start = () => startServer('--service', service, '--location', root);
+      const start = () =>
+        startServer(
+          '--service',
+          service,
+          '--location',
+          root,
+          '--durability',
+          'group'
+        );
       let server = await start();
       const journal = root + '/' + service + '/metadata.journal';
       try {
@@ -252,7 +270,15 @@ test.skipIf(process.env.FASRITE_WINE === '1')(
   'unexpected Queue write errors return a sanitized service error',
   async () => {
     const root = await mkdtemp('build/queue-error-');
-    const start = () => startServer('--service', 'queue', '--location', root);
+    const start = () =>
+      startServer(
+        '--service',
+        'queue',
+        '--location',
+        root,
+        '--durability',
+        'group'
+      );
     let server = await start();
     try {
       await queues(server.port).getQueueClient('saved').create();
@@ -436,7 +462,15 @@ test('metadata deltas preserve inline data, removed keys and empty values across
 test('the receipt WAL records visibility and count without the inline message', async () => {
   const root = await mkdtemp('build/wal-');
   const start = async () =>
-    startServer('--metrics', '--location', root, '--service', 'queue');
+    startServer(
+      '--metrics',
+      '--location',
+      root,
+      '--durability',
+      'group',
+      '--service',
+      'queue'
+    );
   let s = await start();
   try {
     const q = queues(s.port).getQueueClient('receipts');
@@ -469,7 +503,7 @@ test('the receipt WAL records visibility and count without the inline message', 
 
 test('an expired break deadline is removed by a later infinite lease after WAL replay', async () => {
   const root = await mkdtemp('build/lease-');
-  const start = () => startServer('--location', root);
+  const start = () => startServer('--location', root, '--durability', 'group');
   let s = await start();
   try {
     const c = container(s.port);

@@ -161,7 +161,7 @@ try {
   }
   await run(
     'fasrite-test',
-    ['--location', root],
+    ['--location', root, '--durability', 'group'],
     async (port) => {
       await assert.rejects(container(port).setMetadata({ test: 'failed' }), {
         statusCode: 500,
@@ -171,7 +171,7 @@ try {
   );
   await run(
     'fasrite-test',
-    ['--location', root],
+    ['--location', root, '--durability', 'group'],
     async (port) => {
       const blob = container(port).getAppendBlobClient('append');
       await blob.create();

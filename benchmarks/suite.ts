@@ -10,6 +10,7 @@ import { readFile, mkdtemp, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { startReference } from '../tests/differential/reference.ts';
 import { startServer } from '../tests/server.ts';
+import { testPath } from '../tests/paths.ts';
 import { measure } from './measure.ts';
 
 /** Optional CPU workers for the native Blob server only. */
@@ -64,6 +65,19 @@ type Scenario = (
   bench: Benchmark
 ) => Promise<(port: number) => Promise<void>>;
 
+// The comparison client can run against a binary from another revision.
+const defaultPolicy = () => {
+  const wine = process.env.FASRITE_WINE === '1';
+  const help = execFileSync(
+    wine ? 'wine' : (process.env.FASRITE_BINARY ?? testPath('fasrite')),
+    wine ? [resolve('build/windows/fasrite.exe'), '--help'] : ['--help'],
+    { encoding: 'utf8' }
+  );
+  const policy = /--durability .*\((\w+)\)/.exec(help)?.[1];
+  if (!policy) throw Error('Cannot identify the server default policy');
+  return policy;
+};
+
 /** Exercise an identical workload on fresh isolated instances of both servers.
  * @param service Target service.
  * @param scenario Workload returning a read probe for recovery.
@@ -79,6 +93,18 @@ export const compare = async (
     const fileMode = mode === 'file';
     const metrics = name === 'fasrite' && process.env.METRICS === '1';
     const reference = name === 'Azurite';
+    const requested =
+      fileMode && !reference
+        ? (process.env.DURABILITY ?? 'default')
+        : undefined;
+    const policy = !fileMode
+      ? 'memory'
+      : reference
+        ? 'periodic'
+        : requested === 'default'
+          ? defaultPolicy()
+          : requested;
+    const syncBeforeResponse = policy === 'group' || policy === 'strict';
     const start = async () =>
       reference
         ? startReference(path, fileMode, service)
@@ -117,6 +143,12 @@ export const compare = async (
           service,
           mode,
           rev,
+          clientRev: execFileSync('git', ['rev-parse', 'HEAD'], {
+            encoding: 'utf8',
+          }).trim(),
+          requested,
+          policy,
+          syncBeforeResponse,
           hashWorkers:
             !reference && service === 'blob' && process.env.FASRITE_WINE !== '1'
               ? (hashWorkers ?? '2')
@@ -127,9 +159,9 @@ export const compare = async (
               ? 'windows-wine'
               : process.platform,
           sync: fileMode
-            ? reference
-              ? 'periodic metadata autosave'
-              : (process.env.DURABILITY ?? 'group') + ' sync before response'
+            ? syncBeforeResponse
+              ? policy + ' sync before response'
+              : 'periodic metadata autosave'
             : undefined,
         })
       );
@@ -192,7 +224,9 @@ export const compare = async (
         results.push(result);
       });
       if (fileMode) {
+        const stopping = performance.now();
         await server.stop();
+        const stopMs = performance.now() - stopping;
         if (!reference) {
           const bytes = (file: string) =>
             statSync(path + '/' + service + '/' + file, {
@@ -216,6 +250,7 @@ export const compare = async (
           JSON.stringify({
             name,
             service,
+            stopMs,
             recoveryMs: performance.now() - startTime,
             recoveredDisk: track ? footprint(path) : undefined,
           })

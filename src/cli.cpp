@@ -171,7 +171,7 @@ bool command_line::parse(int argc,char** argv) {
         } else if (option=="--durability") {
             const auto policy=value();
             if (policy!="strict" && policy!="group") throw std::invalid_argument("Invalid --durability policy");
-            grouped=policy=="group";
+            persistence=policy=="group"?durability::group:durability::strict;
         } else if (option=="--versioning") versioning=true;
         else if (option=="--accountConfigFilePath") config=value();
         else if (option=="--accountStorePath") account_path=value();
