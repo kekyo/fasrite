@@ -647,7 +647,7 @@ std::optional<int64_t> blob_date(const std::variant<std::monostate,string,int64_
     int64_t result=int64_t(time)*1000;
     if (date->size()==20) return result;
     if ((*date)[19]!='.' || date->size()<22 || date->find_first_not_of("0123456789",20)!=date->size()-1) return {};
-    int scale=100;
+    int64_t scale=100;
     for (size_t i=20;i<date->size()-1 && scale;i++,scale/=10) result+=((*date)[i]-'0')*scale;
     return result;
 }
