@@ -769,13 +769,13 @@ public:
 };
 
 #ifdef FASRITE_DIAGNOSTICS
-// The test parent closes its pipe after the last request. Wake accept without
-// tearing down the dispatcher, so every outstanding operation can finish.
-static promise<void> finish_listener(io_engine& io, socket_id fd) {
+// The test parent closes its pipe after the last request. Wake accept and
+// keep-alive reads just as on SIGTERM, since cancellation stops idle timers.
+static promise<void> finish_listener(io_engine& io) {
     std::array<std::byte,1> byte{};
     co_await io.read(STDIN_FILENO,byte);
     io.stopping.cancel();
-    checked(::shutdown(fd, SHUT_RDWR));
+    for (int socket:io.sockets) ::shutdown(socket,SHUT_RDWR);
     co_return;
 }
 #endif
@@ -835,7 +835,7 @@ promise<void> listen_http(io_engine& io, uint16_t port, handler handle, listener
     checked(::getsockname(listener.fd, addr, &length));
 #ifdef FASRITE_DIAGNOSTICS
     const bool finite=std::getenv("FASRITE_STOP_ON_EOF")!=nullptr;
-    if (finite) cardio::fire_and_forget(finish_listener(io,listener.fd));
+    if (finite) cardio::fire_and_forget(finish_listener(io));
 #elif !defined(_WIN32)
     constexpr bool finite=false;
 #endif
