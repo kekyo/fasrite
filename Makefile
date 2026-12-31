@@ -32,6 +32,9 @@ endif
 CPPFLAGS += -isystem deps/json/single_include $(shell pkg-config --cflags libxml-2.0)
 UV_LIBS ?= -luv
 LDLIBS = $(UV_LIBS) -luring -pthread -lssl -lcrypto $(shell pkg-config --libs libxml-2.0)
+# -MMD omits headers under -isystem. Keep all users of cardio on the same
+# dispatcher layout when the submodule is updated in an existing build.
+CARDIO_HEADER = deps/cardio/include/cardio.h
 OBJECTS = $(patsubst src/%.cpp,$(OUT)/%.o,$(wildcard src/*.cpp)) $(addprefix $(OUT)/llhttp/,api.o http.o llhttp.o)
 
 .PHONY: all test clean bench-http
@@ -86,7 +89,7 @@ $(WIN_OUT)/fasrite-test.exe: | check-win-storage
 $(OUT)/fasrite: $(OBJECTS)
 	$(CXX) $(LDFLAGS) $(filter %.o,$^) $(SERVER_LIBS) $(LDLIBS) -o $@
 
-$(OUT)/%.o: src/%.cpp
+$(OUT)/%.o: src/%.cpp $(CARDIO_HEADER)
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
@@ -127,7 +130,7 @@ test: $(OUT)/fasrite-test $(OUT)/checksum deps/azurite/dist/tests/blob/apis/bloc
 	FASRITE_TEST_REPORT=$(OUT)/native-tests.json npm test
 	node tests/compatibility/runner/ported.ts
 
-$(OUT)/storage-test.o: src/storage.cpp
+$(OUT)/storage-test.o: src/storage.cpp $(CARDIO_HEADER)
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -DFASRITE_TEST -MMD -MP -c $< -o $@
 
@@ -242,7 +245,7 @@ endif
 .PHONY: windows
 windows: $(WIN_OUT)/fasrite.exe
 
-$(WIN_OUT)/%.o: src/%.cpp
+$(WIN_OUT)/%.o: src/%.cpp $(CARDIO_HEADER)
 	@mkdir -p $(@D)
 	$(WIN_CXX) $(WIN_CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
@@ -255,7 +258,7 @@ WIN_LDLIBS = -L$(WIN_PREFIX)/lib -lssl -lcrypto -lxml2 -lmswsock -lws2_32 -luser
 $(WIN_OUT)/fasrite.exe: $(WIN_OBJECTS) Makefile
 	$(WIN_CXX) $(WIN_RUNTIME) $(filter-out Makefile,$^) $(WIN_LDLIBS) -o $@
 
-$(WIN_OUT)/storage-test.o: src/storage.cpp
+$(WIN_OUT)/storage-test.o: src/storage.cpp $(CARDIO_HEADER)
 	@mkdir -p $(@D)
 	$(WIN_CXX) $(WIN_CPPFLAGS) $(CXXFLAGS) -DFASRITE_TEST -MMD -MP -c $< -o $@
 
@@ -319,7 +322,7 @@ bench-compare: $(OUT)/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.j
 bench-writes: $(OUT)/fasrite deps/azurite/dist/tests/blob/apis/blockblob.test.js
 	MODE=file node benchmarks/writes.ts
 
-$(OUT)/get: benchmarks/get.cpp
+$(OUT)/get: benchmarks/get.cpp $(CARDIO_HEADER)
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -luring -pthread -o $@
 
@@ -346,7 +349,7 @@ $(OUT)/extents-bench: benchmarks/extents.cpp $(OUT)/extents.o
 bench-sync: $(OUT)/sync-bench
 	$(OUT)/sync-bench
 
-$(OUT)/sync-bench: benchmarks/sync.cpp
+$(OUT)/sync-bench: benchmarks/sync.cpp $(CARDIO_HEADER)
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $< -luring -pthread -o $@
 
@@ -354,7 +357,7 @@ $(OUT)/sync-bench: benchmarks/sync.cpp
 bench-splice: $(OUT)/splice-bench
 	$(OUT)/splice-bench
 
-$(OUT)/splice-bench: benchmarks/splice.cpp
+$(OUT)/splice-bench: benchmarks/splice.cpp $(CARDIO_HEADER)
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $< -luring -pthread -lcrypto -o $@
 
