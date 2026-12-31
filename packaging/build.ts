@@ -209,12 +209,8 @@ const render = async (name: string, values: Record<string, string>) => {
   return output;
 };
 
-const prepare = async (t: Target) => {
-  const stage = directory(t) + '/stage';
-  rmSync(stage, { recursive: true, force: true });
+const notices = async (stage: string, target: string) => {
   mkdirSync(stage + '/licenses', { recursive: true });
-  if (t.os === 'windows') stageWindows(t, stage);
-  else stageLinux(t);
   cpSync('LICENSE', stage + '/LICENSE');
   for (const file of [
     'cardio/LICENSE',
@@ -225,16 +221,38 @@ const prepare = async (t: Target) => {
     cpSync('deps/' + file, stage + '/licenses/' + file.replace('/', '-'));
   writeFileSync(
     stage + '/NOTICE',
-    await render('NOTICE', { version, revision, target: t.id })
+    await render('NOTICE', { version, revision, target })
   );
 };
 
-const image = (t: Target) => {
+const prepare = async (t: Target) => {
+  const stage = directory(t) + '/stage';
+  rmSync(stage, { recursive: true, force: true });
+  await notices(stage, t.id);
+  if (t.os === 'windows') stageWindows(t, stage);
+  else stageLinux(t);
+};
+
+const image = async (t: Target) => {
   if (!t.oci) throw Error('No image for ' + t.id);
-  const context = directory(t) + '/image';
+  const target = 'alpine-' + t.cpu;
+  const context = 'build/package/' + target;
   rmSync(context, { recursive: true, force: true });
   mkdirSync(context + '/bin', { recursive: true });
-  cpSync(directory(t) + '/stage', context + '/stage', { recursive: true });
+  await notices(context + '/stage', target);
+  // Keep the musl build independent of the glibc stage and host build outputs.
+  for (const path of [
+    'Makefile',
+    'build/generated/version.h',
+    'src',
+    'deps/cardio/include',
+    'deps/json/single_include',
+    'deps/llhttp/include',
+    'deps/llhttp/src',
+    'benchmarks/checksum.cpp',
+    'tests/packages/offset.cpp',
+  ])
+    cpSync(path, context + '/source/' + path, { recursive: true });
   for (const name of [
     'azurite',
     'azurite-blob',
@@ -247,9 +265,12 @@ const image = (t: Target) => {
     'build',
     '--platform',
     t.oci,
+    '--layers',
     '--pull=missing',
     '-f',
     'packaging/Containerfile',
+    '--build-arg',
+    'JOBS=' + jobs,
     '--build-arg',
     'VERSION=' + version,
     '--build-arg',
@@ -379,8 +400,8 @@ const selected = (t: Target, kind: string) =>
   (format === 'all' || format === kind) && t.formats.includes(kind);
 try {
   for (const t of builds) {
-    await prepare(t);
-    if (selected(t, 'image')) image(t);
+    if (format !== 'image') await prepare(t);
+    if (selected(t, 'image')) await image(t);
     if (selected(t, portableFormats[t.os])) portable(t);
     if (selected(t, 'nsis')) await nsis(t);
     if (selected(t, 'appimage')) appimage(t);

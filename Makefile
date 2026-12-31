@@ -18,7 +18,9 @@ endif
 export FASRITE_BUILD_DIR := $(abspath $(OUT))
 CXX = g++
 CC = gcc
-CPPFLAGS = -Isrc -isystem deps/cardio/include -isystem deps/llhttp/include -DCARDIO_WITH_LINUX_IO_URING=1 -D_FILE_OFFSET_BITS=64
+# musl does not define _POSIX_C_SOURCE implicitly for cardio's fd detection.
+LINUX_IO_FLAGS = -DCARDIO_HAS_POSIX_FD=1 -DCARDIO_WITH_LINUX_IO_URING=1
+CPPFLAGS = -Isrc -isystem deps/cardio/include -isystem deps/llhttp/include $(LINUX_IO_FLAGS) -D_FILE_OFFSET_BITS=64
 CXXFLAGS = -std=c++20 -O2 -g -Wall -Wextra -Wpedantic
 CFLAGS = -std=c99 -O2
 ifneq ($(DIAGNOSTIC),)
@@ -46,7 +48,7 @@ check-windows check-win-storage: CHECK_DIR = $(WIN_OUT)
 CHECK_FLAGS = $(CHECK_LEVEL) --quiet -j4 --std=c++20 --enable=warning,performance,portability --inline-suppr \
     --error-exitcode=1 -Isrc -D__GNUC__=1
 CHECK_ARCH = -D__$(if $(filter i686,$(1)),i386,$(if $(filter armv7l,$(1)),arm,$(if $(filter riscv64,$(1)),riscv,$(1))))__=1
-CHECK_NATIVE = $(filter -DFASRITE_DIAGNOSTICS -DFASRITE_MEMCHECK,$(CPPFLAGS)) --platform=unix$(if $(filter i686 armv7l,$(NATIVE_CPU)),32,64) $(call CHECK_ARCH,$(NATIVE_CPU)) -DCARDIO_WITH_LINUX_IO_URING=1
+CHECK_NATIVE = $(filter -DFASRITE_DIAGNOSTICS -DFASRITE_MEMCHECK,$(CPPFLAGS)) --platform=unix$(if $(filter i686 armv7l,$(NATIVE_CPU)),32,64) $(call CHECK_ARCH,$(NATIVE_CPU)) $(LINUX_IO_FLAGS)
 CHECK_WINDOWS = -D_WIN32=1 $(if $(filter x86,$(WIN_CPU)),--platform=win32A -D__i386__=1,--platform=win64 -D_WIN64=1 -D__x86_64__=1) $(filter -D%,$(WIN_CPPFLAGS))
 
 # Keep Cppcheck's per-file cache separate for each preprocessing environment.
@@ -79,7 +81,7 @@ $(OUT)/.allocator-$(ALLOCATOR):
 $(OUT)/fasrite $(OUT)/fasrite-test: $(OUT)/.allocator-$(ALLOCATOR) | $(ALLOCATOR_CHECK)
 .PHONY: check-jemalloc
 check-jemalloc:
-	@$(CC) -shared -x c /dev/null -x none $(JEMALLOC_LIBS) -o /dev/null || { echo "Install libjemalloc-dev, set JEMALLOC_LIBS, or use ALLOCATOR=system." >&2; exit 1; }
+	@$(CC) $(LDFLAGS) -shared $(JEMALLOC_LIBS) -x c /dev/null -o /dev/null || { echo "Install libjemalloc-dev, set JEMALLOC_LIBS, or use ALLOCATOR=system." >&2; exit 1; }
 
 $(OUT)/fasrite-test: | check-storage
 $(OUT)/native-driver $(OUT)/batch-driver $(OUT)/checksum $(OUT)/get $(OUT)/extents-bench $(OUT)/sync-bench $(OUT)/splice-bench: | check-drivers

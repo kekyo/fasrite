@@ -98,6 +98,10 @@ const scenario = async (
 
 try {
   assert.match(
+    run('run', '--pull=never', '--rm', image, 'cat', '/etc/os-release'),
+    /^ID=alpine$/m
+  );
+  assert.match(
     run('run', '--pull=never', '--rm', image, 'azurite', '--version'),
     /^fasrite /
   );

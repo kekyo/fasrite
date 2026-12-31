@@ -85,10 +85,11 @@ fasrite --inMemoryPersistence
 
 ## PodmanまたはDockerで起動する
 
-fasriteのコンテナイメージも、Azuriteの使用方法とほぼ同じです。
+fasriteのコンテナイメージは[Alpine Linux](https://alpinelinux.org/)をベースにしています。
+起動方法はAzuriteとほぼ同じです。
 
-fasriteのコンテナイメージは、Docker Hubで公開されています。
-以下のコマンドでは、 [Podman](https://podman.io/) を使用してBlob、Queue、Tableをまとめて起動します。
+コンテナイメージはDocker Hubで公開されています。
+以下のコマンドでは [Podman](https://podman.io/) を使ってBlob、Queue、Tableをまとめて起動します。
 Dockerを使う場合は、先頭の `podman` を `docker` に置き換えてください。
 
 ```bash
